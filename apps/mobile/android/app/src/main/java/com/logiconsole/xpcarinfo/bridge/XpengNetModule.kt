@@ -28,6 +28,43 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
     private val io = Executors.newCachedThreadPool()
     private val clients = ConcurrentHashMap<String, MqttClient>()
     private val networkLock = Any()
+
+    /**
+     * MQTT 断线退避重连的原生计时器。
+     *
+     * 为什么不用 JS 的 `setTimeout`：RN 的定时器走宿主(View)时钟，Activity 退到后台后
+     * `JavaTimerManager` 会暂停它——2026-11-29 实测 12:06 断线后整整 10.5 小时零重连，
+     * 期间 appstate 一次都没回 active，`scheduleReconnect` 排的 `setTimeout` 一次都没触发，
+     * 直到 22:38 亮屏回前台 `resume()` 才补连。这与蓝牙退避重连是同一个坑（见
+     * XpengBleModule.scheduleKeepAliveTimer 的注释），故同样把计时放原生主线程 Handler：
+     * 前台服务持 `PARTIAL_WAKE_LOCK` 时主线程消息照常执行，到点发事件回 JS 触发重连。
+     */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val mqttReconnectTimers = ConcurrentHashMap<String, Runnable>()
+
+    @ReactMethod
+    fun scheduleMqttReconnect(id: String, delayMs: Double, promise: Promise) {
+        mainHandler.post {
+            mqttReconnectTimers.remove(id)?.let { mainHandler.removeCallbacks(it) }
+            val runnable = Runnable {
+                mqttReconnectTimers.remove(id)
+                XpengLog.log("mqtt", "reconnect due id=$id")
+                ctx.emitDeviceEvent("xpeng-mqtt-reconnect-due", Arguments.createMap().apply { putString("id", id) })
+            }
+            mainHandler.postDelayed(runnable, delayMs.toLong().coerceAtLeast(0L))
+            mqttReconnectTimers[id] = runnable
+            promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
+    fun cancelMqttReconnect(id: String, promise: Promise) {
+        mainHandler.post {
+            mqttReconnectTimers.remove(id)?.let { mainHandler.removeCallbacks(it) }
+            promise.resolve(null)
+        }
+    }
+
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentNetworkHandle: Long? = null
@@ -292,6 +329,9 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
             "w" -> Log.w(tag, message)
             else -> Log.i(tag, message)
         }
+        // 同步落一份文件：logcat 只覆盖十几分钟，MQTT 断线后长时间不重连这类问题要隔天取日志，
+        // 只有文件能留住。只补文件、不再写 logcat，避免与上面按级别的 Log.* 重复。
+        XpengLog.persist(tag, message)
     }
 
     private fun emitMessage(id: String, topic: String, payload: String) {

@@ -31,6 +31,9 @@ const Native = NativeModules.XpengNet as {
   ): Promise<number>;
   mqttPublish(id: string, topic: string, payload: string): Promise<void>;
   mqttDisconnect(id: string): Promise<void>;
+  /** 断线退避重连：用原生 Handler 计时（RN setTimeout 后台被冻结），到点发 xpeng-mqtt-reconnect-due。 */
+  scheduleMqttReconnect(id: string, delayMs: number): Promise<null>;
+  cancelMqttReconnect(id: string): Promise<null>;
   storageGet(key: string): Promise<string | null>;
   storageSet(key: string, value: string): Promise<void>;
   storageRemove(key: string): Promise<void>;
@@ -41,7 +44,12 @@ const Native = NativeModules.XpengNet as {
 
 /** 真机自测用：统一 TAG，绝不传 token / 信封 / 请求体原文。 */
 export function xpLog(event: string, detail: string, level: 'i' | 'w' | 'e' = 'i'): void {
-  Native.log(level, 'XPSession', `${event} ${detail}`);
+  // 走原生 XpengLog 落盘（Android/data/<pkg>/files/xpcarinfo.log），而不再只 Log.i 进
+  // logcat：logcat main 缓冲只覆盖十几分钟，2026-11-29 断网 10.5 小时那类问题等连上 adb
+  // 时证据早被滚掉，mqtt/net 重连链路因此完全查不下去。XpengLog 同样会 Log.i（tag 前缀
+  // Xpeng），日志照旧可在 logcat 看；tag 用 `mqtt`/`net`/`call`/`refresh`/`timer`，与原生
+  // 的 Xpengmqtt/Xpengnet 同文件、可一起按 mqtt/net 过滤。
+  Native.log(level, event, detail);
 }
 
 if (!Native) {
@@ -67,6 +75,14 @@ export function onMqttMessage(cb: (e: MqttEvent) => void): () => void {
 export function onMqttDisconnect(cb: (e: { id: string; reason: string }) => void): () => void {
   const sub = emitter.addListener('xpeng-mqtt-disconnect', (e) =>
     cb(e as unknown as { id: string; reason: string }),
+  );
+  return () => sub.remove();
+}
+
+/** 原生 MQTT 断线退避计时器到点：参数是连接 id。 */
+export function onMqttReconnectDue(cb: (e: { id: string }) => void): () => void {
+  const sub = emitter.addListener('xpeng-mqtt-reconnect-due', (e) =>
+    cb(e as unknown as { id: string }),
   );
   return () => sub.remove();
 }

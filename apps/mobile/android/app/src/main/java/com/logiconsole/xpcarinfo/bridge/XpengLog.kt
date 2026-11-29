@@ -65,6 +65,16 @@ object XpengLog {
         write("$tag: $message")
     }
 
+    /**
+     * 只落文件、不写 logcat。
+     *
+     * 给 `XpengNetModule.log()` 用：那条路径已经把 console 按级别（i/w/e）打到 logcat 了，
+     * 这里只补一份到文件即可，避免 logcat 出现「按级别一条 + Xpeng 前缀一条」的重复。
+     */
+    fun persist(tag: String, message: String) {
+        write("$tag: $message")
+    }
+
     /** 取日志文件（给 adb 或导出用）。文件不存在时返回 null。 */
     fun file(): File? {
         val ctx = appCtx ?: return null

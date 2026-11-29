@@ -19,7 +19,7 @@ import {
   NETWORK_SWITCH_DEBOUNCE_MS,
   nextMqttReconnectDelay,
 } from '@xpeng/protocol/src/mqtt-reconnect';
-import { onMqttDisconnect, onMqttMessage, onNetworkChange, native, xpLog } from './native';
+import { onMqttDisconnect, onMqttMessage, onMqttReconnectDue, onNetworkChange, native, xpLog } from './native';
 import { sessionStore } from './session';
 
 const CONNECTION_ID = 'car';
@@ -53,8 +53,7 @@ class CarLink {
   private ignorePushesUntil = 0;
   /** 已采纳过的推送 `msg_id`。旧报文会被重放第二次，同一个 msg_id 不该再回写。 */
   private readonly seenPushIds = new Set<string>();
-  /** 自动重连定时器与到期时刻（ms）；用于防止断线退避把更早的切网重连推迟。 */
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 自动重连到期时刻（ms）；用于防止断线退避把更早的切网重连推迟。 */
   private reconnectDueAt = 0;
   /** 连续断线重连次数（0 起始）；连上或切网时清零。 */
   private reconnectAttempt = 0;
@@ -64,6 +63,18 @@ class CarLink {
   private pendingNetworkReconnect = false;
   /** 原生默认网络变化监听的退订句柄；仅在显式 disconnect 时撤掉。 */
   private netUnsub: (() => void) | null = null;
+
+  constructor() {
+    // 原生退避计时器到点 → 触发重连。放构造器（而非 connect 内）注册，保证只注册一次，
+    // 不会随每次重连重复叠加。计时全部在原生侧，后台不再依赖会被冻结的 JS 定时器。
+    onMqttReconnectDue((e) => {
+      if (e.id !== CONNECTION_ID) return;
+      this.reconnectDueAt = 0;
+      if (!this.vin || sessionStore.current.kind !== 'active') return;
+      if (this.state === 'connecting') return;
+      void this.connect(this.vin, Number(this.uid));
+    });
+  }
 
   get linkState(): LinkState {
     return this.state;
@@ -101,11 +112,10 @@ class CarLink {
   }
 
   private clearReconnectTimer() {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-      this.reconnectDueAt = 0;
-    }
+    this.reconnectDueAt = 0;
+    // 取消原生退避计时器（没有在跑时是空操作）。RN 的 setTimeout 后台被冻结，
+    // 见 scheduleReconnect：计时全部放原生 Handler。
+    void native.cancelMqttReconnect(CONNECTION_ID).catch(() => {});
   }
 
   private ensureNetworkListener() {
@@ -141,17 +151,16 @@ class CarLink {
     if (!this.vin || sessionStore.current.kind !== 'active') return;
     const dueAt = Date.now() + delayMs;
     // 已有更早的重连在排队（例如切网 500 ms 防抖）时，不要被较长的断线退避往后推。
-    if (this.reconnectTimer !== null && this.reconnectDueAt <= dueAt) return;
+    if (this.reconnectDueAt !== 0 && this.reconnectDueAt <= dueAt) return;
     this.clearReconnectTimer();
     this.reconnectDueAt = dueAt;
     xpLog('mqtt', `schedule reconnect in ${delayMs}ms (${trigger})`);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.reconnectDueAt = 0;
-      if (!this.vin || sessionStore.current.kind !== 'active') return;
-      if (this.state === 'connecting') return;
-      void this.connect(this.vin, Number(this.uid));
-    }, delayMs);
+    // 计时放原生 Handler：RN 的 setTimeout 在后台被冻结，2026-11-29 实测断线后
+    // 10.5 小时零重连（期间 appstate 一次都没回 active）。到点时原生发
+    // xpeng-mqtt-reconnect-due 事件，由 constructor 里注册的监听触发 connect。
+    void native.scheduleMqttReconnect(CONNECTION_ID, delayMs).catch((e) => {
+      xpLog('mqtt', `schedule reconnect failed: ${e instanceof Error ? e.message : String(e)}`, 'w');
+    });
   }
 
   private scheduleBackoffReconnect(trigger: string) {
