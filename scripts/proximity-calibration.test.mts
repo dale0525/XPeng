@@ -48,9 +48,9 @@ test('garbage or inconsistent stored values are rejected, not silently used', ()
   assert.equal(parseCalibration(null), null);
   // 旧版本存下来的双值结构仍然合法（farRssi 现在是多余字段，不影响读取）。
   assert.equal(isValidCalibration({ nearRssi: -83, farRssi: -90, sampleCount: 5, calibratedAt: 'x' }), true);
-  // nearRssi 正值（Android 无读数）不是合法阈值。
+  // nearRssi 正值（Android 无读数）不是合法阈值；sampleCount 为负非法。
   assert.equal(isValidCalibration({ nearRssi: 0, sampleCount: 3, calibratedAt: 'x' }), false);
-  assert.equal(isValidCalibration({ nearRssi: -83, sampleCount: 0, calibratedAt: 'x' }), false);
+  assert.equal(isValidCalibration({ nearRssi: -83, sampleCount: -1, calibratedAt: 'x' }), false);
 });
 
 // ── 2026-11-12 改口径：用"最强值"而不是"平均值"作基准 ──
@@ -125,4 +125,13 @@ test('手动输入拒绝空值与越界', () => {
   assert.equal(parseManualThresholds('').ok, false);
   assert.equal(parseManualThresholds('0').ok, false);
   assert.equal(parseManualThresholds('200').ok, false);
+});
+
+test('手动输入的标定值（sampleCount=0）序列化落盘后重启能正确恢复', () => {
+  const r = parseManualThresholds('85', new Date('2026-11-30T01:00:00Z'));
+  assert.equal(r.ok, true);
+  if (!r.ok) return;
+  assert.equal(r.calibration.sampleCount, 0);
+  const restored = parseCalibration(serializeCalibration(r.calibration));
+  assert.deepEqual(restored, r.calibration);
 });

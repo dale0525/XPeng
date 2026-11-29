@@ -67,9 +67,10 @@ export function buildCalibration(
 export function isValidCalibration(value: unknown): value is ProximityCalibration {
   if (typeof value !== 'object' || value === null) return false;
   const c = value as Record<string, unknown>;
+  // 手动填写的阈值把 sampleCount 记为 0（无采样），允许 >= 0 否则重启读取时会被拒掉退回默认 -75。
   return typeof c.nearRssi === 'number' && Number.isFinite(c.nearRssi)
     && c.nearRssi < 0 && c.nearRssi >= -120
-    && typeof c.sampleCount === 'number' && c.sampleCount > 0
+    && typeof c.sampleCount === 'number' && Number.isFinite(c.sampleCount) && c.sampleCount >= 0
     && typeof c.calibratedAt === 'string';
 }
 
