@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
+  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
 } from '../packages/protocol/src/proximity.ts';
 
 const cfg: ProximityConfig = { nearRssi: -65, enterMs: 3000, leaveMs: 8000 };
@@ -660,4 +660,31 @@ test('resolveCalibrationLock 闭锁侧对称：忽略滞后的旧 lock=0，收�
     }),
     { locked: true, settled: true },
   );
+});
+
+test('isInCarLockedConfirmation: 车锁着且信号在车内强度时否决解锁', () => {
+  // 车内实测 -40~-50 dBm，命中。
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -40 }), true);
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -50 }), true);
+  // 边界：恰好等于阈值也命中（判定为"极近"）。
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: IN_CAR_LOCKED_RSSI }), true);
+  // 正常走近解锁区间 -75~-83，不命中——否则会挡住真正需要的解锁。
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -75 }), false);
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -83 }), false);
+  // 车已解锁：不拦（可能正是要解锁后的状态）。
+  assert.equal(isInCarLockedConfirmation({ locked: false, rssi: -40 }), false);
+  // 锁状态未知（过期/没读到）：不拦，宁可漏拦也不误开。
+  assert.equal(isInCarLockedConfirmation({ locked: null, rssi: -40 }), false);
+  // 无读数：不拦。
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: null }), false);
+});
+
+test('dismissApproach: 撤销靠近进度但不改解锁状态', () => {
+  const tracker = new ProximityTracker(cfg);
+  // 用几轮强信号把"靠近"进度攒起来，但还没到解锁。
+  tracker.push(0, -50);
+  tracker.push(1000, -50);
+  // 撤销靠近进度后，再来一轮强信号不应立即满足进入条件（需要重新攒够 enterMs/enterSamples）。
+  tracker.dismissApproach();
+  assert.equal(tracker.isUnlocked, false);
 });

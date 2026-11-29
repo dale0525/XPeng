@@ -142,8 +142,14 @@ function Shell() {
     // 不主动补拉，解闭锁的两个否决门控会在保质期后自动失效——2026-11-24 等红灯
     // 90 秒后座椅状态过期、在车内自动解锁 4 次，就是这条缺失的直接后果；
     // 同一天离车后连续 7 次云端闭锁、22 秒内连解 4 次，也是车锁缓存没有续期。
+    //
+    // 必须"读到状态才算续期成功"：MQTT 断开时 readStatus 直接返回 null（state≠online），
+    // 老写法 `.catch(()=>{})` 把 null 当成功吞掉，日志里看不出续期已经失败——2026-11-29
+    // 12:06 断开后正是这样，座椅状态 61 秒过期、门控放行、在车内自动解锁。这里让 null
+    // 抛错，由 ble.ts 的 catch 记一行 `vehicle state refresh failed`，不再假装成功。
     bleLink.setVehicleStateRefresher(async () => {
-      await carLink.readStatus().catch(() => {});
+      const s = await carLink.readStatus().catch(() => null);
+      if (!s) throw new Error('readStatus returned null (offline or timeout)');
     });
     // 详细日志开关：重启后要恢复，否则用户以为还开着、实际已经回到只记关键事件。
     native.storageGet(StorageKey.proximityVerboseLog).then((saved) => {

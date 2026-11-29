@@ -214,6 +214,17 @@ export class ProximityTracker {
     this.recentMisses = [];
   }
 
+  /**
+   * 清空"靠近"进度，不改解锁状态。
+   *
+   * 车内强信号兜底（isInCarLockedConfirmation）命中时调用：此时既不该累积靠近样本
+   * （否则信号一直很强，一旦兜底短暂失效就立刻满足解锁），也不该整体 calibrate（车锁
+   * 没变、不需要翻状态）。只把 nearTimes 清掉即可。
+   */
+  dismissApproach(): void {
+    this.nearTimes = [];
+  }
+
   /** 喂一条样本；返回本条触发的动作，没有则 undefined。 */
   push(t: number, rssi: number | null): ProximityAction | undefined {
     // 漏扫一轮不代表远近变化：既不算"靠近"，也**不**算"离开"。原实现把 null 当
@@ -522,4 +533,31 @@ export function resolveCalibrationLock(input: {
     return { locked: raw, settled: true };
   }
   return { locked: null, settled: false };
+}
+
+/**
+ * 车内强信号兜底：车锁着、且信号强到几乎贴在一起时，否决自动解锁。
+ *
+ * 为什么需要它：等红灯误解锁的根治靠 `driver_seat_state`（见 decideUnlockGate），
+ * 但那个字段只在变化时推送、且有 60 s 保质期；一旦续期拉取失败（MQTT 断开时
+ * `readStatus` 直接返回 null、续期假成功），人体传感器一过期门控就失效——2026-11-29
+ * 12:06:53 就是在「MQTT 12:06:02 断开、座椅状态 61.4 s 过期」时于车内自动解锁。
+ *
+ * 而**车锁状态**是更可靠的一条：要下车必须从里面开门，开门车就解锁了。所以
+ * 「车锁着 + 人在车内极近（实测 -40~-50 dBm）」这个组合，与「人从外面走回车门」的
+ * 「车锁着 + -75~-83 dBm」在信号上有清晰分界。用它兜底：人体传感器过期、但信号仍在
+ * 车内强度且车还锁着时，不解锁，避免等红灯/车内等人时误开车门。
+ *
+ * 只用新鲜的锁状态（过期则无法判断，放行——宁可漏拦也不误开）。阈值取车内与正常
+ * 靠近信号之间的安全带（-60：车内 -40~-50 命中，走近解锁 -75~-83 不命中）。
+ */
+export const IN_CAR_LOCKED_RSSI = -60;
+
+export function isInCarLockedConfirmation(input: {
+  /** 车是否锁着；null 表示不知道。 */
+  locked: boolean | null;
+  /** 本轮 RSSI。 */
+  rssi: number | null;
+}): boolean {
+  return input.locked === true && typeof input.rssi === 'number' && input.rssi >= IN_CAR_LOCKED_RSSI;
 }

@@ -7,7 +7,7 @@ import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-co
 import { decideRetry } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
+import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import {
   DEFAULT_SUPPRESSION, decideLinkUnderSuppression, suppressReason, suppressionPlan, type GeoPoint, type ProximitySuppression,
@@ -1031,8 +1031,28 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
   }
   const action = proximityTracker.push(Date.now(), rssi);
   if (action) {
-    logProximityTrigger(action, rssi);
-    void runProximityAction(action);
+    // 车内强信号兜底（第二道）：只在"人体传感器已不可用"时才启用。
+    //
+    // 根治等红灯误解锁的是 driver_seat_state（decideUnlockGate），但它有 60 s 保质期、
+    // 且 MQTT 断开时续期拉不到真值。一旦它过期/为空，门控就放行——2026-11-29 12:06:53
+    // 就是这样（12:06:02 断开、座椅状态 61 s 过期）在车内自动解锁。
+    //
+    // 所以：**仅当座椅状态不新鲜（过期或未知）**时，才用「车锁着 + 车内极近信号」兜底。
+    // 座椅新鲜且明确"驾驶位无人"时不动手——那种正是人走回车旁，哪怕他贴着门信号很强也
+    // 该让他解锁。锁状态用刚解析的 effectiveLocked（已含 TTL），过期即 null、不拦。
+    const seatFresh =
+      vehicleSeated !== null && Date.now() - vehicleSeated.at <= SEAT_STATE_TTL_MS;
+    if (
+      action === 'unlock' &&
+      !seatFresh &&
+      isInCarLockedConfirmation({ locked: effectiveLocked, rssi })
+    ) {
+      proximityTracker.dismissApproach();
+      void bridge.logProximity(`unlock suppressed: in-car locked (seat stale) rssi=${rssi}`);
+    } else {
+      logProximityTrigger(action, rssi);
+      void runProximityAction(action);
+    }
   }
 }
 
