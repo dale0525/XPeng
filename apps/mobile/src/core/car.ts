@@ -13,7 +13,7 @@ import {
 } from '@xpeng/protocol/src/mqtt';
 import { COMMANDS, READ_STATUS, type CommandDef } from '@xpeng/protocol/src/commands';
 import type { MqttAccount, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { acceptPush, IPUSH_WINDOW_MS } from '@xpeng/protocol/src/status-freshness';
+import { acceptPush, IPUSH_WINDOW_MS, statusReplySettles } from '@xpeng/protocol/src/status-freshness';
 import {
   decideNetworkChangeAction,
   NETWORK_SWITCH_DEBOUNCE_MS,
@@ -39,7 +39,14 @@ type LinkListener = (s: LinkState, reason?: string) => void;
 class CarLink {
   private state: LinkState = 'idle';
   private listeners = new Set<LinkListener>();
-  private pending = new Map<string, (r: CommandResult) => void>();
+  /**
+   * 等待中的请求。回调返回**是否终结这次等待**：只有终结才删条目。
+   *
+   * 车端对一次查询会回两段（`msg_ref` 相同）：先是只带 `digital_vehicle` 的确认帧，
+   * 无 `instant`；0.17–0.42 s 后才是带 `instant` 的完整快照（实测
+   * `work/live/p2-probe.jsonl:1-2`）。若第一段就到点删条目，第二段永远配不上。
+   */
+  private pending = new Map<string, (r: CommandResult) => boolean>();
   private unsubs: Array<() => void> = [];
   private account: MqttAccount | null = null;
   private lastStatus: VehicleStatus | null = null;
@@ -308,7 +315,10 @@ class CarLink {
       def.msgContent,
     );
     const waiter = new Promise<CommandResult>((resolve) => {
-      this.pending.set(msgId, resolve);
+      this.pending.set(msgId, (r) => {
+        resolve(r);
+        return true;
+      });
       setTimeout(() => {
         if (this.pending.delete(msgId)) {
           resolve({ msgId, ok: false, error: '车辆未回执（超时）' });
@@ -335,17 +345,19 @@ class CarLink {
     );
     const got = new Promise<VehicleStatus | null>((resolve) => {
       this.pending.set(msgId, (r) => {
+        // 无 `instant` 只是查询被受理的确认帧，不是结果：不终结，继续等第二段。
+        // 2026-11-30 实测：若在此判 null 并删条目，随后 0.17–0.42 s 到达的完整快照
+        // 就配不上了，续期每 30 s 必失败一次（全天 1117 次）。
+        if (!statusReplySettles({ ok: r.ok, echo: r.echo })) return false;
         if (!r.ok || !r.echo) {
           resolve(null);
-          return;
+          return true;
         }
         // st=19 的回执把整包状态直接放在 msg_content 里（顶层就是 msg/code/instant/
-        // interval/digital_vehicle），没有额外的 status 子键。判据取 `instant`：
-        // 车控指令的回执只有 `{code:200}`，把它当状态写进界面会让所有字段变空
-        // （实测「打开遮阳帘」后整页变成「—」）。
+        // interval/digital_vehicle），没有额外的 status 子键。
         // 派发由 handleDownlink 统一做，这里只负责结束等待。
-        const status = r.echo as VehicleStatus;
-        resolve(status.instant ? status : null);
+        resolve(r.echo as VehicleStatus);
+        return true;
       });
       setTimeout(() => {
         if (this.pending.delete(msgId)) resolve(null);
@@ -403,23 +415,26 @@ class CarLink {
     }
 
     if (!resolve) return;
-    this.pending.delete(msg.msg_ref);
     const code = content?.code;
     // 本次查询的回执是权威快照：开一个短窗口挡掉紧跟着到达的过期推送。
     // 实测迟到的旧快照在回执后 3.19 s 到达，窗口取 6 s 留余量：这期间不采纳非回执推送，
     // 界面停在刚查到的权威值上。真正的变化车端会在 6 s 后再推，不会丢。
     if (content?.instant) this.ignorePushesUntil = Date.now() + IPUSH_WINDOW_MS;
-    resolve({
+    // 由回调决定是否终结：st=19 的确认帧（无 instant）不终结，等同一 msg_ref 的完整快照。
+    const done = resolve({
       msgId: msg.msg_ref,
       ok: code === 200 || code === undefined,
       echo: content,
       error: code !== 200 && code !== undefined ? `车辆返回 ${code}` : undefined,
     });
+    if (done) this.pending.delete(msg.msg_ref);
   }
 
   private failAllPending(reason: string) {
-    for (const [, resolve] of this.pending) resolve({ msgId: '', ok: false, error: reason });
-    this.pending.clear();
+    for (const [id, resolve] of this.pending) {
+      resolve({ msgId: '', ok: false, error: reason });
+      this.pending.delete(id);
+    }
   }
 }
 

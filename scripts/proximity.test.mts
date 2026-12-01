@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
+  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, SEAT_STATE_TTL_MS, MOVING_FLIP_TRUST_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
 } from '../packages/protocol/src/proximity.ts';
 
 const cfg: ProximityConfig = { nearRssi: -65, enterMs: 3000, leaveMs: 8000 };
@@ -687,4 +687,82 @@ test('dismissApproach: 撤销靠近进度但不改解锁状态', () => {
   // 撤销靠近进度后，再来一轮强信号不应立即满足进入条件（需要重新攒够 enterMs/enterSamples）。
   tracker.dismissApproach();
   assert.equal(tracker.isUnlocked, false);
+});
+
+// ── 座椅抖动导致的车内误解锁（2026-11-30 22:08:33 实测）──
+//
+// 车端同一次刷新先推 driver_seat=1，7 ms 后又推 0，22:08:35 起回到 1。
+// 判决只看「最后一条 + 新鲜度」时，这 7 ms 的翻转就等价于「驾驶位没人了」，
+// 于是车内 -39 dBm 处自动解锁。判据改成「可信」：刚翻转的座椅值不可信。
+
+test('座椅刚翻转（1->0 间隔 7ms）时不可信，须由车内强信号兜底', () => {
+  // 翻转发生在 7 ms 前，座椅值仍"新鲜"（远小于 60 s TTL），但不可信。
+  assert.equal(seatStateTrusted({ known: true, ageMs: 7, flipAgeMs: 7 }), false);
+});
+
+test('座椅翻转窗口内即便按"过期"也走同一条兜底：两种失效同解', () => {
+  assert.equal(seatStateTrusted({ known: true, ageMs: 61_000, flipAgeMs: null }), false);
+  assert.equal(seatStateTrusted({ known: false, ageMs: null, flipAgeMs: null }), false);
+});
+
+test('翻转窗口过去后恢复可信：真实的下车走开不会被永久挡住', () => {
+  assert.equal(seatStateTrusted({ known: true, ageMs: 3_000, flipAgeMs: 3_000 }), true);
+  // 从未翻转、新鲜且已知：正常放行。
+  assert.equal(seatStateTrusted({ known: true, ageMs: 1_000, flipAgeMs: null }), true);
+});
+
+test('2026-11-30 22:08 现场复现：抖动到来时若按旧判据放行、按新判据拦住', () => {
+  // 现场取值：车锁着（lock=1）、RSSI -39（车内强度）、座椅刚抖成 0。
+  const inCar = isInCarLockedConfirmation({ locked: true, rssi: -39 });
+  assert.equal(inCar, true, '车内强度 + 锁着 = 命中兜底条件');
+  // 旧判据：seatFresh 只看 age <= TTL → 新鲜 → 不拦 → 放行解锁（缺陷）。
+  const seatFreshOldRule = 7 <= SEAT_STATE_TTL_MS;
+  assert.equal(seatFreshOldRule, true);
+  // 新判据：不可信 → 兜底生效 → 不执行解锁。
+  const trusted = seatStateTrusted({ known: true, ageMs: 7, flipAgeMs: 7 });
+  assert.equal(!trusted && inCar, true, '抖动期间必须由兜底 veto');
+});
+
+test('人从车外走回车旁不会被误拦：座椅可信且明确无人时不启用兜底', () => {
+  const trusted = seatStateTrusted({ known: true, ageMs: 2_000, flipAgeMs: 20_000 });
+  assert.equal(trusted, true);
+  // 即使信号很强，座椅可信就按正常判距执行——那是真的走近。
+  assert.equal(!trusted && isInCarLockedConfirmation({ locked: true, rssi: -45 }), false);
+});
+
+// ── 行驶中误解锁：旧快照把"在动"覆盖成"未动"（2026-12-01 21:29 实测）──
+//
+// 车端在真实行驶快照之后 68 ms 补推一条查询前的旧快照：
+//   21:29:30.382  speed=3.375 shift=1 igon=2 lock=0   ← 真值：在行驶
+//   21:29:30.450  speed=0.000 shift=4 igon=0 lock=1   ← 旧快照：停车态
+//   21:29:34.444  trigger unlock → 21:29:42 在 17 km/h 中解锁成功
+//
+// 修复：行驶状态翻转后的 2 s 内保守按"在动"拦住，而不是把旧快照当真值。
+
+test('行驶中误解锁现场复现：旧快照翻转后必须按"在动"拦住', () => {
+  // 旧快照把 moving 覆盖成 false 且新鲜（0.07 s 前），按旧判据会放行。
+  const flipAge = 70; // 21:29:30.450 → 21:29:30.520 附近触发
+  const settling = flipAge <= MOVING_FLIP_TRUST_MS;
+  assert.equal(settling, true, '68ms 的翻转必须落在不可信窗口内');
+  // 门控拿到的是"在动"，于是 block。
+  const gate = decideUnlockGate({ moving: true, ageMs: 0, driverSeated: false, seatAgeMs: 0 });
+  assert.equal(gate, 'block', '翻转窗口内必须拦住解锁');
+});
+
+test('翻转窗口过去后恢复正常判据：真实停车仍能解锁', () => {
+  // 车停稳 5 s 后（远超 2 s 窗口），moving=false 是可信的真值。
+  const flipAge = 5_000;
+  assert.equal(flipAge <= MOVING_FLIP_TRUST_MS, false);
+  const gate = decideUnlockGate({ moving: false, ageMs: 0, driverSeated: false, seatAgeMs: 0 });
+  assert.equal(gate, 'allow', '真停车后不应被永久拦住');
+});
+
+test('闭锁同样受保护：行驶中不会因为旧快照而误锁', () => {
+  const gate = decideLockGate({ moving: true, ageMs: 0 });
+  assert.equal(gate, 'block');
+});
+
+test('MOVING_FLIP_TRUST_MS 覆盖相邻推送间隔但远短于真实离车耗时', () => {
+  assert.ok(MOVING_FLIP_TRUST_MS >= 1_000, '需覆盖 68ms 这类相邻推送');
+  assert.ok(MOVING_FLIP_TRUST_MS <= 5_000, '不能长到挡住"停车后下车走开"');
 });

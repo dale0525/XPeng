@@ -7,7 +7,7 @@ import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-co
 import { decideRetry } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
+import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, MOVING_FLIP_TRUST_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import {
   DEFAULT_SUPPRESSION, decideLinkUnderSuppression, suppressReason, suppressionPlan, type GeoPoint, type ProximitySuppression,
@@ -585,6 +585,15 @@ let appForeground = AppState.currentState === 'active';
 let vehicleMoving: { moving: boolean; at: number } | null = null;
 
 /**
+ * 行驶状态最近一次翻转的时刻。
+ *
+ * 车端会在一份真实行驶快照之后几十毫秒补推一条**查询前的旧快照**，把 moving
+ * 覆盖成「未动」——2026-12-01 21:29:30.382 speed=3.4 → 21:29:30.450 speed=0，
+ * 4 秒后在 17 km/h 行驶中解锁。翻转后留不可信窗口，期间保守按「在动」拦住。
+ */
+let vehicleMovingFlippedAt: number | null = null;
+
+/**
  * 车辆是否已锁（`driver_door_lock_st === 1`）。
  *
  * 用来校准判距器的「是否解锁」状态——解闭锁的真实结果只有车知道，本地"我发成功了"
@@ -611,6 +620,15 @@ function markActionLockSettling(action: ProximityAction): void {
  * 过期即视为不知道，退回不拦（见 decideUnlockGate）。
  */
 let vehicleSeated: { seated: boolean; at: number } | null = null;
+
+/**
+ * 座椅值最近一次翻转的时刻。
+ *
+ * 车端同一次刷新可能先推 1 再推 0（实测 7 ms 间隔），只看「最后一条 + 新鲜度」
+ * 的话，7 ms 的抖动就等于「驾驶位刚刚没人了」——2026-11-30 22:08:33 就是这样
+ * 在车内 -39 dBm 处自动解锁。翻转后留一个不可信窗口，期间退回车内强信号兜底。
+ */
+let vehicleSeatFlippedAt: number | null = null;
 
 /**
  * 云端锁车通道：蓝牙发不出去时用它兜底。
@@ -853,19 +871,31 @@ async function runProximityAction(action: ProximityAction): Promise<void> {
   const movingAge = moving ? Date.now() - moving.at : undefined;
   const seated = vehicleSeated;
   const seatAge = seated ? Date.now() - seated.at : undefined;
+  // 刚翻转的行驶状态不可信，此时**保守地按"在动"拦住**，而不是当成"没在动"或
+  // "不知道"放行。2026-12-01 21:29:30 实测：车端在真实行驶快照（speed=3.4、
+  // shift=1）之后 68 ms 补推了一条查询前的旧快照（speed=0、shift=4、igon=0），
+  // 把它当真值就在 17 km/h 行驶中解锁了。行驶中误解锁会直接伤人，是这里唯一
+  // 值得用"宁可漏解、不可误开"换取的场景。
+  const movingNow = Date.now();
+  const movingFlipAge = vehicleMovingFlippedAt === null ? null : movingNow - vehicleMovingFlippedAt;
+  const movingSettling = movingFlipAge !== null && movingFlipAge <= MOVING_FLIP_TRUST_MS;
+  const movingVerdict = movingSettling ? true : (moving?.moving ?? null);
+  const movingAgeArg = movingSettling ? 0 : movingAge;
   const gate = action === 'unlock'
     ? decideUnlockGate({
-        moving: moving?.moving ?? null,
-        ageMs: movingAge,
+        moving: movingVerdict,
+        ageMs: movingAgeArg,
         driverSeated: seated?.seated ?? null,
         seatAgeMs: seatAge,
       })
-    : decideLockGate({ moving: moving?.moving ?? null, ageMs: movingAge });
+    : decideLockGate({ moving: movingVerdict, ageMs: movingAgeArg });
   if (gate === 'block') {
-    // 两种否决要分开记：行驶中与「人坐在驾驶位」是不同原因，事后排查不能混在一起。
-    const why = seated?.seated === true && moving?.moving !== true
-      ? 'driver seated'
-      : 'vehicle moving';
+    // 三种否决要分开记：行驶中、翻转保护、人坐在驾驶位是不同原因，事后排查不能混。
+    const why = movingSettling
+      ? 'vehicle moving (state just flipped)'
+      : seated?.seated === true && moving?.moving !== true
+        ? 'driver seated'
+        : 'vehicle moving';
     void bridge.logProximity(`action=${action} blocked: ${why}`);
     proximityBusy = false;
     return;
@@ -1031,24 +1061,34 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
   }
   const action = proximityTracker.push(Date.now(), rssi);
   if (action) {
-    // 车内强信号兜底（第二道）：只在"人体传感器已不可用"时才启用。
+    // 车内强信号兜底（第二道）：座椅值不可信时启用。
     //
-    // 根治等红灯误解锁的是 driver_seat_state（decideUnlockGate），但它有 60 s 保质期、
-    // 且 MQTT 断开时续期拉不到真值。一旦它过期/为空，门控就放行——2026-11-29 12:06:53
-    // 就是这样（12:06:02 断开、座椅状态 61 s 过期）在车内自动解锁。
+    // 根治等红灯误解锁的是 driver_seat_state（decideUnlockGate），但它有两个失效口：
+    // ① 60 s 保质期 + MQTT 断开时续期拉不到真值（2026-11-29 12:06:53：12:06:02 断开、
+    //    座椅状态 61 s 过期，在车内自动解锁）；
+    // ② 推送抖动：同一次刷新先推 1 再推 0，间隔 7 ms（2026-11-30 22:08:33），
+    //    「新鲜」但值是错的，门控照样放行，在 -39 dBm 车内解锁。
     //
-    // 所以：**仅当座椅状态不新鲜（过期或未知）**时，才用「车锁着 + 车内极近信号」兜底。
-    // 座椅新鲜且明确"驾驶位无人"时不动手——那种正是人走回车旁，哪怕他贴着门信号很强也
-    // 该让他解锁。锁状态用刚解析的 effectiveLocked（已含 TTL），过期即 null、不拦。
-    const seatFresh =
-      vehicleSeated !== null && Date.now() - vehicleSeated.at <= SEAT_STATE_TTL_MS;
+    // 所以判据不是「新鲜」，而是「可信」（seatStateTrusted：已知 + 未过期 + 未刚翻转）。
+    // 不可信时用「车锁着 + 车内极近信号」兜底；座椅可信且明确"驾驶位无人"时不动手——
+    // 那种正是人走回车旁，哪怕贴着门信号很强也该让他解锁。锁状态用刚解析的
+    // effectiveLocked（已含 TTL），过期即 null、不拦。
+    const seatNow = Date.now();
+    const seatTrusted = seatStateTrusted({
+      known: vehicleSeated !== null,
+      ageMs: vehicleSeated === null ? null : seatNow - vehicleSeated.at,
+      flipAgeMs: vehicleSeatFlippedAt === null ? null : seatNow - vehicleSeatFlippedAt,
+    });
     if (
       action === 'unlock' &&
-      !seatFresh &&
+      !seatTrusted &&
       isInCarLockedConfirmation({ locked: effectiveLocked, rssi })
     ) {
       proximityTracker.dismissApproach();
-      void bridge.logProximity(`unlock suppressed: in-car locked (seat stale) rssi=${rssi}`);
+      const why = vehicleSeated === null ? 'seat unknown'
+        : seatNow - vehicleSeated.at > SEAT_STATE_TTL_MS ? 'seat stale'
+          : 'seat just flipped';
+      void bridge.logProximity(`unlock suppressed: in-car locked (${why}) rssi=${rssi}`);
     } else {
       logProximityTrigger(action, rssi);
       void runProximityAction(action);
@@ -1503,6 +1543,9 @@ export const bleLink = {
    * 是否过期（见 MOVING_STATE_TTL_MS），避免车已停下却因缓存仍停在"在动"而永久不解锁。
    */
   setVehicleMoving(moving: boolean | null) {
+    if (moving !== null && vehicleMoving !== null && vehicleMoving.moving !== moving) {
+      vehicleMovingFlippedAt = Date.now();
+    }
     vehicleMoving = moving === null ? null : { moving, at: Date.now() };
   },
   /** 详细日志开关（运行时值）；落盘由设置页负责。 */
@@ -1513,8 +1556,11 @@ export const bleLink = {
   },
   /** 注入云端锁车兜底（App 层用 carLink.send 实现）。 */
   setCloudLockFallback(fn: (() => Promise<boolean>) | null) { cloudLock = fn; },
-  /** 更新驾驶位是否有人；传 null 表示不知道。 */
+  /** 更新驾驶位是否有人；传 null 表示不知道。取值一变就记下翻转时刻。 */
   setVehicleSeated(seated: boolean | null) {
+    if (seated !== null && vehicleSeated !== null && vehicleSeated.seated !== seated) {
+      vehicleSeatFlippedAt = Date.now();
+    }
     vehicleSeated = seated === null ? null : { seated, at: Date.now() };
   },
   /** 注入周期拉车辆状态的实现（App 层用 carLink.readStatus）。 */

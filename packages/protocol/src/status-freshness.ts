@@ -43,3 +43,27 @@ export function acceptPush(args: {
 }
 
 
+
+/**
+ * st=19 查询的回执是否**终结**这次等待。
+ *
+ * 车端对一次查询回两段，`msg_ref` 相同（实测 `work/live/p2-probe.jsonl:1-2`）：
+ *
+ *     0.942s  code=200 只有 digital_vehicle、**无 instant**    ← 受理确认，不是结果
+ *     1.110s  code=200 带 instant/interval                   ← 真正的完整快照
+ *
+ * 第一段就删掉 pending 的话，0.17–0.42 s 后到达的第二段永远配不上，续期每 30 s
+ * 必失败一次（2026-11-30 全天 1117 次 `readStatus returned null`）。所以判据不是
+ * 「收到回执」，而是「收到带 instant 的回执」。
+ *
+ * 放这里而非 car.ts：car.ts 顶层 import 了 React Native，node 下无法加载，规则没法测。
+ */
+export function statusReplySettles(input: {
+  ok: boolean;
+  /** 回执的 msg_content；缺 instant 即受理确认帧。 */
+  echo: { instant?: unknown } | null | undefined;
+}): boolean {
+  if (!input.ok) return true;
+  if (!input.echo) return true;
+  return input.echo.instant !== undefined;
+}

@@ -553,6 +553,57 @@ export function resolveCalibrationLock(input: {
  */
 export const IN_CAR_LOCKED_RSSI = -60;
 
+/**
+ * 座椅状态翻转之后的「不可信窗口」。
+ *
+ * 车端推送不是原子快照：同一次状态刷新可能先后推出两条互斥的 `driver_seat_state`
+ * （2026-11-30 22:08:33.524 推 `driver_seat=1`，7 ms 后 22:08:33.531 又推 `0`，
+ * 22:08:35.552 起回到 `1` 并保持整段行驶）。门控只看「最后一条 + 新鲜度」，
+ * 于是 7 ms 的抖动等价于「驾驶位刚刚没人了」，把等红灯误判成走近。
+ *
+ * 翻转之后这段时间里座椅值按「不可信」处理——退回与过期同一条兜底路径，
+ * 而不是当成一条新鲜真值。取 2 s：覆盖相邻两条推送的到达间隔，又短到不会
+ * 挡住「下车后走回车旁」（那段行程远不止 2 s）。
+ */
+export const SEAT_FLIP_TRUST_MS = 2_000;
+
+/**
+ * 座椅值是否可作门控依据。不可信（未知 / 过期 / 刚翻转）一律 false，
+ * 调用方据此退回「车锁着 + 车内强度信号」的兜底 veto，而不是放行解锁。
+ */
+export function seatStateTrusted(input: {
+  known: boolean;
+  /** 该值距今多久；null 表示没有时刻可用。 */
+  ageMs: number | null;
+  /** 距最近一次取值翻转多久；null 表示从未翻转。 */
+  flipAgeMs: number | null;
+  ttlMs?: number;
+}): boolean {
+  if (!input.known || input.ageMs === null) return false;
+  if (input.ageMs > (input.ttlMs ?? SEAT_STATE_TTL_MS)) return false;
+  if (input.flipAgeMs !== null && input.flipAgeMs <= SEAT_FLIP_TRUST_MS) return false;
+  return true;
+}
+
+/**
+ * 行驶状态翻转后的「不可信窗口」。
+ *
+ * 与座椅抖动同源、但后果更严重：车端会在一份真实行驶快照之后几十毫秒补推一条
+ * **查询前的旧快照**。2026-12-01 21:29:30 实测：
+ *
+ *     21:29:30.382  speed=3.375  shift=1 igon=2 lock=0   ← 真值：在行驶
+ *     21:29:30.450  speed=0.000  shift=4 igon=0 lock=1   ← 旧快照：停车态
+ *     21:29:34.444  trigger unlock（4 秒后）
+ *     21:29:42.223  action=unlock ok                     ← 车以 17 km/h 在跑
+ *
+ * 门控只看「最后一条 + 保质期」，旧快照把 `vehicleMoving` 覆盖成"未动"就放行了。
+ * 而行驶中误解锁比等红灯误解锁更危险：车正在动，开门会直接伤人。
+ *
+ * 所以翻转之后这段时间里按「不知道」处理。取 2 s：覆盖相邻两条推送的到达间隔，
+ * 又远短于"停车→下车→走开"的真实耗时，不会挡住正常的离车闭锁。
+ */
+export const MOVING_FLIP_TRUST_MS = 2_000;
+
 export function isInCarLockedConfirmation(input: {
   /** 车是否锁着；null 表示不知道。 */
   locked: boolean | null;
