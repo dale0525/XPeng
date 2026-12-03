@@ -390,15 +390,21 @@ export const MOVING_STATE_TTL_MS = 30_000;
 export const SEAT_STATE_TTL_MS = 60_000;
 
 /**
- * 解锁门控：车在动、或人正坐在驾驶位上，都不自动解锁。
+ * 驻车档（P 档）的 `instant.drive.shift_state` 枚举值。
+ * 跨 3 周 21692 条实车日志核验：1=D、3=R、4=P。
+ */
+export const SHIFT_STATE_PARK = 4;
+
+/**
+ * 解锁门控：车在动、不在 P 档、或人正坐在驾驶位上，都不自动解锁。
  *
- * 后者治的是等红灯误解锁（2026-11-23 实测）：车停下时车速归零（`v=1 → v=0`），
- * 同时行车自动落锁让车锁变「已锁」，判距器被车锁校准成"人不在附近"；而人在车内
- * 信号极强（实测 -50），1.5 秒内就满足进入条件 → 停个红灯车自己解锁了。
- * 「车速归零 + 驾驶位有人」正是等红灯的特征，而下车走开时驾驶位必然回到 0，
- * 所以用 driver_seat_state 能把这两人车不分的场景区分开。
+ * 后两者治的是等红灯与车内刚挂档时的误解锁：
+ * - 2026-11-23 实测等红灯：车停下时车速归零（`v=1 → v=0`），行车落锁让车锁变「已锁」，
+ *   人在车内信号极强（-50 dBm），用 `driver_seat_state` 区分人与走近；
+ * - 2026-12-03 22:45:43 实测：车已挂 D 档（`shift=1`），旧快照却把 `speed=0` 与
+ *   `driver_seat=0` 推回来并撑破了 10 s 翻转窗。非 P 档下绝不该自动解锁。
  *
- * 拿不到驾驶位状态（null）或已过期时**不拦**：最坏回到未加这条门控的行为，
+ * 拿不到状态（null）或已过期时**不拦**：最坏回到未加该门控的行为，
  * 而不能因为缺数据让真正走近的人解不开锁。
  */
 export function decideUnlockGate(input: {
@@ -409,11 +415,20 @@ export function decideUnlockGate(input: {
   driverSeated?: boolean | null;
   /** 驾驶位状态的年龄（ms）。 */
   seatAgeMs?: number;
+  /** 车辆是否处于非 P 档（shift_state !== SHIFT_STATE_PARK）。null/省略表示不知道。 */
+  notInPark?: boolean | null;
+  /** 挡位状态的年龄（ms）。 */
+  shiftAgeMs?: number;
 }): 'allow' | 'block' {
   // 人在驾驶位上：无论车速如何都不该自动解锁——他要解锁会自己开门/按键。
   if (input.driverSeated === true) {
     const seatFresh = typeof input.seatAgeMs !== 'number' || input.seatAgeMs <= SEAT_STATE_TTL_MS;
     if (seatFresh) return 'block';
+  }
+  // 非 P 档（D/R/N）：挂着行车挡位时绝不自动解锁，哪怕车速归零且座椅被旧快照覆盖。
+  if (input.notInPark === true) {
+    const shiftFresh = typeof input.shiftAgeMs !== 'number' || input.shiftAgeMs <= MOVING_STATE_TTL_MS;
+    if (shiftFresh) return 'block';
   }
   if (input.moving !== true) return 'allow';
   // 过期保护：MQTT 只在状态变化时推送（实测静止车辆 60 秒零推送）。若车停下后
@@ -618,4 +633,83 @@ export function isInCarLockedConfirmation(input: {
   rssi: number | null;
 }): boolean {
   return input.locked === true && typeof input.rssi === 'number' && input.rssi >= IN_CAR_LOCKED_RSSI;
+}
+
+/**
+ * 「人在车内时车落锁」闩锁状态（纯数据，避免 ble.ts 把转换规则藏在闭包里没法单测）。
+ */
+export interface InCarLockState {
+  /** 是否确认过车处于未锁态（收到过 lock=0 或刚 unlock 成功）。 */
+  confirmedUnlocked: boolean;
+  /** 车在手机处于车内极近信号（>= IN_CAR_LOCKED_RSSI）时从解锁变为已锁；离车或重开锁前不自动解锁。 */
+  lockedWhileInCar: boolean;
+}
+
+export const INITIAL_IN_CAR_LOCK_STATE: InCarLockState = {
+  confirmedUnlocked: false,
+  lockedWhileInCar: false,
+};
+
+/**
+ * 推进「人在车内时车落锁」闩锁。
+ *
+ * 2026-12-03 22:45:43 实测：22:45:20 正常走近解锁后人上车落座，RSSI 连续 23 s 都在
+ * -40~-59 dBm（始终在车内）；22:45:31 车端推来旧快照 `lock=1 driver_seat=0`，并持续推着
+ * `driver_seat=0 lock=1` 长达 12.2 s，撑破了 10 s 座椅翻转窗导致车内二次解锁。
+ *
+ * 物理事实：若车从「已确认未锁」变「已锁」的那一刻，手机正处于车内极近信号（>= -60 dBm），
+ * 人不可能在不先离开车内的前提下“从车外重新走近”：
+ * - 置位：`effectiveLocked === true`、当前 `rssi >= -60 dBm`、且此前确认处于未锁态；
+ * - 清除：① 车回到已解锁（`effectiveLocked === false`）；② 信号离开车内（`rssi === null` 或 `< -60 dBm`）。
+ *
+ * 关键保护：未确认过解锁（如从车外快步走到已锁车门旁、或解锁失败重试）时 `confirmedUnlocked` 为 false，
+ * 绝不会误置位挡住正常走近解锁。
+ */
+export function stepInCarLockState(
+  state: InCarLockState,
+  input: {
+    /** 本轮解析出的有效车锁状态（resolveCalibrationLock 结果）；null 表示未知或沉降中。 */
+    effectiveLocked: boolean | null;
+    /** 本轮 RSSI；null 表示断链/未扫到。 */
+    rssi: number | null;
+  },
+): InCarLockState {
+  if (input.effectiveLocked === false) {
+    return { confirmedUnlocked: true, lockedWhileInCar: false };
+  }
+  if (input.rssi === null || input.rssi < IN_CAR_LOCKED_RSSI) {
+    return {
+      confirmedUnlocked: input.effectiveLocked === true ? false : state.confirmedUnlocked,
+      lockedWhileInCar: false,
+    };
+  }
+  if (input.effectiveLocked === true) {
+    return {
+      confirmedUnlocked: false,
+      lockedWhileInCar: state.lockedWhileInCar || state.confirmedUnlocked,
+    };
+  }
+  return state;
+}
+
+/**
+ * `prepareV2` 准备好车辆材质后，是否应当立刻调用 `holdLink` 预热常驻 BLE 连接。
+ *
+ * 2026-12-03 04:41 实测：凌晨手机在家连着 WiFi（已命中抑制），后台 token 续期后
+ * `App.tsx` 调 `autoPrepareV2` → `prepareV2` 无条件 `holdLink`，导致连续吃 9 次 GATT 133、
+ * 在 -95 dBm 边缘硬连上鉴权、6 秒后又被 WiFi 抑制释放（2026-12-02 10:47 同样发生）。
+ *
+ * 规则与 `setForeground` 保持一致：
+ * - 命中抑制（WiFi/地点）：绝不主动建连；
+ * - 靠近解闭锁开启时：连还是扫由两态机（`setProximityEnabled`）接管，不抢先 `holdLink`；
+ * - 仅「未开判距 + 在前台 + 未命中抑制」时预热常驻连接，供手动车控秒发。
+ */
+export function shouldHoldLinkAfterPrepare(input: {
+  proximityEnabled: boolean;
+  foreground: boolean;
+  suppressed: boolean;
+}): boolean {
+  if (input.suppressed) return false;
+  if (input.proximityEnabled) return false;
+  return input.foreground;
 }

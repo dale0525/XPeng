@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, SEAT_STATE_TTL_MS, SEAT_FLIP_TRUST_MS, MOVING_FLIP_TRUST_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
+  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, INITIAL_IN_CAR_LOCK_STATE, SHIFT_STATE_PARK, SEAT_STATE_TTL_MS, SEAT_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, MOVING_FLIP_TRUST_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
 } from '../packages/protocol/src/proximity.ts';
 
 const cfg: ProximityConfig = { nearRssi: -65, enterMs: 3000, leaveMs: 8000 };
@@ -788,4 +788,111 @@ test('闭锁同样受保护：行驶中不会因为旧快照而误锁', () => {
 test('MOVING_FLIP_TRUST_MS 覆盖 3 帧解锁延迟且短于离车闭锁 leaveMs', () => {
   assert.ok(MOVING_FLIP_TRUST_MS >= 4_500, '需覆盖 3.99 s 的 3 帧触发延迟');
   assert.ok(MOVING_FLIP_TRUST_MS < DEFAULT_PROXIMITY_CONFIG.leaveMs, '不能长于 leaveMs（8 s）以免挡住正常离车闭锁');
+});
+
+// ── 非 P 档门控 + 车内滞留落锁闩锁（2026-12-03 22:45:43 实测）──
+//
+// 22:45:20 车外正常解锁 -> 上车落座（RSSI -40~-45，lock=0）-> 22:45:31 推来旧快照
+// driver_seat=0 lock=1 -> 持续 12.2 s 撑破 10 s 座椅翻转窗，且 22:45:43.645 已挂 D 档
+// (shift=1)，却在 22:45:44.584 车内二次误解锁。
+
+test('非 P 档门控：车速归零且座椅被旧快照写成 0 时，挂 D/R 档仍必须拦住解锁', () => {
+  assert.equal(SHIFT_STATE_PARK, 4);
+  assert.equal(
+    decideUnlockGate({
+      moving: false,
+      ageMs: 0,
+      driverSeated: false,
+      seatAgeMs: 0,
+      notInPark: true,
+      shiftAgeMs: 188, // 22:45:43.645 shift=1 -> 22:45:43.833 trigger unlock
+    }),
+    'block',
+  );
+  // P 档（notInPark=false）且静止无人：正常放行。
+  assert.equal(
+    decideUnlockGate({
+      moving: false,
+      ageMs: 0,
+      driverSeated: false,
+      seatAgeMs: 0,
+      notInPark: false,
+      shiftAgeMs: 500,
+    }),
+    'allow',
+  );
+  // 挡位未知或过期：不误拦。
+  assert.equal(
+    decideUnlockGate({ moving: false, ageMs: 0, driverSeated: false, notInPark: null }),
+    'allow',
+  );
+  assert.equal(
+    decideUnlockGate({
+      moving: false,
+      ageMs: 0,
+      driverSeated: false,
+      notInPark: true,
+      shiftAgeMs: MOVING_STATE_TTL_MS + 1,
+    }),
+    'allow',
+  );
+});
+
+test('2026-12-03 22:45 现场复现：车内期间由开变锁，哪怕旧快照持续 12.2 s 撑破座椅翻转窗也必须拦住', () => {
+  // 1) 车外走近（-67 dBm, lock=1）并成功解锁
+  let state = INITIAL_IN_CAR_LOCK_STATE;
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -67 });
+  assert.equal(state.lockedWhileInCar, false);
+  // 2) 上车落座（-42 dBm, lock=0）
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  assert.equal(state.confirmedUnlocked, true);
+  assert.equal(state.lockedWhileInCar, false);
+  // 3) 22:45:31.636 旧快照把 lock 翻成 1，此时人在车内 (-42 dBm)
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, true);
+  // 4) 12.2 s 后（超过 SEAT_FLIP_TRUST_MS = 10 s），信号一直在车内 (-43 dBm)
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -43 });
+  assert.equal(seatStateTrusted({ known: true, ageMs: 12_200, flipAgeMs: 12_200 }), true);
+  assert.equal(state.lockedWhileInCar, true, '车内未离车前闩锁持续生效，不受 10 s 翻转窗限制');
+  assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -43 }), true);
+});
+
+test('stepInCarLockState 不误拦车外走近，且开门或离车后立刻解除闩锁', () => {
+  // 从车外快步走到已锁车门边（即便贴门 -45 dBm）：此前未确认过解锁，绝不置位。
+  let state = INITIAL_IN_CAR_LOCK_STATE;
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -72 });
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -45 });
+  assert.equal(state.lockedWhileInCar, false);
+
+  // 车内落锁置位后，若从车内开门（lock=0）立刻清除闩锁。
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, true);
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, false);
+
+  // 车内落锁置位后，若离开车内（RSSI 弱于 -60 或断链 null）立刻清除闩锁，之后再走近可正常解锁。
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, true);
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -70 });
+  assert.equal(state.lockedWhileInCar, false);
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -45 });
+  assert.equal(state.lockedWhileInCar, false);
+});
+
+// ── prepareV2 命中抑制时不主动 holdLink（2026-12-03 04:41 & 12-02 10:47 实测）──
+
+test('shouldHoldLinkAfterPrepare: 抑制态/判距开启/后台均不抢先建连，仅非判距前台非抑制才预热', () => {
+  // 2026-12-03 04:41 凌晨家中 WiFi 抑制 + 后台续期：不得建连
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: true, foreground: false, suppressed: true }), false);
+  // 2026-12-02 10:47 前台 WiFi 抑制 + 续期：不得建连
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: true, foreground: true, suppressed: true }), false);
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: false, foreground: true, suppressed: true }), false);
+  // 靠近解闭锁开启时交由两态机接管，不抢先 holdLink
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: true, foreground: true, suppressed: false }), false);
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: true, foreground: false, suppressed: false }), false);
+  // 后台无界面任务（如桌面微件）不长持连接
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: false, foreground: false, suppressed: false }), false);
+  // 未开判距 + 在前台 + 未抑制：预热常驻连接供手动车控
+  assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: false, foreground: true, suppressed: false }), true);
 });

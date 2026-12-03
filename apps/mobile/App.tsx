@@ -9,6 +9,7 @@ import { AppState, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { UserProfile, Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
+import { SHIFT_STATE_PARK } from '@xpeng/protocol/src/proximity';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import { carLink, type LinkState } from './src/core/car';
 import { publishWidgetSnapshot } from './src/core/widget-bridge';
@@ -216,6 +217,9 @@ function Shell() {
       const speed = drive?.speed;
       const n = typeof speed === 'number' ? speed : Number.parseFloat(String(speed ?? ''));
       bleLink.setVehicleMoving(Number.isFinite(n) ? n > 0 : null);
+      // 挡位状态：非 P 档（shift_state !== 4）时绝不自动解锁（2026-12-03 22:45:43 实测）。
+      const shiftState = s?.instant?.drive?.shift_state;
+      bleLink.setVehicleNotInPark(typeof shiftState === 'number' ? shiftState !== SHIFT_STATE_PARK : null);
       // 车锁状态：driver_door_lock_st 为 1 表示已锁。它用来校准判距器的「是否解锁」，
       // 使解闭锁失败后状态不会被卡错（失败时车锁没变，下一轮校准拉回真值）。
       const lockState = s?.instant?.door?.driver_door_lock_st;
