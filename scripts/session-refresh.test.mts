@@ -1,9 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { XpApi, type CallResult } from '../packages/protocol/src/api.ts';
+import { ApiError, XpApi, type CallResult } from '../packages/protocol/src/api.ts';
 import type { HttpClient, HttpResponse } from '../packages/protocol/src/http.ts';
 import type { KeyPool } from '../packages/protocol/src/keypool.ts';
-import { LoginFlow, coldStartAction, refreshSession, type Session } from '../packages/protocol/src/session.ts';
+import {
+  LoginFlow,
+  PATH_TOKEN_REFRESH,
+  coldStartAction,
+  decideRefreshFailure,
+  refreshSession,
+  type Session,
+} from '../packages/protocol/src/session.ts';
 import { aesGcmEncrypt } from '../packages/protocol/src/crypto.ts';
 import { base64Encode, beBytes, concat, utf8 } from '../packages/protocol/src/bytes.ts';
 
@@ -133,4 +140,47 @@ test('冷启动按有效期分档：active / refresh / relogin', () => {
     '旧版本落盘的 WEEB RT 刷不动，必须重新登录');
   assert.equal(coldStartAction({ ...base, expiresAt: NaN, refreshExpiresAt: NaN }, t), 'relogin',
     '旧版本没有有效期字段，不能当作可续期会话');
+});
+
+test('2026-12-04 23:06 现场复现：切网导致的瞬时异常与非认证错误不得踢回登录页', () => {
+  assert.equal(
+    decideRefreshFailure(new Error('java.net.SocketException: Software caused connection abort')),
+    'keep-active',
+    '切网断连是传输层瞬时异常，RT 仍有效，必须保留登录态',
+  );
+  assert.equal(
+    decideRefreshFailure(new Error('请求超时（25s）：/sso/app/v3/token/refresh')),
+    'keep-active',
+    '请求超时不得当成 RT 失效',
+  );
+  assert.equal(
+    decideRefreshFailure(new ApiError(12110009, '服务器开小差', '/biz/v5/secure/teeIndiv4App')),
+    'keep-active',
+    '取密钥池失败与登录态无关，不得踢回登录页',
+  );
+  assert.equal(
+    decideRefreshFailure(new ApiError(12110009, '服务器开小差', PATH_TOKEN_REFRESH)),
+    'keep-active',
+    '服务端临时开小差（1211xxxx）不是令牌失效',
+  );
+  assert.equal(
+    decideRefreshFailure(new ApiError(502, 'Bad Gateway', PATH_TOKEN_REFRESH)),
+    'keep-active',
+    '网关 5xx 不是令牌失效',
+  );
+});
+
+test('续期接口返回 1201xxxx 认证拒收码时必须切 relogin', () => {
+  for (const code of [12010101, 12010103, 12010104, 12010201, 12010202, 12010203, 12010204]) {
+    assert.equal(
+      decideRefreshFailure(new ApiError(code, '登录状态已过期，请重新登录', PATH_TOKEN_REFRESH)),
+      'relogin',
+      `refresh 返回 ${code} 说明会话/RT 已被服务端拒绝，应提示重新登录`,
+    );
+  }
+  assert.equal(
+    decideRefreshFailure(new ApiError(12010101, '登录状态已过期', '/biz/v5/secure/teeIndiv4App')),
+    'keep-active',
+    '非 refresh 路径的错误不应直接判定 RT 失效',
+  );
 });

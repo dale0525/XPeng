@@ -31,6 +31,19 @@ export const CODE_NEED_SLIDER = 12040101;
 export const CODE_SLIDER_FAILED = 12040106;
 export const CODE_SMS_INVALID = 12001402;
 export const CODE_TOKEN_EXPIRED = 12010101;
+export const PATH_TOKEN_REFRESH = '/sso/app/v3/token/refresh';
+
+/**
+ * 续期失败后的处置：只有 `/sso/app/v3/token/refresh` 明确返回认证/令牌拒收码（1201xxxx）
+ * 才要求重新登录；切网断连（如 2026-12-04 23:06 实测 SocketException）、超时、取密钥池
+ * 异常或 1211xxxx 等瞬时故障必须保留当前登录态，避免一次网络抖动把有效 RT 与蓝牙钥匙
+ * 上下文一起清掉。
+ */
+export function decideRefreshFailure(error: unknown): 'relogin' | 'keep-active' {
+  if (!(error instanceof ApiError)) return 'keep-active';
+  if (error.path !== PATH_TOKEN_REFRESH) return 'keep-active';
+  return error.code >= 12010000 && error.code < 12020000 ? 'relogin' : 'keep-active';
+}
 
 /** 登录成功后落盘的会话。 */
 export interface Session {
@@ -256,13 +269,13 @@ export async function refreshSession(
   deviceId: string,
   session: Session,
 ): Promise<Session> {
-  const r = await api.post(HOST_BIZ, '/sso/app/v3/token/refresh', deviceId, '{}', {
+  const r = await api.post(HOST_BIZ, PATH_TOKEN_REFRESH, deviceId, '{}', {
     keyIndex: 7,
     uid: session.uid,
     innerExtra: '&refreshToken=' + session.refreshToken,
   });
   if (r.json.code !== CODE_OK) {
-    throw new ApiError(r.json.code, r.json.desc ?? r.json.msg ?? '', '/sso/app/v3/token/refresh');
+    throw new ApiError(r.json.code, r.json.desc ?? r.json.msg ?? '', PATH_TOKEN_REFRESH);
   }
   const d = r.json.data;
   const now = Date.now();

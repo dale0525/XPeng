@@ -4,12 +4,18 @@
  * 续期策略（对应「token 自动续期、续期失败时提示重新登录」）：
  * - accessToken 真实寿命约 2.5 h，比声明的 7200 s 宽约 33 分钟；
  * - 每 30 分钟续一次，成功就覆盖本地 RT（服务端会轮换 RT，旧的立即失效）；
- * - 任何一次续期失败 → 标记 `relogin`，UI 弹「重新登录」，不再自动重试
- *   （失败多半是 RT 已被官方 App 抢登录顶掉，重试只会持续 401）。
+ * - 只有服务端明确拒收令牌（`/sso/app/v3/token/refresh` 返回 1201xxxx）时才切 `relogin`
+ *   停定时器；切网断连、超时等瞬时故障保留 `active` 与蓝牙上下文，待网络恢复后再续。
  */
 import { XpApi } from '@xpeng/protocol/src/api';
 import { ApiError } from '@xpeng/protocol/src/api';
-import { CODE_TOKEN_EXPIRED, coldStartAction, refreshSession, type Session } from '@xpeng/protocol/src/session';
+import {
+  CODE_TOKEN_EXPIRED,
+  coldStartAction,
+  decideRefreshFailure,
+  refreshSession,
+  type Session,
+} from '@xpeng/protocol/src/session';
 import { native, StorageKey, xpLog } from './native';
 import { nativeHttp } from './transport';
 import { SerialCallQueue } from './serial-call-queue';
@@ -85,7 +91,12 @@ class SessionStore {
     }
     if (action === 'refresh') {
       // 先续期再置 active：避免 App 首屏业务请求与预热各触发一次 refresh。
-      await this.requestQueue.run(() => this.refreshNowUnqueued(saved.session));
+      // 瞬时断网时 refreshNowUnqueued 会回落为 active，认证失效则已切 relogin。
+      try {
+        await this.requestQueue.run(() => this.refreshNowUnqueued(saved.session));
+      } catch {
+        // 状态已在 refreshNowUnqueued 中按失败类型落定
+      }
     } else {
       this.set({ kind: 'active', session: saved.session, lastRefreshAt: saved.lastRefreshAt });
     }
@@ -108,7 +119,7 @@ class SessionStore {
 
   /**
    * 打一个业务接口；遇到 12010101 就续期后重试一次。
-   * 续期失败会把状态切到 `relogin`，调用方只需处理抛出的错误。
+   * 仅服务端明确拒收令牌时才切 `relogin`；网络异常保留 `active`，调用方只需处理抛出的错误。
    *
    * 服务端密钥池按 deviceId 只认最近一次下发，并发取池会使先发出的签名失效，
    * 因此全部业务请求必须串行经过这条队列。
@@ -144,7 +155,7 @@ class SessionStore {
     }
   }
 
-  /** 立刻续期。失败则切 `relogin` 并抛错。 */
+  /** 立刻续期。认证拒收时切 `relogin`，瞬时异常保留 `active`，均向外抛错。 */
   async refreshNow(): Promise<Session> {
     return this.requestQueue.run(() => {
       const s = this.state;
@@ -164,10 +175,20 @@ class SessionStore {
       xpLog('refresh', `ok costMs=${Date.now() - started} newAtLen=${next.accessToken.length} newRtLen=${next.refreshToken.length} atExpiresInS=${Math.round((next.expiresAt - this.lastRefreshAt) / 1000)} rtExpiresInS=${Math.round((next.refreshExpiresAt - this.lastRefreshAt) / 1000)}`);
       return next;
     } catch (e) {
-      this.stopTimer();
       const reason = e instanceof ApiError ? `${e.code} ${e.desc}` : String(e);
-      xpLog('refresh', `FAIL costMs=${Date.now() - started} reason=${reason}`, 'w');
-      this.set({ kind: 'relogin', reason });
+      const decision = decideRefreshFailure(e);
+      if (decision === 'relogin') {
+        this.stopTimer();
+        xpLog('refresh', `FAIL costMs=${Date.now() - started} reason=${reason} -> relogin`, 'w');
+        this.set({ kind: 'relogin', reason });
+      } else {
+        xpLog('refresh', `FAIL costMs=${Date.now() - started} reason=${reason} -> keep-active`, 'w');
+        // 冷启动 action==='refresh' 时 state 仍在 loading，瞬时断网需回落为 active，
+        // 避免首屏卡死在加载态且后续切网重连无法拉起。
+        if (this.state.kind === 'loading') {
+          this.set({ kind: 'active', session: current, lastRefreshAt: this.lastRefreshAt });
+        }
+      }
       throw e;
     }
   }
@@ -185,7 +206,7 @@ class SessionStore {
     this.timer = setInterval(() => {
       xpLog('timer', `interval fired everyMs=${REFRESH_INTERVAL_MS}`);
       this.refreshNow().catch(() => {
-        // 失败已切到 relogin，UI 会提示重新登录
+        // 认证失效已切 relogin；瞬时网络异常保留 active 等下轮或下次请求重试
       });
     }, REFRESH_INTERVAL_MS);
   }
