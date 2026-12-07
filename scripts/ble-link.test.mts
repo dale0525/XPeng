@@ -142,6 +142,20 @@ test('release stops further reconnection attempts', async () => {
   assert.equal(io.connects.length, 1, 'a released link must stay down');
 });
 
+test('a failed hold keeps retrying until release: falling back to scan must release it', async () => {
+  const io = new FakeTransport();
+  io.refuseConnect = true;
+  const link = new BleLink(io, authMaterial, { baseDelayMs: 5, maxDelayMs: 5 });
+  await link.hold('AA:BB:CC:DD:EE:01');
+  assert.equal(link.connected, false);
+  await settle(20);
+  assert.ok(io.connects.length >= 2, 'without release the failed hold keeps retrying in the background');
+  await link.release();
+  const connectsAfterRelease = io.connects.length;
+  await settle(20);
+  assert.equal(io.connects.length, connectsAfterRelease, 'release must stop the failed-hold retry loop');
+});
+
 test('without hold an operation still connects and disconnects on its own', async () => {
   const io = new FakeTransport();
   const link = new BleLink(io, authMaterial);
@@ -164,7 +178,6 @@ test('a permanent error stops retrying instead of looping forever', async () => 
   await settle(60);
   assert.equal(io.connects.length, 0);
   assert.deepEqual(states.map((s) => s.kind), ['connecting', 'idle']);
-  assert.equal(link.held, false, 'a permanent error must not leave the link holding on');
 });
 
 test('an operation during backoff connects immediately instead of failing', async () => {

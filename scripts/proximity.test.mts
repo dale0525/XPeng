@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, INITIAL_IN_CAR_LOCK_STATE, SHIFT_STATE_PARK, SEAT_STATE_TTL_MS, SEAT_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, MOVING_FLIP_TRUST_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
+  evaluateProximity, ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, unlockedFromLockState, decideLinkAttempt, LINK_RETRY_BACKOFF_MS, LOCK_SETTLE_MS, resolveCalibrationLock, shouldRefreshVehicleState, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, INITIAL_IN_CAR_LOCK_STATE, SHIFT_STATE_PARK, SEAT_STATE_TTL_MS, SEAT_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, MOVING_FLIP_TRUST_MS, IN_CAR_LOCKED_RSSI, IN_CAR_EXIT_FRAMES, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type ProximityConfig,
 } from '../packages/protocol/src/proximity.ts';
 
 const cfg: ProximityConfig = { nearRssi: -65, enterMs: 3000, leaveMs: 8000 };
@@ -640,6 +640,76 @@ test('resolveCalibrationLock 沉降窗到期后恢复信任车端状态（防车
   );
 });
 
+test('2026-12-06 12:26 现场复现：沉降窗到期不得重新采纳 0.9s 的旧 lock 回执', () => {
+  const actionAt = 0;
+  const oldReceiptAt = 900;
+  const lastAction = { expectedLocked: false, at: actionAt };
+  // 解锁成功后 0.4s 主动查询，0.9s 返回的仍是动作前 lock=1。
+  // 沉降窗到期时不能把它当成真值，否则判距器被翻回未解锁，16.2s 后重复闭锁。
+  assert.deepEqual(
+    resolveCalibrationLock({
+      vehicleLocked: { locked: true, at: oldReceiptAt },
+      lastAction,
+      nowMs: actionAt + LOCK_SETTLE_MS + 100,
+      lockTtlMs: 90_000,
+    }),
+    { locked: null, settled: false },
+  );
+  // 30s 后主动刷新拿到的快照晚于沉降窗：动作真没生效时仍能校准回 lock=1。
+  assert.deepEqual(
+    resolveCalibrationLock({
+      vehicleLocked: { locked: true, at: 30_500 },
+      lastAction,
+      nowMs: 31_000,
+      lockTtlMs: 90_000,
+    }),
+    { locked: true, settled: true },
+  );
+});
+
+test('2026-12-06 21:47 闭锁侧现场复现：沉降窗到期不得采纳 0.9s 的旧 lock=0', () => {
+  const actionAt = 0;
+  const lastAction = { expectedLocked: true, at: actionAt };
+  assert.deepEqual(
+    resolveCalibrationLock({
+      vehicleLocked: { locked: false, at: 900 },
+      lastAction,
+      nowMs: actionAt + LOCK_SETTLE_MS + 100,
+      lockTtlMs: 90_000,
+    }),
+    { locked: null, settled: false },
+  );
+  assert.deepEqual(
+    resolveCalibrationLock({
+      vehicleLocked: { locked: false, at: 30_500 },
+      lastAction,
+      nowMs: 31_000,
+      lockTtlMs: 90_000,
+    }),
+    { locked: false, settled: true },
+  );
+});
+
+test('动作成功后沉降窗内不得主动续期，窗后 2s 才允许', () => {
+  // 动作发生在上一轮 30 s 周期刚到期时：此时常规续期已到期，
+  // 但静默期尚未结束，仍必须被 notBeforeMs 拦住。
+  const actionAt = 30_000;
+  const notBeforeMs = actionAt + LOCK_SETTLE_MS + 2_000;
+  const base = { refreshedAtMs: 0, refreshIntervalMs: 30_000, notBeforeMs };
+  // 常规 30s 周期已经到期（30_000 - 0 >= 30_000），仍必须被静默期挡住。
+  assert.equal(shouldRefreshVehicleState({ ...base, nowMs: 30_000 }), false);
+  assert.equal(shouldRefreshVehicleState({ ...base, nowMs: notBeforeMs - 1 }), false);
+  // 沉降窗 + 余量之后恢复续期；动作没生效时能及时校准。
+  assert.equal(shouldRefreshVehicleState({ ...base, nowMs: notBeforeMs }), true);
+});
+
+test('无动作静默期时按正常续期周期判断', () => {
+  assert.equal(shouldRefreshVehicleState({ nowMs: 29_999, refreshedAtMs: 0, refreshIntervalMs: 30_000 }), false);
+  assert.equal(shouldRefreshVehicleState({ nowMs: 30_000, refreshedAtMs: 0, refreshIntervalMs: 30_000 }), true);
+  // notBeforeMs: 0 明确表示没有静默期，不能把时间戳 0 当成有效截止时刻。
+  assert.equal(shouldRefreshVehicleState({ nowMs: 30_000, refreshedAtMs: 0, refreshIntervalMs: 30_000, notBeforeMs: 0 }), true);
+});
+
 test('resolveCalibrationLock 闭锁侧对称：忽略滞后的旧 lock=0，收到 lock=1 立即沉降', () => {
   const actionAt = 20_000;
   assert.deepEqual(
@@ -857,7 +927,7 @@ test('2026-12-03 22:45 现场复现：车内期间由开变锁，哪怕旧快照
   assert.equal(isInCarLockedConfirmation({ locked: true, rssi: -43 }), true);
 });
 
-test('stepInCarLockState 不误拦车外走近，且开门或离车后立刻解除闩锁', () => {
+test('stepInCarLockState 不误拦车外走近，且开门或连续离车帧后解除闩锁', () => {
   // 从车外快步走到已锁车门边（即便贴门 -45 dBm）：此前未确认过解锁，绝不置位。
   let state = INITIAL_IN_CAR_LOCK_STATE;
   state = stepInCarLockState(state, { effectiveLocked: true, rssi: -72 });
@@ -871,13 +941,64 @@ test('stepInCarLockState 不误拦车外走近，且开门或离车后立刻解�
   state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
   assert.equal(state.lockedWhileInCar, false);
 
-  // 车内落锁置位后，若离开车内（RSSI 弱于 -60 或断链 null）立刻清除闩锁，之后再走近可正常解锁。
+  // 车内落锁置位后，若离开车内（RSSI 弱于 -60 或断链 null）连续多帧后清除闩锁，
+  // 之后再走近可正常解锁。
   state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
   assert.equal(state.lockedWhileInCar, true);
-  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -70 });
+  for (let i = 0; i < IN_CAR_EXIT_FRAMES; i += 1) {
+    state = stepInCarLockState(state, { effectiveLocked: true, rssi: -70 });
+  }
   assert.equal(state.lockedWhileInCar, false);
   state = stepInCarLockState(state, { effectiveLocked: true, rssi: -45 });
   assert.equal(state.lockedWhileInCar, false);
+});
+
+test('2026-12-06 车内单帧 -62 dBm 不得撤掉落锁闩锁', () => {
+  let state = INITIAL_IN_CAR_LOCK_STATE;
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, true);
+  // 车内红灯停靠时单帧波动到 -62，紧接着回到 -45：保护必须仍在。
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -62 });
+  assert.equal(state.lockedWhileInCar, true, '单帧弱信号不能撤掉车内防误解锁保护');
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -45 });
+  assert.equal(state.lockedWhileInCar, true);
+});
+
+test('车内落锁闩锁：单帧断链漏读不撤销，连续多帧离开才清除', () => {
+  let state = INITIAL_IN_CAR_LOCK_STATE;
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -42 });
+  assert.equal(state.lockedWhileInCar, true);
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: null });
+  assert.equal(state.lockedWhileInCar, true, '单帧 null 只是漏读，不是下车');
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -45 });
+  assert.equal(state.lockedWhileInCar, true);
+  for (let i = 0; i < IN_CAR_EXIT_FRAMES - 1; i += 1) {
+    state = stepInCarLockState(state, { effectiveLocked: true, rssi: -70 });
+  }
+  assert.equal(state.lockedWhileInCar, true, '离开帧数还不够时继续保护');
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -70 });
+  assert.equal(state.lockedWhileInCar, false, '真实下车离开后必须及时清除');
+});
+
+test('下车后车外锁车再走回：confirmedUnlocked 不得残留并误置车内闩锁', () => {
+  let state = INITIAL_IN_CAR_LOCK_STATE;
+  // 解锁并下车：此时确认过未锁态。
+  state = stepInCarLockState(state, { effectiveLocked: false, rssi: -42 });
+  assert.equal(state.confirmedUnlocked, true);
+  // 走到车外用钥匙/门把手/官方 App 锁车：弱信号 + 已锁。
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -75 });
+  assert.equal(state.confirmedUnlocked, false, '车外锁车必须清掉“已确认未锁”');
+  assert.equal(state.lockedWhileInCar, false);
+  // 断链/漏读也不能把残留状态带回来。
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: null });
+  assert.equal(state.confirmedUnlocked, false);
+  assert.equal(state.lockedWhileInCar, false);
+  // 走回门边：车锁着且信号达到车内强度，但此前不是在车内落锁，不得置位。
+  state = stepInCarLockState(state, { effectiveLocked: true, rssi: -52 });
+  assert.equal(state.lockedWhileInCar, false, '车外锁车后走回不得被误判为车内落锁');
+  assert.equal(state.confirmedUnlocked, false);
 });
 
 // ── prepareV2 命中抑制时不主动 holdLink（2026-12-03 04:41 & 12-02 10:47 实测）──

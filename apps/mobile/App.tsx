@@ -4,7 +4,7 @@
  * 没有引 react-navigation：只有「登录 / 三个平级标签」这一层结构，用 useState
  * 切换即可，省掉一整套导航容器。快捷指令配置存在原生 SharedPreferences 里。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { UserProfile, Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
@@ -17,7 +17,7 @@ import { bleLink } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater } from './src/core/update';
-import { native, StorageKey } from './src/core/native';
+import { native, onNetworkChange, StorageKey } from './src/core/native';
 import { DEFAULT_CUSTOM_COMMAND_IDS, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
 import { Banner, BottomNav, TopBar, type TabKey } from './src/ui/components';
 import { SpinnerIcon } from './src/ui/atoms';
@@ -84,7 +84,7 @@ function Shell() {
   const [theme, setTheme, scheme] = useThemeMode();
   const [proximityEnabled, setProximityEnabled] = useState(false);
   const [verboseLog, setVerboseLog] = useState(false);
-  // subscribeStatus 的回调建在只依赖 accessToken 的 effect 里，闭包里读 state 会永远
+  // subscribeStatus 的回调建在只依赖登录账号 uid 的 effect 里，闭包里读 state 会永远
   // 停在初始值 false（实测 11-24 全天 0 条 vehicle-state 就是这个原因，虽然后来
   // bleLink.setVerboseLog 生效了、sample 有写，但这条诊断行一直是哑的）。
   const verboseLogRef = useRef(false);
@@ -174,28 +174,70 @@ function Shell() {
     return () => clearTimeout(timer);
   }, [unsupported]);
 
+  const vehicleRef = useRef<Vehicle | null>(null);
+  const vehicleOwnerUid = useRef<number | null>(null);
+  const vehicleLoadUid = useRef<number | null>(null);
+
+  const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
+    if (vehicleRef.current && vehicleOwnerUid.current === uid) return;
+    // 同一账号已有拉取在途：网络/前台/token 多个触发源同时到达时不重复请求。
+    if (vehicleLoadUid.current === uid) return;
+    const before = sessionStore.current;
+    if (before.kind !== 'active' || before.session.uid !== uid) return;
+    vehicleLoadUid.current = uid;
+    try {
+      const data = await sessionStore.call<{ vehicles: Vehicle[] }>(
+        '/biz/v5/vehicle/v2/myVehicles',
+        {},
+      );
+      const first = data?.vehicles?.[0];
+      if (!first) return;
+      // 请求期间可能已登出或切号：旧请求不得覆盖新账号的状态。
+      const current = sessionStore.current;
+      if (current.kind !== 'active' || current.session.uid !== uid) return;
+      vehicleOwnerUid.current = uid;
+      vehicleRef.current = first;
+      setVehicle(first);
+      void bleLink.autoPrepareV2(first).catch((error) => {
+        console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
+      });
+      await carLink.connect(first.vin, current.session.uid);
+    } catch (e) {
+      console.warn('[shell] 读取车辆失败:', e instanceof Error ? e.message : String(e));
+    } finally {
+      if (vehicleLoadUid.current === uid) vehicleLoadUid.current = null;
+    }
+  }, []);
+
+  /**
+   * 地库/断网冷启动时首次 myVehicles 可能失败（vehicle 仍为 null）。在 token
+   * 变化、切回前台、网络恢复时补拉一次；已加载车辆直接返回，不碰已在线 MQTT。
+   */
+  const retryVehicleLoad = useCallback(() => {
+    const current = sessionStore.current;
+    if (current.kind !== 'active') return;
+    if (vehicleRef.current && vehicleOwnerUid.current === current.session.uid) return;
+    void loadVehicleAndConnect(current.session.uid);
+  }, [loadVehicleAndConnect]);
+
   useEffect(() => {
     if (session.kind !== 'active') {
+      vehicleOwnerUid.current = null;
+      vehicleRef.current = null;
+      setVehicle(null);
       void carLink.disconnect();
       return;
     }
+    const uid = session.session.uid;
+    // 切号时清掉上一账号的车辆，避免旧数据污染与“已加载”误判。
+    if (vehicleOwnerUid.current !== null && vehicleOwnerUid.current !== uid) {
+      vehicleOwnerUid.current = null;
+      vehicleRef.current = null;
+      setVehicle(null);
+    }
     let alive = true;
     (async () => {
-      try {
-        const data = await sessionStore.call<{ vehicles: Vehicle[] }>(
-          '/biz/v5/vehicle/v2/myVehicles',
-          {},
-        );
-        const first = data?.vehicles?.[0];
-        if (!alive || !first) return;
-        setVehicle(first);
-        void bleLink.autoPrepareV2(first).catch((error) => {
-          console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
-        });
-        await carLink.connect(first.vin, session.session.uid);
-      } catch (e) {
-        console.warn('[shell] 读取车辆失败:', e instanceof Error ? e.message : String(e));
-      }
+      await loadVehicleAndConnect(uid);
       // 当前登录账号本人资料（myVehicles 的 ownerInfo 是车主，不是登录人）。
       try {
         const p = await sessionStore.call<UserProfile>('/resource/app/v3/userinfoMask', {});
@@ -250,7 +292,22 @@ function Shell() {
       unsubLink();
       unsubStatus();
     };
-  }, [session.kind === 'active' ? session.session.accessToken : null]);
+  // MQTT 建连/心跳/订阅用的是 createMqttAccount 返回的 username/password 与 uid，
+  // 不依赖 accessToken。若把 accessToken 放进依赖，每次续期都会断开已在线 MQTT
+  // 再重连一次；这里只在登录账号（uid）变化时重建订阅。
+  }, [session.kind === 'active' ? session.session.uid : null, loadVehicleAndConnect]);
+
+  // 同一账号续期不重建 MQTT，但首次 myVehicles 失败时要在新 token 下补拉车辆，
+  // 否则出地库后仍会永久停在“正在读取车辆信息…”。
+  useEffect(() => {
+    if (session.kind !== 'active') return;
+    retryVehicleLoad();
+  }, [session.kind === 'active' ? session.session.accessToken : null, retryVehicleLoad]);
+
+  // 网络恢复是地库/断网冷启动最主要的恢复时机；已加载车辆时 retry 会直接返回。
+  useEffect(() => onNetworkChange((e) => {
+    if (e.available) retryVehicleLoad();
+  }), [retryVehicleLoad]);
 
   const refresh = useMemo(
     () => async () => {
@@ -275,10 +332,13 @@ function Shell() {
       // 系统会在进后台后掐断 MQTT 长连接（断开原因实测是 socket 的
       // "software caused connection abort"）。后台期间没有重连时机，回到前台
       // 必须补一次，否则用户看到的是「连接断开」而所有云端车控都发不出去。
-      if (next === 'active') void carLink.resume();
+      if (next === 'active') {
+        void carLink.resume();
+        retryVehicleLoad();
+      }
     });
     return () => sub.remove();
-  }, []);
+  }, [retryVehicleLoad]);
 
   const toggleProximity = (enabled: boolean) => {
     // 手动操作必须落盘：排查「功能为什么会关着」时，只有记录能证明是谁在什么时候关的。
@@ -295,7 +355,7 @@ function Shell() {
    * 打开后每轮 RSSI 与状态切换都会写进日志文件（外部私有目录，adb pull 可取）。
    */
   const changeVerboseLog = (enabled: boolean) => {
-    // ref 必须一起改：subscribeStatus 的回调建在只依赖 accessToken 的 effect 里，
+    // ref 必须一起改：subscribeStatus 的回调建在只依赖登录账号 uid 的 effect 里，
     // 它读的是 ref 而不是 state。漏掉这一行，用户在设置页打开开关后 ref 仍为 false，
     // `vehicle-state` 诊断行一条都不会写（2026-11-21 到 11-25 全程如此，而同期
     // `ble: s=` 有 26205 条，证明开关本身是生效的）。

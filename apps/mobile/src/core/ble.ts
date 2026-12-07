@@ -7,7 +7,7 @@ import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-co
 import { decideRetry } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, INITIAL_IN_CAR_LOCK_STATE, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
+import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import {
   DEFAULT_SUPPRESSION, decideLinkUnderSuppression, suppressReason, suppressionPlan, type GeoPoint, type ProximitySuppression,
@@ -413,6 +413,10 @@ async function executeV2(options: BleV2CommandOptions) {
  * 会让 UI 报「蓝牙钥匙准备失败」，并把已经取到手的物料判成不可用。
  */
 async function holdLink(mac: string): Promise<void> {
+  // 每次新的持有尝试都要重新武装掉线处理。上一次断链可能已把 disconnectHandled
+  // 置 true；若不复位，本次从未连上就失败时 onStateChange 会跳过释放，BleLink
+  // 就留在后台按退避无限重连（2026-12-06 18:19–19:35 空转 76.5 分钟）。
+  disconnectHandled = false;
   try {
     // 常驻连接要先有蓝牙权限；在这里申请，用户不必先点一次车控再被要求授权。
     await bridge.requestPermissions();
@@ -584,6 +588,8 @@ function proximityBusyActive(): boolean {
 }
 /** 原生扫描是否真的在跑；与「开关是否打开」是两件事，不能互相代替。 */
 let scanRunning = false;
+/** 是否有一次 startScanUnlessSuppressed 正在异步启动中（尚未置 scanRunning）。 */
+let scanStarting = false;
 /** App 是否在前台；前台持连接、后台只扫描，两者互斥（车端连上就不广播）。 */
 let appForeground = AppState.currentState === 'active';
 
@@ -628,9 +634,13 @@ function markActionLockSettling(action: ProximityAction): void {
   vehicleLocked = null;
   lastActionLock = { expectedLocked: action === 'lock', at: Date.now() };
   inCarLockState = action === 'unlock'
-    ? { confirmedUnlocked: true, lockedWhileInCar: false }
+    ? { confirmedUnlocked: true, lockedWhileInCar: false, weakExitFrames: 0 }
     : INITIAL_IN_CAR_LOCK_STATE;
-  vehicleStateRefreshedAt = 0;
+  // 动作成功后不在沉降窗内主动续期：车端云端同步滞后 1–3 s，此时发 st=19
+  // 会拿到动作前旧锁回执，而该回执还会开启 6 s IPUSH 窗口，挡掉车端随后
+  // 推上来的真正新状态（2026-12-06 12:26 / 21:47 重复动作）。
+  // 静默期 = 沉降窗 + 2 s；到期后强制续期一次，随后恢复 30 s 周期。
+  vehicleStateRefreshNotBefore = Date.now() + LOCK_SETTLE_MS + 2_000;
 }
 
 /**
@@ -686,6 +696,8 @@ let refreshVehicleState: (() => Promise<void>) | null = null;
 
 /** 上一次成功续期车辆状态的时刻。 */
 let vehicleStateRefreshedAt = 0;
+/** 动作成功后的主动续期禁入截止时刻；避免用旧回执触发 IPUSH 窗口。 */
+let vehicleStateRefreshNotBefore = 0;
 
 /**
  * 车辆状态的续期周期。必须明显小于最短的门控保质期（座椅 60 s），
@@ -1008,8 +1020,14 @@ async function enterLinkMode(): Promise<void> {
   await holdLink(mac).catch(() => {});
   if (!link.connected) {
     lastLinkFailureAt = Date.now();
-    void bridge.logProximity('link mode failed, staying on scan (backoff 5s)');
-    if (proximityEnabled) await startScanUnlessSuppressed().catch(() => {});
+    // hold 失败后 BleLink 已进入退避重连。必须显式 release：onStateChange 受
+    // disconnectHandled 保护，可能把本次失败当成"上次断链已处理"而跳过释放。
+    // 释放会清掉 held、退避定时器与重鉴权，避免与扫描争同一个控制器。
+    linkFeedMac = null;
+    await bridge.stopLinkRssiProbe().catch(() => {});
+    await link.release().catch(() => {});
+    void bridge.logProximity('link mode failed, released held link, staying on scan (backoff 5s)');
+    if (proximityEnabled && !scanRunning) await startScanUnlessSuppressed().catch(() => {});
     return;
   }
   // 连上了就清掉失败时刻，下次正常切换不受影响。
@@ -1037,10 +1055,18 @@ let calibrating = false;
 async function refreshVehicleStateIfStale(): Promise<void> {
   if (!refreshVehicleState) return;
   if (!proximityEnabled) return;
-  if (Date.now() - vehicleStateRefreshedAt < VEHICLE_STATE_REFRESH_MS) return;
+  const now = Date.now();
+  if (!shouldRefreshVehicleState({
+    nowMs: now,
+    refreshedAtMs: vehicleStateRefreshedAt,
+    refreshIntervalMs: VEHICLE_STATE_REFRESH_MS,
+    notBeforeMs: vehicleStateRefreshNotBefore,
+  })) return;
+  // 静默期到点后的这一次续期已完成，之后回到正常 30 s 周期。
+  vehicleStateRefreshNotBefore = 0;
   // 先记时刻再拉：读状态本身要 3–12 s，期间每 1.5 s 一轮判距都会经过这里，
   // 不先标记就会并发发出好几次同样的查询。
-  vehicleStateRefreshedAt = Date.now();
+  vehicleStateRefreshedAt = now;
   try {
     await refreshVehicleState();
   } catch (error) {
@@ -1186,6 +1212,15 @@ async function onLinkEstablished(mac: string): Promise<void> {
  */
 async function startLinkRssiFeed(mac: string): Promise<void> {
   linkFeedMac = mac.toUpperCase();
+  // 已进入连接态：扫描失败的恢复不再有意义，清掉待恢复标记，避免抑制复查
+  // 一直走 recoverScanIfNeeded 的 link.connected 早退而跳过断链复查。
+  scanRecoverPending = false;
+  // 连接态同样受抑制约束：后台扫描切入连接后必须重启 20 s 复查定时器，
+  // 否则驶入家/地点抑制区会一直保持连接（2026-12-06 21:55 实测 38.6 分钟）。
+  // 原生 scheduleSuppressionTimer 会先移除旧定时器，重复调用不会叠加或泄漏。
+  if (proximityEnabled) {
+    await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
+  }
   // 扫描态几乎每轮都扫不到车，漏扫窗口里塞满 null（实测一天 26687/26813 轮为空）。
   // 切连接态后若沿用，前 10 轮漏扫率 >0.4，解锁会被一直挡着直到窗口被稀释——
   // 2026-11-20 实测：标定 -93 却要等到 -61（走到门口）才解锁，白等约 10 秒。
@@ -1225,7 +1260,12 @@ async function recoverScanIfNeeded(): Promise<void> {
   if (!scanRecoverPending) return;
   // 不再按前后台拦截：两态架构下前台也可能是扫描态（连接态掉线后退回），
   // 拦住会让功能在前台静默失效。
-  if (!proximityEnabled || scanRunning || link.connected) return;
+  if (!proximityEnabled || scanRunning || link.connected) {
+    // 功能关闭、扫描已恢复或已切入连接态时，这次恢复目标已经失效。
+    // 不清掉会一直命中本函数，连接态下永远跳过 releaseLinkIfSuppressed()。
+    scanRecoverPending = false;
+    return;
+  }
   scanRecoverPending = false;
   void bridge.logProximity('scan recovering');
   await startScanUnlessSuppressed();
@@ -1237,19 +1277,20 @@ async function recoverScanIfNeeded(): Promise<void> {
  * 禁区，此时才把蓝牙扫描真正拉起来——这是抑制期间唯一会进入扫描的入口。
  */
 proximityEmitter.addListener('xpeng-ble-suppression-due', () => {
+  if (!proximityEnabled || !proximityMac) {
+    scanRecoverPending = false;
+    return;
+  }
+  // 连接态与扫描态都要受抑制约束。已切入连接态时扫描恢复标记已失效，
+  // 清掉后按抑制复查决定是否断链；留着会一直短路这条路径。
+  if (link.connected) {
+    scanRecoverPending = false;
+    void releaseLinkIfSuppressed();
+    return;
+  }
   // 扫描失败后的恢复优先：它要先跑，才能决定要不要重新起扫。
   if (scanRecoverPending) {
     void recoverScanIfNeeded();
-    return;
-  }
-  if (!proximityEnabled || !proximityMac) return;
-  // 连接态与扫描态都要受抑制约束。
-  //
-  // 原实现只处理"没在扫描"的情形，于是连接态完全绕过了抑制：人走进标记地点
-  // （家里、车又停得近）会一直连着，比扫描还费电——扫描至少还被抑制挡住了。
-  // 前台时连接由 holdLink 持有、后台时由扫描态转连接，两条路都要能断开。
-  if (link.connected) {
-    void releaseLinkIfSuppressed();
     return;
   }
   if (scanRunning) return;
@@ -1300,6 +1341,10 @@ async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void
   if (!enabled) {
     proximityMac = undefined;
     inCarLockState = INITIAL_IN_CAR_LOCK_STATE;
+    // 关闭判距后扫描恢复已无意义；不清掉会让连接态抑制复查永久短路。
+    scanRecoverPending = false;
+    // 关掉功能后连接态可能还留着；若不取消，原生复查定时器会一直自续。
+    await bridge.cancelSuppressionTimer().catch(() => {});
   }
   const target = enabled ? (vin ?? proximityVin ?? holdTarget?.vin) : undefined;
   const mac = target && (holdTarget?.vin === target ? holdTarget.mac : contexts.get(activeAccount(), target)?.mac);
@@ -1352,51 +1397,60 @@ async function seedProximityState(mac: string): Promise<void> {
 }
 
 async function startScanUnlessSuppressed(): Promise<void> {
-  const mac = proximityMac;
-  if (!mac) return;
-  const suppressed = await isSuppressed();
-  void bridge.logProximity(`suppression check: ${suppressed ?? 'clear'}`);
-  if (suppressed !== null) {
-    scanRunning = false;
-    void bridge.logProximity(`scan held by ${suppressed}`);
-    // 服务仍要拉起：它是复查定时器与后续扫描的载体，也是用户在通知条上看到
-    // 「功能在跑」的依据。停掉的只是耗电的蓝牙扫描。
-    await bridge.startKeepAlive(
-      suppressed === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
-        : suppressed === 'place' ? '在指定地点附近，暂不自动解闭锁'
-          : '无法获取位置，暂不自动解闭锁',
-    ).catch(() => {});
-    await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
-    return;
-  }
-  // 只清「抑制复查」的定时器；扫描失败后的恢复定时器由 scanRecoverPending 驱动，
-  // 这里无脑取消会把刚排上的恢复一并抹掉。
-  if (!scanRecoverPending) await bridge.cancelSuppressionTimer().catch(() => {});
-  scanRunning = true;
-  // 扫描必须挂在 connectedDevice 前台服务下：息屏进 Doze 后普通后台进程会被冻结，
-  // 服务既抬进程优先级也持唤醒锁。服务只能趁 App 还在前台时拉起。
-  await bridge.startKeepAlive('靠近自动解闭锁运行中').catch((error) => {
-    console.warn('[ble] 判距前台服务启动失败:', error instanceof Error ? error.message : String(error));
-  });
-  // 起扫前先看一眼当前信号，用它播种判距器。
-  // 不播种的话，判距器从"不在附近"起步，而人可能本来就在车边（手动解锁完退出 App
-  // 就是这种情形），第一眼看到 -35 就会当成"刚走近"补发一次解锁。
-  // 这里不产生动作，只确立"已经在附近/还不在附近"这个前提。
-  await seedProximityState(mac);
+  // 建连失败时 onStateChange 与 enterLinkMode 的失败分支都会要求退回扫描，
+  // 两者之间隔着 await isSuppressed()（此时 scanRunning 尚未置位）。没有在途锁
+  // 就会并发跑两次：双倍定位检查，scanTarget/startProximityScan 互相打断。
+  if (scanStarting) return;
+  scanStarting = true;
   try {
-    await bridge.startProximityScan(mac);
-    void bridge.logProximity('scan started');
-  } catch (error) {
-    // 启动失败跟扫描中途失败是同一类故障，必须走同一条恢复路径：原实现只把
-    // scanRunning 置 false 然后放弃，功能从此静默失效。
-    scanRunning = false;
-    void bridge.logProximity(
-      `scan start failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    if (!scanRecoverPending) {
-      scanRecoverPending = true;
-      await bridge.scheduleSuppressionTimer(15_000).catch(() => {});
+    const mac = proximityMac;
+    if (!mac) return;
+    const suppressed = await isSuppressed();
+    void bridge.logProximity(`suppression check: ${suppressed ?? 'clear'}`);
+    if (suppressed !== null) {
+      scanRunning = false;
+      void bridge.logProximity(`scan held by ${suppressed}`);
+      // 服务仍要拉起：它是复查定时器与后续扫描的载体，也是用户在通知条上看到
+      // 「功能在跑」的依据。停掉的只是耗电的蓝牙扫描。
+      await bridge.startKeepAlive(
+        suppressed === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
+          : suppressed === 'place' ? '在指定地点附近，暂不自动解闭锁'
+            : '无法获取位置，暂不自动解闭锁',
+      ).catch(() => {});
+      await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
+      return;
     }
+    // 只清「抑制复查」的定时器；扫描失败后的恢复定时器由 scanRecoverPending 驱动，
+    // 这里无脑取消会把刚排上的恢复一并抹掉。
+    if (!scanRecoverPending) await bridge.cancelSuppressionTimer().catch(() => {});
+    scanRunning = true;
+    // 扫描必须挂在 connectedDevice 前台服务下：息屏进 Doze 后普通后台进程会被冻结，
+    // 服务既抬进程优先级也持唤醒锁。服务只能趁 App 还在前台时拉起。
+    await bridge.startKeepAlive('靠近自动解闭锁运行中').catch((error) => {
+      console.warn('[ble] 判距前台服务启动失败:', error instanceof Error ? error.message : String(error));
+    });
+    // 起扫前先看一眼当前信号，用它播种判距器。
+    // 不播种的话，判距器从"不在附近"起步，而人可能本来就在车边（手动解锁完退出 App
+    // 就是这种情形），第一眼看到 -35 就会当成"刚走近"补发一次解锁。
+    // 这里不产生动作，只确立"已经在附近/还不在附近"这个前提。
+    await seedProximityState(mac);
+    try {
+      await bridge.startProximityScan(mac);
+      void bridge.logProximity('scan started');
+    } catch (error) {
+      // 启动失败跟扫描中途失败是同一类故障，必须走同一条恢复路径：原实现只把
+      // scanRunning 置 false 然后放弃，功能从此静默失效。
+      scanRunning = false;
+      void bridge.logProximity(
+        `scan start failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (!scanRecoverPending) {
+        scanRecoverPending = true;
+        await bridge.scheduleSuppressionTimer(15_000).catch(() => {});
+      }
+    }
+  } finally {
+    scanStarting = false;
   }
 }
 

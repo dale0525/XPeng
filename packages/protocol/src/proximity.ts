@@ -521,9 +521,29 @@ export function decideScanDuringAction(input: {
  * 下一轮直接拿它校准，会把刚置为已解锁的判距器立刻压回未解锁，3 秒后连解第二次。
  *
  * 沉降窗内，与刚成功动作相反的车锁读数按"不知道"处理；一旦收到与动作一致的真值
- * 就立刻结束沉降；超过 6 s 仍相反则恢复信任车端状态，避免车门实际未动作时卡死。
+ * 就立刻结束沉降。超过 6 s 后只恢复信任**窗后**收到的相反状态；窗内收到的旧快照
+ * 仍忽略，避免把动作前回执翻回来（2026-12-06 12:26 / 21:47）。
  */
 export const LOCK_SETTLE_MS = 6_000;
+
+/**
+ * 车辆状态主动续期是否到期。
+ *
+ * `notBeforeMs` 用于动作成功后的静默期：此时发 st=19 会拿到动作前旧锁回执，
+ * 而该回执还会开启 6 s IPUSH 窗口，挡掉车端真正的新推送（2026-12-06 12:26 / 21:47）。
+ */
+export function shouldRefreshVehicleState(input: {
+  nowMs: number;
+  refreshedAtMs: number;
+  refreshIntervalMs: number;
+  notBeforeMs?: number;
+}): boolean {
+  // 动作成功会作废上一份状态，静默期一到就应立刻续期一次，而不是再等满 30 s。
+  if (input.notBeforeMs !== undefined && input.notBeforeMs > 0) {
+    return input.nowMs >= input.notBeforeMs;
+  }
+  return input.nowMs - input.refreshedAtMs >= input.refreshIntervalMs;
+}
 
 export function resolveCalibrationLock(input: {
   vehicleLocked: { locked: boolean; at: number } | null;
@@ -538,16 +558,24 @@ export function resolveCalibrationLock(input: {
   if (input.lastAction === null) {
     return { locked: raw, settled: false };
   }
-  if (input.nowMs - input.lastAction.at > settleMs) {
-    return { locked: raw, settled: true };
-  }
   if (raw === null) {
     return { locked: null, settled: false };
   }
   if (raw === input.lastAction.expectedLocked) {
     return { locked: raw, settled: true };
   }
-  return { locked: null, settled: false };
+  // 与动作相反的读数：沉降窗内一律按"不知道"处理；窗过期后，只有确实在
+  // 窗结束后才收到的快照才能作为新真值。动作成功后 0.4s 发起的 st=19 查询
+  // 可能在 0.9s 返回动作前旧回执（2026-12-06 12:26 / 21:47），窗内快照不能
+  // 在窗过期时被重新采纳，否则会把判距器翻回动作前状态并重复动作。
+  if (input.nowMs - input.lastAction.at <= settleMs) {
+    return { locked: null, settled: false };
+  }
+  const receivedAfterSettle = input.vehicleLocked !== null
+    && input.vehicleLocked.at > input.lastAction.at + settleMs;
+  return receivedAfterSettle
+    ? { locked: raw, settled: true }
+    : { locked: null, settled: false };
 }
 
 /**
@@ -567,6 +595,14 @@ export function resolveCalibrationLock(input: {
  * 靠近信号之间的安全带（-60：车内 -40~-50 命中，走近解锁 -75~-83 不命中）。
  */
 export const IN_CAR_LOCKED_RSSI = -60;
+
+/**
+ * 离开车内需要连续多少帧弱信号才撤掉「车内落锁」闩锁。
+ *
+ * 车内 RSSI 会单帧波动（红灯停靠时 -62 dBm），单帧就清除会让防误解锁保护失效。
+ * 取 3 帧（约 4.5 s）：足以过滤单帧抖动，又短于真实下车离开的耗时。
+ */
+export const IN_CAR_EXIT_FRAMES = 3;
 
 /**
  * 座椅状态翻转之后的「不可信窗口」。
@@ -643,11 +679,14 @@ export interface InCarLockState {
   confirmedUnlocked: boolean;
   /** 车在手机处于车内极近信号（>= IN_CAR_LOCKED_RSSI）时从解锁变为已锁；离车或重开锁前不自动解锁。 */
   lockedWhileInCar: boolean;
+  /** 连续弱于车内阈值的帧数；用于过滤单帧 RSSI 抖动。 */
+  weakExitFrames?: number;
 }
 
 export const INITIAL_IN_CAR_LOCK_STATE: InCarLockState = {
   confirmedUnlocked: false,
   lockedWhileInCar: false,
+  weakExitFrames: 0,
 };
 
 /**
@@ -660,7 +699,8 @@ export const INITIAL_IN_CAR_LOCK_STATE: InCarLockState = {
  * 物理事实：若车从「已确认未锁」变「已锁」的那一刻，手机正处于车内极近信号（>= -60 dBm），
  * 人不可能在不先离开车内的前提下“从车外重新走近”：
  * - 置位：`effectiveLocked === true`、当前 `rssi >= -60 dBm`、且此前确认处于未锁态；
- * - 清除：① 车回到已解锁（`effectiveLocked === false`）；② 信号离开车内（`rssi === null` 或 `< -60 dBm`）。
+ * - 清除：① 车回到已解锁（`effectiveLocked === false`）；② 信号连续 `IN_CAR_EXIT_FRAMES`
+ *   帧离开车内（`rssi === null` 或 `< -60 dBm`）。单帧波动不撤保护。
  *
  * 关键保护：未确认过解锁（如从车外快步走到已锁车门旁、或解锁失败重试）时 `confirmedUnlocked` 为 false，
  * 绝不会误置位挡住正常走近解锁。
@@ -675,21 +715,34 @@ export function stepInCarLockState(
   },
 ): InCarLockState {
   if (input.effectiveLocked === false) {
-    return { confirmedUnlocked: true, lockedWhileInCar: false };
+    return { confirmedUnlocked: true, lockedWhileInCar: false, weakExitFrames: 0 };
   }
   if (input.rssi === null || input.rssi < IN_CAR_LOCKED_RSSI) {
+    if (!state.lockedWhileInCar) {
+      return {
+        confirmedUnlocked: input.effectiveLocked === true ? false : state.confirmedUnlocked,
+        lockedWhileInCar: false,
+        weakExitFrames: 0,
+      };
+    }
+    const weakExitFrames = (state.weakExitFrames ?? 0) + 1;
+    if (weakExitFrames < IN_CAR_EXIT_FRAMES) {
+      return { ...state, weakExitFrames };
+    }
     return {
       confirmedUnlocked: input.effectiveLocked === true ? false : state.confirmedUnlocked,
       lockedWhileInCar: false,
+      weakExitFrames: 0,
     };
   }
   if (input.effectiveLocked === true) {
     return {
       confirmedUnlocked: false,
       lockedWhileInCar: state.lockedWhileInCar || state.confirmedUnlocked,
+      weakExitFrames: 0,
     };
   }
-  return state;
+  return { ...state, weakExitFrames: 0 };
 }
 
 /**
