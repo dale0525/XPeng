@@ -13,13 +13,13 @@ import { carLink } from './car';
 import { native, StorageKey, xpLog } from './native';
 import { sessionStore } from './session';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { COMMANDS } from '@xpeng/protocol/src/commands';
+import { COMMANDS, TEMP_PARK_COMMAND } from '@xpeng/protocol/src/commands';
 import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
 import { bleLink } from './ble';
 
 /** 组件上的四个格位对应的指令 id，与 `CustomCommandId` 同名。 */
-export type WidgetCommandId = 'doorLock' | 'remoteUnlock' | 'acOn' | 'flash';
+export type WidgetCommandId = 'doorLock' | 'tempPark' | 'acOn' | 'flash';
 
 export type WidgetCommandOutcome =
   | { ok: true }
@@ -32,7 +32,7 @@ export type WidgetCommandOutcome =
  * - `doorLock` 是状态切换（已锁就解锁、未锁就上锁），方向取决于当前锁止状态；
  * - `acOn` 走 `hvac.on`，P5 上没有 BLE V2 路由，由 MQTT 下发；
  * - `flash` 走 `light.flash`，P5 上走 BLE V2 的 0x26；
- * - `remoteUnlock` 在 App 里本来就没实现，组件同样返回 `unsupported`，不假装成功。
+ * - `tempPark` 走 `st=9 / ct=3`，与车门区的「开启临停」同一条真实指令。
  */
 export async function runWidgetCommand(commandId: string): Promise<WidgetCommandOutcome> {
   const id = commandId as WidgetCommandId;
@@ -41,11 +41,6 @@ export async function runWidgetCommand(commandId: string): Promise<WidgetCommand
   // 的「未登录」判断会把每一次点击都拒掉——这是组件「点了没反应」的根因。
   if (sessionStore.current.kind === 'loading') {
     await sessionStore.init().catch((e) => xpLog('widget', `session init failed: ${errText(e)}`, 'w'));
-  }
-  if (id === 'remoteUnlock') {
-    // App 内点这一格也是提示不支持（Control.tsx 的 REAL_COMMANDS 里就是 undefined），
-    // 组件保持一致，免得桌面按下去了、界面里却做不了。
-    return { ok: false, reason: 'unsupported', detail: '远程解锁' };
   }
   if (sessionStore.current.kind !== 'active') {
     return { ok: false, reason: 'anonymous', detail: '未登录' };
@@ -65,7 +60,7 @@ export async function runWidgetCommand(commandId: string): Promise<WidgetCommand
   }
 
   const def = resolveCommandDef(id);
-  if (!def) return { ok: false, reason: 'unsupported', detail: '远程解锁' };
+  if (!def) return { ok: false, reason: 'unsupported', detail: id };
 
   // P5 的门锁与闪灯走 BLE V2，需要先准备好车辆上下文（材质预签），否则
   // executePreparedV2 会抛「context is not prepared」。无界面任务没有界面去准备，
@@ -98,13 +93,13 @@ const COMMAND_BY_ID: Record<string, CommandDef> = Object.fromEntries(
 
 /** 组件点按钮时若 `doorLock` 是切换键，需要知道当前锁止状态；没有状态就按「解锁」处理。 */
 function resolveCommandDef(id: WidgetCommandId): CommandDef | null {
-  if (id === 'remoteUnlock') return null;
   if (id === 'doorLock') {
     const locked = carLink.status?.instant?.door?.driver_door_lock_st === 1;
     return COMMAND_BY_ID[locked ? 'door.unlock' : 'door.lock'] ?? null;
   }
   if (id === 'acOn') return COMMAND_BY_ID['hvac.on'] ?? null;
   if (id === 'flash') return COMMAND_BY_ID['light.flash'] ?? null;
+  if (id === 'tempPark') return TEMP_PARK_COMMAND;
   return null;
 }
 

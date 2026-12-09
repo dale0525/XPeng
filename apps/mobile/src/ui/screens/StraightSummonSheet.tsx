@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type * as React from 'react';
-import { Modal, Pressable, Text, View } from 'react-native';
-import { plateShadow } from '../atoms';
-import { themeVars, useThemeMode } from '../../core/theme';
+import { Text, View } from 'react-native';
+import { Keycap, SheetShell } from '../components';
 import { Icon } from '../icons';
+import { usePalette } from '../../core/theme';
 import {
   enterSummon,
   exitSummon,
@@ -13,72 +13,25 @@ import {
   type SummonResult,
 } from '../../core/summon';
 
-/** 圆形关闭按钮。 */
-function CloseButton({ onPress }: { onPress: () => void }) {
-  return (
-    <Pressable
-      onPress={onPress}
-      accessibilityLabel="关闭"
-      className="w-9 h-9 rounded-full bg-inset items-center justify-center active:scale-95">
-      <Text className="text-[20px] font-icon text-on-surface">{Icon.close}</Text>
-    </Pressable>
-  );
-}
-
-function DirectionButton({
-  glyph,
-  label,
-  pressed,
-  onPressIn,
-  onPressOut,
-}: {
-  glyph: string;
-  label: string;
-  pressed: boolean;
-  onPressIn: () => void;
-  onPressOut: () => void;
-}) {
-  return (
-    <Pressable
-      onPressIn={onPressIn}
-      onPressOut={onPressOut}
-      className="w-full h-14 rounded-full bg-primary-container flex-row items-center justify-center gap-2"
-      style={{ opacity: pressed ? 0.9 : 1, transform: [{ scale: pressed ? 0.98 : 1 }] }}>
-      {/* 不能加 font-bold：Android 在 MaterialSymbols 上没有粗体变体，会整族回退到默认
-          字体，字形渲染成 x（原本 vertical_align_top/bottom 正是这样坏的）。设计稿里
-          `font-semibold` 只对文字生效，图标本身就靠字形笔画粗细。 */}
-      <Text className="text-[20px] font-icon text-on-primary-fixed">{glyph}</Text>
-      <Text className="text-[16px] font-body font-semibold text-on-primary-fixed">{label}</Text>
-    </Pressable>
-  );
-}
-
 export function StraightSummonSheet(props: {
   visible: boolean;
   onClose: () => void;
   bluetoothConnected: boolean;
 }): React.JSX.Element {
   const { visible, onClose, bluetoothConnected } = props;
-  const [, , scheme] = useThemeMode();
+  const palette = usePalette();
   const [pressDir, setPressDir] = useState<SummonDirection | null>(null);
-  /** 召唤状态文案。只有激活回执成功才显示「已进入召唤态」。 */
   const [summonText, setSummonText] = useState('未激活');
   const [note, setNote] = useState<string | null>(null);
   const [noteIsError, setNoteIsError] = useState(false);
-  /** 车端是否已接受激活帧。没激活时方向键不生效——车不会响应心跳。 */
   const [armed, setArmed] = useState(false);
 
   function show(result: SummonResult, done: string) {
-    // 状态文案跟着**车端是否接受激活**走，不跟「帧写出去了没有」走。
     setSummonText(result.activated ? done : '未激活');
     setNoteIsError(!result.ok);
     setNote(result.ok ? null : result.error ?? null);
   }
 
-  /**
-   * 打开发面板即进入召唤态：官方 App 也是进页面就发那条激活帧。
-   * 关闭时走完整的退出序列（停心跳 + 07 连发），否则心跳会留在后台空转。
-   */
   useEffect(() => {
     if (!visible) return;
     setArmed(false);
@@ -86,8 +39,6 @@ export function StraightSummonSheet(props: {
     setNote(null);
     setNoteIsError(false);
     enterSummon((message) => {
-      // 心跳中途断掉：会话已经停产，必须把状态退回「未激活」，
-      // 否则用户松手后界面仍显示「召唤中」，以为车还在受控。
       setArmed(false);
       setSummonText('未激活');
       setNoteIsError(true);
@@ -99,8 +50,6 @@ export function StraightSummonSheet(props: {
   }, [visible]);
 
   function press(direction: SummonDirection) {
-    // 方向帧直接写 GATT，蓝牙没连上时车永远收不到；先在这里拦住并说明原因，
-    // 比让用户按住几秒后看到「未进入召唤态」更接近事实。
     if (!bluetoothConnected) {
       setNoteIsError(true);
       setNote('蓝牙未连接，无法发送召唤指令');
@@ -124,113 +73,245 @@ export function StraightSummonSheet(props: {
   function exit() {
     setPressDir(null);
     setArmed(false);
-    // 退出要走完整的退出帧序列（停心跳 + 07 连发），不能让界面先关掉。
     void exitSummon().finally(onClose);
   }
 
+  const movingForward = pressDir === 'forward';
+  const movingBackward = pressDir === 'backward';
+  const title = movingForward
+    ? '正在向前移动 · 保持按住'
+    : movingBackward
+      ? '正在向后移动 · 保持按住'
+      : armed
+        ? '已就绪 · 请按住方向键移动'
+        : '未进入召唤态';
+  const sub = movingForward || movingBackward
+    ? '蓝牙直连控制中 · 松开手指立即驻车'
+    : '松手即刻制动停止 · 请确保车辆前后视野安全';
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={exit}>
-      <View className="justify-end bg-black/45" style={[themeVars(scheme), { flex: 1 }]}>
-        <View
-          className="bg-surface rounded-t-[32px] overflow-hidden px-6 pt-3 pb-3"
-          style={[themeVars(scheme), plateShadow]}>
-          <View className="w-full items-center mb-3">
-            <View className="w-10 h-1 rounded-full bg-surface-container-highest" />
-          </View>
-
-          <View className="flex-row items-center justify-between w-full py-1">
-            <Text className="text-[20px] font-headline font-semibold text-on-surface tracking-tight">
-              直线召唤
+    <SheetShell
+      visible={visible}
+      onClose={exit}
+      title="直线召唤"
+      height="88%"
+      right={
+        <View className="flex-row items-center gap-1.5 px-2 py-1 bg-surface-dim border border-outline-variant rounded">
+          <View
+            className="w-1.5 h-1.5 rounded-full"
+            style={{ backgroundColor: bluetoothConnected ? palette['secondary-fixed'] : palette.outline }}
+          />
+          <Text className="text-[10px] font-label text-on-surface tracking-wider">
+            {bluetoothConnected ? '蓝牙通道已就绪' : '蓝牙未连接'}
+          </Text>
+        </View>
+      }
+      footer={
+        <View className="px-4 py-3">
+          <Keycap
+            onPress={exit}
+            accessibilityLabel="退出召唤"
+            className="w-full h-12 rounded bg-surface-container-low items-center justify-center">
+            <Text className="text-[13px] font-label font-semibold text-on-surface">退出召唤</Text>
+          </Keycap>
+        </View>
+      }>
+      <View className="flex-1 px-4 py-4 gap-4">
+        <View className="bg-inset border border-outline-variant rounded-lg p-4 items-center">
+          <SummonCar forwardActive={movingForward} backwardActive={movingBackward} />
+          <View className="items-center mt-1">
+            <Text className="text-[18px] font-headline font-bold text-on-surface text-center">
+              {title}
             </Text>
-            <CloseButton onPress={exit} />
-          </View>
-
-          <View className="bg-inset rounded-[22px] p-4 my-4 gap-3">
-            <View className="flex-row items-center justify-between">
-              <Text className="text-[14px] font-body text-on-surface-variant">蓝牙通道</Text>
-              <View className="flex-row items-center">
-                {bluetoothConnected ? (
-                  <View className="w-2 h-2 rounded-full mr-1.5 bg-positive" />
-                ) : (
-                  <View className="w-2 h-2 rounded-full mr-1.5 bg-surface-container-highest" />
-                )}
-                <Text className="text-[14px] font-body font-medium text-on-surface">
-                  {bluetoothConnected ? '已连接' : '未连接'}
-                </Text>
-              </View>
-            </View>
-            <View className="h-px w-full bg-hairline" />
-            <View className="flex-row items-center justify-between">
-              <Text className="text-[14px] font-body text-on-surface-variant">当前通道</Text>
-              <Text className="text-[14px] font-body font-semibold text-on-surface">蓝牙</Text>
-            </View>
-          </View>
-
-          <View className="flex-col items-center w-full">
-            <DirectionButton
-              glyph={Icon.arrow_upward}
-              label="向前"
-              pressed={pressDir === 'forward'}
-              onPressIn={() => press('forward')}
-              onPressOut={release}
-            />
-            <View className="py-2.5 items-center justify-center">
-              <Text className="text-[12px] font-body text-on-surface-variant tracking-wide">按住不放，松开即停</Text>
-            </View>
-            <DirectionButton
-              glyph={Icon.arrow_downward}
-              label="向后"
-              pressed={pressDir === 'backward'}
-              onPressIn={() => press('backward')}
-              onPressOut={release}
-            />
-          </View>
-
-          <View className="flex-row gap-3 my-4">
-            <View className="flex-1 bg-inset rounded-[20px] p-3.5 gap-1.5">
-              <Text className="text-[12px] font-body text-on-surface-variant">车辆状态</Text>
-              <Text className="text-[18px] font-headline font-bold text-on-surface leading-none">—</Text>
-            </View>
-            <View className="flex-1 bg-inset rounded-[20px] p-3.5 gap-1.5">
-              <Text className="text-[12px] font-body text-on-surface-variant">召唤状态</Text>
-              <Text className="text-[18px] font-headline font-bold text-on-surface leading-none">
-                {summonText}
-              </Text>
-            </View>
-          </View>
-
-          {note ? (
-            /* 失败原文与「未进入召唤态」都走这块可读提示条：12px text-outline 在真机
-               上几乎看不见，正是「按下去没反应」观感的一半。两套样式是两块独立的、
-               className 恒定的分支——按条件拼类名会让 NativeWind 反复重解析并卡死
-               JS 线程。 */
-            noteIsError ? (
-              <View className="mb-4 rounded-[18px] bg-error-container px-4 py-3">
-                <Text className="text-xs font-body font-medium text-on-error-container leading-relaxed">
-                  {note}
-                </Text>
-              </View>
-            ) : (
-              <View className="mb-4 rounded-[18px] bg-inset px-4 py-3">
-                <Text className="text-xs font-body font-medium text-on-surface-variant leading-relaxed">
-                  {note}
-                </Text>
-              </View>
-            )
-          ) : null}
-
-          <View className="pt-0.5">
-            <Pressable
-              onPress={exit}
-              className="w-full h-12 rounded-full bg-inset items-center justify-center active:scale-[0.99]">
-              <Text className="text-[15px] font-body font-medium text-on-surface">退出召唤</Text>
-            </Pressable>
-            <View className="mt-4 mb-1 items-center">
-              <View className="w-32 h-1 rounded-full bg-surface-container-highest" />
-            </View>
+            <Text className="text-[12px] font-body text-on-surface-variant text-center mt-0.5">
+              {sub}
+            </Text>
           </View>
         </View>
+
+        <View className="gap-3">
+          <HoldKeycap
+            direction="forward"
+            glyph={Icon.arrow_upward}
+            title="按住向前"
+            note="长按前进 · 松开即停"
+            pressed={movingForward}
+            onPressIn={() => press('forward')}
+            onPressOut={release}
+          />
+          <HoldKeycap
+            direction="backward"
+            glyph={Icon.arrow_downward}
+            title="按住向后"
+            note="长按后退 · 松开即停"
+            pressed={movingBackward}
+            onPressIn={() => press('backward')}
+            onPressOut={release}
+          />
+        </View>
+
+        {note ? (
+          <View
+            className="rounded px-4 py-3 border border-outline-variant"
+            style={{ backgroundColor: noteIsError ? palette['error-container'] : palette.inset }}>
+            <Text
+              className="text-[12px] font-body"
+              style={{ color: noteIsError ? palette['on-error-container'] : palette['on-surface-variant'] }}>
+              {note}
+            </Text>
+          </View>
+        ) : null}
+
+        <View className="flex-row justify-between border-t border-outline-variant pt-2">
+          <Text className="text-[10px] font-label text-on-surface-variant">召唤状态</Text>
+          <Text className="text-[10px] font-label text-on-surface">{summonText}</Text>
+        </View>
       </View>
-    </Modal>
+    </SheetShell>
+  );
+}
+
+function HoldKeycap({
+  glyph,
+  title,
+  note,
+  pressed,
+  onPressIn,
+  onPressOut,
+}: {
+  direction: SummonDirection;
+  glyph: string;
+  title: string;
+  note: string;
+  pressed: boolean;
+  onPressIn: () => void;
+  onPressOut: () => void;
+}) {
+  const palette = usePalette();
+  return (
+    <Keycap
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
+      accessibilityLabel={title}
+      className="relative w-full min-h-[80px] rounded-lg bg-surface-container-low px-5 py-3 flex-row items-center justify-between overflow-hidden"
+      radius={8}>
+      {pressed ? <View className="absolute top-0 left-0 right-0 h-[3px] bg-accent" /> : null}
+      <View className="flex-row items-center gap-4 pt-0.5">
+        <View className="w-11 h-11 bg-surface-dim border border-outline-variant rounded items-center justify-center">
+          <Text
+            className="text-[24px] font-icon"
+            style={{ color: pressed ? palette.accent : palette['on-surface'] }}>
+            {glyph}
+          </Text>
+        </View>
+        <View>
+          <Text className="text-[18px] font-headline font-bold text-on-surface">{title}</Text>
+          <Text className="text-[10px] font-label text-on-surface-variant mt-0.5">{note}</Text>
+        </View>
+      </View>
+      <Text
+        className="text-[10px] font-label font-semibold tracking-widest border px-2 py-0.5"
+        style={{
+          color: pressed ? palette.accent : palette['on-surface-variant'],
+          borderColor: pressed ? palette.accent : palette['outline-variant'],
+        }}>
+        HOLD
+      </Text>
+    </Keycap>
+  );
+}
+
+function SummonCar({
+  forwardActive,
+  backwardActive,
+}: {
+  forwardActive: boolean;
+  backwardActive: boolean;
+}) {
+  const palette = usePalette();
+  return (
+    <View style={{ width: 140, height: 156 }}>
+      {/* 向前虚线 */}
+      <View
+        className="absolute"
+        style={{
+          left: 69.5,
+          top: 16,
+          width: 1,
+          height: 24,
+          borderLeftWidth: 1,
+          borderStyle: 'dashed',
+          borderColor: forwardActive ? palette.accent : palette.ink,
+        }}
+      />
+      <View
+        className="absolute"
+        style={{
+          left: 64,
+          top: 6,
+          width: 0,
+          height: 0,
+          borderLeftWidth: 6,
+          borderRightWidth: 6,
+          borderBottomWidth: 10,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderBottomColor: forwardActive ? palette.accent : palette.ink,
+        }}
+      />
+      {/* 车身 */}
+      <View
+        className="absolute bg-surface-container border border-ink"
+        style={{ left: 50, top: 40, width: 40, height: 76, borderRadius: 14 }}
+      />
+      <View
+        className="absolute bg-inset border border-ink"
+        style={{ left: 54, top: 48, width: 32, height: 16, borderRadius: 4 }}
+      />
+      <View
+        className="absolute bg-surface border border-ink"
+        style={{ left: 55, top: 67, width: 30, height: 22 }}
+      />
+      <View
+        className="absolute bg-inset border border-ink"
+        style={{ left: 54, top: 92, width: 32, height: 16, borderRadius: 4 }}
+      />
+      <View
+        className="absolute bg-inset border border-ink"
+        style={{ left: 44, top: 55, width: 7, height: 5 }}
+      />
+      <View
+        className="absolute bg-inset border border-ink"
+        style={{ left: 89, top: 55, width: 7, height: 5 }}
+      />
+      {/* 向后虚线 */}
+      <View
+        className="absolute"
+        style={{
+          left: 69.5,
+          top: 116,
+          width: 1,
+          height: 24,
+          borderLeftWidth: 1,
+          borderStyle: 'dashed',
+          borderColor: backwardActive ? palette.accent : palette.ink,
+        }}
+      />
+      <View
+        className="absolute"
+        style={{
+          left: 64,
+          top: 140,
+          width: 0,
+          height: 0,
+          borderLeftWidth: 6,
+          borderRightWidth: 6,
+          borderTopWidth: 10,
+          borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
+          borderTopColor: backwardActive ? palette.accent : palette.ink,
+        }}
+      />
+    </View>
   );
 }

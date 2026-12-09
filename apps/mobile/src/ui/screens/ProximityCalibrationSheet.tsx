@@ -1,12 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
-import { KeyboardAvoidingView, Modal, Platform, Pressable, Text, TextInput, View } from 'react-native';
-import { plateShadow } from '../atoms';
-import { themeVars, useThemeMode } from '../../core/theme';
-import { Icon } from '../icons';
+import { Pressable, ScrollView, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
+import {
+  parseManualThresholds,
+  type ProximityCalibration,
+} from '@xpeng/protocol/src/proximity-calibration';
+import {
+  parseSuppression,
+  type ProximitySuppression,
+  type SuppressionPlace,
+} from '@xpeng/protocol/src/proximity-suppression';
 import { bleLink } from '../../core/ble';
-import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
-import { MIN_CALIBRATION_SAMPLES, parseManualThresholds } from '@xpeng/protocol/src/proximity-calibration';
+import { Keycap, SheetShell, SpinnerIcon } from '../components';
+import { Icon } from '../icons';
+import { usePalette } from '../../core/theme';
+
+const SAMPLING_SECONDS = 15;
 
 type Phase =
   | { kind: 'intro' }
@@ -15,47 +24,80 @@ type Phase =
   | { kind: 'manual'; nearText: string; error: string | null }
   | { kind: 'failed'; reason: string; count: number };
 
-/**
- * 首次打开「靠近自动解闭锁」时的就地标定引导。
- *
- * 为什么非要标定：RSSI 的绝对值随手机型号、壳体、握持、环境差十几个 dB，
- * 拍脑袋定的阈值会把「近在眼前」判成「很远」。这里让用户站到**希望解锁的位置**
- * 静置采样，取中位数当解锁阈值；闭锁阈值由它减 15 dB 自动推导，无需单独标定。
- * 采样走**持连接读数**——与判距本身同一条链路、同一种量纲，且零丢失无选择偏差。
- */
-export function ProximityCalibrationSheet(props: {
+export interface ProximityConfigProps {
   visible: boolean;
-  /** 当前生效的阈值，用于"手动填写"入口的预填值。 */
+  focus?: 'calibration' | 'suppression';
   current: { nearRssi: number };
+  rules: ProximitySuppression;
   onCancel: () => void;
-  onConfirmed: (calibration: ProximityCalibration) => void;
-}): React.JSX.Element {
-  const { visible, current, onCancel, onConfirmed } = props;
-  const [, , scheme] = useThemeMode();
+  onSave: (calibration: ProximityCalibration | null, rules: ProximitySuppression) => void;
+}
+
+export function ProximityCalibrationSheet(props: ProximityConfigProps): React.JSX.Element {
+  const { visible, focus = 'calibration', current, rules, onCancel, onSave } = props;
   const [phase, setPhase] = useState<Phase>({ kind: 'intro' });
+  const [draft, setDraft] = useState<ProximitySuppression>(rules);
+  const [ssidInput, setSsidInput] = useState('');
+  const [busy, setBusy] = useState<'ssid' | 'locate' | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
   const cancelled = useRef(false);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const ticker = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [exceptionsY, setExceptionsY] = useState(0);
+  const palette = usePalette();
 
   useEffect(() => {
-    if (visible) {
-      cancelled.current = false;
-      setPhase({ kind: 'intro' });
-    }
+    if (!visible) return;
+    cancelled.current = false;
+    setPhase({ kind: 'intro' });
+    setDraft(rules);
+    setSsidInput('');
+    setMessage(null);
+    setBusy(null);
+    return () => {
+      cancelled.current = true;
+      if (ticker.current) {
+        clearInterval(ticker.current);
+        ticker.current = null;
+      }
+    };
   }, [visible]);
 
+  useEffect(() => {
+    if (!visible || focus !== 'suppression') return;
+    const timer = setTimeout(() => {
+      scrollRef.current?.scrollTo({ y: Math.max(0, exceptionsY - 8), animated: false });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [visible, focus, exceptionsY]);
+
+  const close = () => {
+    cancelled.current = true;
+    onCancel();
+  };
+
   const start = async () => {
+    setMessage(null);
     setPhase({ kind: 'sampling', secondsLeft: SAMPLING_SECONDS });
     const startedAt = Date.now();
-    // 倒计时只用于给用户看；真正的采样时长由 bleLink.startCalibration 控制。
-    const ticker = setInterval(() => {
+    ticker.current = setInterval(() => {
       if (cancelled.current) return;
       const left = Math.max(0, SAMPLING_SECONDS - Math.floor((Date.now() - startedAt) / 1000));
-      setPhase((p) => (p.kind === 'sampling' ? { kind: 'sampling', secondsLeft: left } : p));
+      setPhase((prev) => (prev.kind === 'sampling' ? { kind: 'sampling', secondsLeft: left } : prev));
     }, 500);
-    const result = await bleLink.startCalibration(SAMPLING_SECONDS * 1000);
-    clearInterval(ticker);
-    if (cancelled.current) return;
-    if (result.ok && result.calibration) setPhase({ kind: 'done', calibration: result.calibration });
-    else {
+    let result: Awaited<ReturnType<typeof bleLink.startCalibration>> | null = null;
+    try {
+      result = await bleLink.startCalibration(SAMPLING_SECONDS * 1000);
+    } finally {
+      if (ticker.current) {
+        clearInterval(ticker.current);
+        ticker.current = null;
+      }
+    }
+    if (cancelled.current || !result) return;
+    if (result.ok && result.calibration) {
+      setPhase({ kind: 'done', calibration: result.calibration });
+    } else {
       const reason = result.reason === 'too-few-samples'
         ? `只采到 ${result.count} 次有效信号，不足以定值。请把手机拿稳、离车再近一些重试。`
         : '没扫到车辆蓝牙。请确认蓝牙已开、车在附近，然后重试。';
@@ -63,189 +105,429 @@ export function ProximityCalibrationSheet(props: {
     }
   };
 
-  const close = () => {
-    cancelled.current = true;
-    onCancel();
+  const ensureLocationPermission = async (): Promise<{ granted: boolean; locationEnabled: boolean } | null> => {
+    const permission = await bleLink.requestLocationPermission();
+    if (!permission.granted) {
+      setMessage('缺少定位权限，无法记录。请在弹出的系统对话框里选择「使用精确位置」。');
+      return null;
+    }
+    if (permission.precise === false) {
+      setMessage('只有「大致位置」权限时读不到 WiFi 名、坐标也不够准。请到系统设置里把定位权限改为「精确」。');
+      return null;
+    }
+    if (!permission.locationEnabled) {
+      setMessage('系统定位开关是关的，请先打开定位。');
+      return null;
+    }
+    return permission;
   };
 
+  const addSsid = (raw: string) => {
+    const name = raw.trim();
+    if (name === '') return;
+    setDraft((currentRules) => {
+      const exists = currentRules.wifiSsids.some((s) => s.trim().toLowerCase() === name.toLowerCase());
+      return exists ? currentRules : { ...currentRules, wifiSsids: [...currentRules.wifiSsids, name] };
+    });
+  };
+
+  const addCurrentSsid = async () => {
+    setBusy('ssid');
+    setMessage(null);
+    try {
+      const permission = await ensureLocationPermission();
+      if (!permission) return;
+      const ssid = await bleLink.currentWifiSsid();
+      if (!ssid) {
+        setMessage('读不到当前 WiFi 的名字。请确认已连上目标网络、系统定位开关已打开。');
+        return;
+      }
+      addSsid(ssid);
+      setMessage(`已加入「${ssid}」。`);
+    } catch (error) {
+      setMessage(`读取当前 WiFi 失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const addCurrentPlace = async () => {
+    setBusy('locate');
+    setMessage(null);
+    try {
+      const permission = await ensureLocationPermission();
+      if (!permission) return;
+      const fix = await bleLink.currentLocation(30_000, 8_000);
+      if (!fix) {
+        setMessage('这次没取到坐标，请到室外或靠窗的地方再试。');
+        return;
+      }
+      const place: SuppressionPlace = {
+        id: `p${Date.now()}`,
+        name: '',
+        lat: fix.lat,
+        lon: fix.lon,
+        radiusM: 100,
+      };
+      setDraft((currentRules) => ({ ...currentRules, places: [...currentRules.places, place] }));
+      setMessage('已记录当前坐标，给它起个名字，并确认半径。');
+    } catch (error) {
+      setMessage(`取坐标失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeSsid = (name: string) => {
+    setDraft((currentRules) => ({
+      ...currentRules,
+      wifiSsids: currentRules.wifiSsids.filter((s) => s !== name),
+    }));
+  };
+
+  const removePlace = (id: string) => {
+    setDraft((currentRules) => ({
+      ...currentRules,
+      places: currentRules.places.filter((p) => p.id !== id),
+    }));
+  };
+
+  const updatePlace = (id: string, patch: Partial<SuppressionPlace>) => {
+    setDraft((currentRules) => ({
+      ...currentRules,
+      places: currentRules.places.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }));
+  };
+
+  const sampling = phase.kind === 'sampling';
+  const elapsed = phase.kind === 'sampling' ? SAMPLING_SECONDS - phase.secondsLeft : 0;
+  const filled = phase.kind === 'done' ? 15 : elapsed;
+  const reading = phase.kind === 'done' ? phase.calibration.nearRssi : current.nearRssi;
+  const progressText =
+    phase.kind === 'sampling'
+      ? `已采 ${elapsed}/15 秒 · 剩余 ${phase.secondsLeft} s`
+      : phase.kind === 'done'
+        ? `已采 15/15 秒 · 完成`
+        : phase.kind === 'manual'
+          ? '手动阈值模式 · 输入 1~120'
+          : phase.kind === 'failed'
+            ? `采样失败 · 有效 ${phase.count} 次`
+            : `待采样 · 当前 ${current.nearRssi} dBm`;
+  const phaseLabel =
+    phase.kind === 'sampling'
+      ? 'SAMPLING'
+      : phase.kind === 'done'
+        ? 'DONE'
+        : phase.kind === 'manual'
+          ? 'MANUAL'
+          : phase.kind === 'failed'
+            ? 'FAILED'
+            : 'READY';
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={close}>
-      {/* 键盘弹出时把弹层顶上去：原来整块贴底固定，输入名称/标定值时输入框被键盘
-          完全盖住，用户看不见自己在打什么。iOS 用 padding、Android 用 height 才是
-          各自的正确行为。 */}
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        className="justify-end bg-black/45"
-        style={{ flex: 1 }}>
-        <View className="bg-surface-container-lowest rounded-t-[28px] overflow-hidden" style={[themeVars(scheme), plateShadow]}>
-          <View className="w-full pt-3 pb-1 items-center justify-center">
-            <View className="w-9 h-1 rounded-full bg-surface-container-highest" />
-          </View>
-          <View className="px-5 pt-3 pb-2 flex-row items-center justify-between">
-            <Text className="text-[20px] font-headline font-semibold text-on-surface tracking-tight">
-              标定解锁距离
+    <SheetShell
+      visible={visible}
+      onClose={close}
+      title="靠近解闭锁配置"
+      height="92%"
+      avoidKeyboard
+      right={
+        <View className="flex-row items-center gap-1.5">
+          <View className="w-2 h-2 rounded-full bg-secondary-fixed" />
+          <Text className="text-[10px] font-label text-on-surface-variant">AUTO UNLOCK</Text>
+        </View>
+      }
+      footer={
+        <View className="flex-row items-center gap-3 px-4 py-3">
+          <Keycap
+            onPress={close}
+            accessibilityLabel="取消"
+            className="flex-1 h-11 rounded bg-surface-container-low items-center justify-center">
+            <Text className="text-[13px] font-label text-on-surface">取消</Text>
+          </Keycap>
+          <Keycap
+            onPress={() => {
+              const calibration = phase.kind === 'done' ? phase.calibration : null;
+              onSave(calibration, parseSuppression(JSON.stringify(draft)));
+            }}
+            accessibilityLabel="保存规则"
+            className="flex-1 h-11 rounded bg-ink items-center justify-center">
+            <Text className="text-[13px] font-label text-inverse-on-surface">保存规则</Text>
+          </Keycap>
+        </View>
+      }>
+      <ScrollView
+        ref={scrollRef}
+        className="flex-1"
+        contentContainerClassName="px-4 py-3 gap-4"
+        showsVerticalScrollIndicator={false}>
+        <View className="border-b border-outline-variant pb-3 gap-2.5">
+          <View className="flex-row items-center justify-between">
+            <Text className="text-[13px] font-label text-on-surface">01 标定解锁距离</Text>
+            <Text className="text-[10px] font-label text-on-surface-variant tabular-nums">
+              {`RSSI · ${current.nearRssi} dBm`}
             </Text>
-            <Pressable onPress={close} accessibilityLabel="关闭" className="w-9 h-9 rounded-full bg-inset items-center justify-center active:scale-95">
-              <Text className="text-[20px] font-icon text-on-surface">{Icon.close}</Text>
-            </Pressable>
           </View>
 
-          <View className="px-5 pb-5 gap-4">
-            {phase.kind === 'intro' ? (
-              <>
-                <Text className="text-[13px] font-body text-on-surface-variant leading-relaxed">
-                  为了让自动解锁在「走到车边」时触发，请先做一次就地标定：
-                </Text>
-                <View className="rounded-2xl bg-inset p-4 gap-2">
-                  <Text className="text-[13px] font-body text-on-surface leading-relaxed">1. 拿着手机，站到你希望车自动解锁的那个位置（比如离车 3 米处）。</Text>
-                  <Text className="text-[13px] font-body text-on-surface leading-relaxed">2. 手机保持不动，等 {SAMPLING_SECONDS} 秒采样完成。</Text>
-                  <Text className="text-[13px] font-body text-on-surface leading-relaxed">3. 采样用蓝牙连接读数，过程中连接会保持，不影响正常使用。</Text>
-                </View>
-                <Primary label="开始标定" onPress={start} />
-                <Pressable
-                  onPress={() => setPhase({
+          <View className="bg-surface-dim border border-outline-variant rounded-lg p-3 gap-2">
+            <View className="flex-row items-baseline justify-center gap-1">
+              <Text className="text-[28px] font-headline font-bold text-on-surface tabular-nums">
+                {String(reading)}
+              </Text>
+              <Text className="text-[13px] font-label text-on-surface-variant">dBm</Text>
+            </View>
+            <View className="flex-row gap-1 w-full">
+              {Array.from({ length: 15 }).map((_, index) => (
+                <View
+                  key={index}
+                  className="flex-1 h-3 rounded-sm border"
+                  style={{
+                    backgroundColor:
+                      index < filled ? palette.accent : palette['surface-container-highest'],
+                    borderColor: index < filled ? palette.primary : palette['outline-variant'],
+                  }}
+                />
+              ))}
+            </View>
+            <View className="flex-row items-center justify-between">
+              <Text className="text-[10px] font-label text-on-surface tabular-nums">
+                {progressText}
+              </Text>
+              <Text
+                className="text-[10px] font-label font-bold"
+                style={{ color: phase.kind === 'failed' ? palette.error : palette['primary-fixed-dim'] }}>
+                {phaseLabel}
+              </Text>
+            </View>
+            <Text className="text-[11px] font-body text-on-surface-variant text-center pt-1.5 border-t border-outline-variant">
+              请持手机站于期望解锁位置保持不动 · 闭锁阈值自动减 15 dB
+            </Text>
+          </View>
+
+          <Keycap
+            onPress={() => void start()}
+            disabled={sampling}
+            accessibilityLabel="开始 15 秒采样"
+            className="w-full h-11 rounded bg-primary items-center justify-center flex-row gap-2">
+            {sampling ? (
+              <SpinnerIcon size={16} className="text-on-primary" />
+            ) : (
+              <Text className="text-[18px] font-icon text-on-primary">{Icon.sensors}</Text>
+            )}
+            <Text className="text-[13px] font-label text-on-primary">
+              {sampling ? '采样中…' : '开始 15 秒采样'}
+            </Text>
+          </Keycap>
+
+          <View className="flex-row items-center gap-2 pt-1 border-t border-outline-variant">
+            <TextInput
+              value={phase.kind === 'manual' ? phase.nearText : ''}
+              onChangeText={(text) =>
+                setPhase({ kind: 'manual', nearText: text, error: null })
+              }
+              keyboardType="number-pad"
+              placeholder={`手动阈值（1~120，当前 ${current.nearRssi} dBm）`}
+              placeholderTextColor={palette['tertiary-fixed']}
+              className="flex-1 h-11 bg-surface-dim border border-ink rounded-lg px-3 text-[11px] font-label text-on-surface"
+              style={{ paddingVertical: 0, includeFontPadding: false }}
+            />
+            <Keycap
+              onPress={() => {
+                const parsed = parseManualThresholds(
+                  phase.kind === 'manual' ? phase.nearText : '',
+                );
+                if (!parsed.ok) {
+                  setPhase({
                     kind: 'manual',
-                    nearText: String(Math.abs(current.nearRssi)),
-                    error: null,
-                  })}
-                  className="h-[44px] items-center justify-center active:scale-95"
-                >
-                  <Text className="text-[13px] font-headline font-semibold text-primary">或直接手动填写阈值</Text>
-                </Pressable>
-              </>
-            ) : null}
+                    nearText: phase.kind === 'manual' ? phase.nearText : '',
+                    error: '请填一个 1~120 的整数（例如 75）。',
+                  });
+                  return;
+                }
+                setPhase({ kind: 'done', calibration: parsed.calibration });
+              }}
+              accessibilityLabel="确认手动阈值"
+              className="h-11 min-w-[44px] px-3 rounded bg-surface-container-low items-center justify-center">
+              <Text className="text-[11px] font-label text-on-surface">确认</Text>
+            </Keycap>
+          </View>
+          {phase.kind === 'manual' && phase.error ? (
+            <Text className="text-[11px] font-body text-error">{phase.error}</Text>
+          ) : null}
+          {phase.kind === 'failed' ? (
+            <Text className="text-[11px] font-body text-error">{phase.reason}</Text>
+          ) : null}
+          {phase.kind === 'done' ? (
+            <Text className="text-[11px] font-body text-secondary">
+              {`已应用阈值 ${phase.calibration.nearRssi} dBm · 采样 ${phase.calibration.sampleCount} 次`}
+            </Text>
+          ) : null}
+        </View>
 
-            {phase.kind === 'sampling' ? (
-              <>
-                <View className="items-center py-4">
-                  <Text className="text-[52px] font-headline font-semibold text-on-surface" style={{ fontVariant: ['tabular-nums'] }}>
-                    {phase.secondsLeft}
-                  </Text>
-                  <Text className="text-[13px] font-body text-on-surface-variant mt-1">请保持手机位置不动…</Text>
-                </View>
-                <View className="rounded-2xl bg-inset p-3">
-                  <Text className="text-[12px] font-body text-on-surface-variant leading-relaxed">正在采集蓝牙连接下的信号强度。请保持手机在刚才的位置不动。</Text>
-                </View>
-              </>
-            ) : null}
+        <View className="gap-2.5" onLayout={(event) => setExceptionsY(event.nativeEvent.layout.y)}>
+          <Text className="text-[13px] font-label text-on-surface">
+            02 例外设置（WiFi / 地点不自动解闭锁）
+          </Text>
 
-            {phase.kind === 'done' ? (
-              <>
-                <View className="flex-row items-center gap-2">
-                  <Text className="text-[18px] font-icon text-positive">{Icon.check_circle}</Text>
-                  <Text className="text-[15px] font-headline font-semibold text-on-surface">标定完成</Text>
-                </View>
-                <View className="rounded-2xl bg-inset p-4 gap-1.5">
-                  <Text className="text-[13px] font-body text-on-surface">{`触发阈值约为 ${phase.calibration.nearRssi} dBm`}</Text>
-                  <Text className="text-[12px] font-body text-on-surface-variant">解闭锁共用这一个值：比它强就解锁，比它弱就闭锁。</Text>
-                  <Text className="text-[12px] font-body text-on-surface-variant">{`共采样 ${phase.calibration.sampleCount} 次`}</Text>
-                </View>
-                <Text className="text-[12px] font-body text-on-surface-variant leading-relaxed">若实际触发距离不满意，可手动改数值或重新标定。</Text>
-                <View className="flex-row gap-3">
-                  <Pressable
-                    onPress={() => setPhase({
-                      kind: 'manual',
-                      nearText: String(Math.abs(phase.calibration.nearRssi)),
-                      error: null,
-                    })}
-                    className="flex-1 h-[50px] rounded-full bg-inset items-center justify-center active:scale-95"
-                  >
-                    <Text className="text-[15px] font-headline font-semibold text-on-surface">手动修改</Text>
-                  </Pressable>
-                  <Primary label="用这个结果" onPress={() => onConfirmed(phase.calibration)} flex />
-                </View>
-              </>
-            ) : null}
-
-            {phase.kind === 'manual' ? (
-              <>
-                <View className="flex-row items-center gap-2">
-                  <Text className="text-[15px] font-headline font-semibold text-on-surface">手动设置阈值</Text>
-                </View>
-                <Text className="text-[12px] font-body text-on-surface-variant leading-relaxed">
-                  只填解锁值即可，负号和 dB 已标在框外。数字越小，离车越近才触发；数字越大，离得远一点就触发。闭锁值会自动取「解锁值 − 15 dB」。
+          <View className="gap-1.5">
+            <View className="flex-row items-center justify-between">
+              <Text className="text-[10px] font-label text-on-surface-variant">WIFI 名单</Text>
+              <Text className="text-[10px] font-label text-on-surface-variant tabular-nums">
+                {`${draft.wifiSsids.length} 项`}
+              </Text>
+            </View>
+            <View className="bg-surface-container-low border border-outline-variant rounded-lg">
+              {draft.wifiSsids.length === 0 ? (
+                <Text className="px-3 py-3 text-[11px] font-body text-on-surface-variant">
+                  还没有添加任何网络。
                 </Text>
-                <View className="rounded-2xl bg-inset p-4 gap-3">
-                  <View className="flex-row items-center justify-between">
-                    <Text className="text-[13px] font-body text-on-surface">解锁阈值</Text>
-                    <View className="flex-row items-center gap-1.5">
-                      <Text className="text-[15px] font-headline font-semibold text-on-surface-variant">−</Text>
+              ) : (
+                draft.wifiSsids.map((name, index) => (
+                  <View
+                    key={name}
+                    className="flex-row items-center justify-between px-3 py-2"
+                    style={
+                      index < draft.wifiSsids.length - 1
+                        ? { borderBottomWidth: 1, borderBottomColor: palette['outline-variant'] }
+                        : undefined
+                    }>
+                    <View className="flex-row items-center gap-2 flex-shrink">
+                      <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.wifi}</Text>
+                      <Text
+                        className="text-[11px] font-label text-on-surface flex-shrink"
+                        numberOfLines={1}
+                        ellipsizeMode="tail">
+                        {name}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={() => removeSsid(name)}
+                      accessibilityLabel={`删除 ${name}`}
+                      className="w-11 h-11 items-center justify-center">
+                      <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.close}</Text>
+                    </Pressable>
+                  </View>
+                ))
+              )}
+            </View>
+            <View className="flex-row items-center gap-2">
+              <TextInput
+                value={ssidInput}
+                onChangeText={setSsidInput}
+                placeholder="输入 WiFi 名称"
+                placeholderTextColor={palette['tertiary-fixed']}
+                autoCapitalize="none"
+                autoCorrect={false}
+                className="flex-1 min-w-0 h-11 bg-surface-dim border border-ink rounded-lg px-3 text-[11px] font-label text-on-surface"
+                style={{ paddingVertical: 0, includeFontPadding: false }}
+                onSubmitEditing={() => {
+                  addSsid(ssidInput);
+                  setSsidInput('');
+                }}
+                returnKeyType="done"
+              />
+              <Keycap
+                onPress={() => {
+                  addSsid(ssidInput);
+                  setSsidInput('');
+                }}
+                disabled={ssidInput.trim() === ''}
+                accessibilityLabel="添加 WiFi"
+                className="h-11 min-w-[44px] px-3 rounded bg-surface-container-low items-center justify-center">
+                <Text className="text-[11px] font-label text-on-surface">添加</Text>
+              </Keycap>
+              <Keycap
+                onPress={() => void addCurrentSsid()}
+                disabled={busy !== null}
+                accessibilityLabel="加入当前 WiFi"
+                className="h-11 px-3 rounded bg-surface-container-low items-center justify-center">
+                {busy === 'ssid' ? (
+                  <SpinnerIcon size={12} className="text-on-surface" />
+                ) : (
+                  <Text className="text-[11px] font-label text-on-surface">加入当前 WiFi</Text>
+                )}
+              </Keycap>
+            </View>
+          </View>
+
+          <View className="gap-1.5 pt-2 border-t border-outline-variant">
+            <View className="flex-row items-center justify-between">
+              <Text className="text-[10px] font-label text-on-surface-variant">地点名单</Text>
+              <Text className="text-[10px] font-label text-on-surface-variant tabular-nums">
+                {`${draft.places.length} 项`}
+              </Text>
+            </View>
+            <View className="bg-surface-container-low border border-outline-variant rounded-lg">
+              {draft.places.length === 0 ? (
+                <Text className="px-3 py-3 text-[11px] font-body text-on-surface-variant">
+                  还没有记录任何地点。
+                </Text>
+              ) : (
+                draft.places.map((place, index) => (
+                  <View
+                    key={place.id}
+                    className="px-3 py-2 gap-1.5"
+                    style={
+                      index < draft.places.length - 1
+                        ? { borderBottomWidth: 1, borderBottomColor: palette['outline-variant'] }
+                        : undefined
+                    }>
+                    <View className="flex-row items-center gap-2">
+                      <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.location_on}</Text>
                       <TextInput
-                        value={phase.nearText}
-                        onChangeText={(t) => setPhase((p) => (p.kind === 'manual' ? { ...p, nearText: t, error: null } : p))}
-                        keyboardType="number-pad"
-                        className="w-[78px] h-10 rounded-xl bg-surface-container-lowest text-center text-[16px] font-headline font-semibold text-on-surface" style={{ paddingHorizontal: 0, paddingVertical: 0, includeFontPadding: false, textAlignVertical: 'center' }}
-                        placeholder="75"
-                        placeholderTextColor="#8a8f98"
+                        value={place.name}
+                        onChangeText={(name) => updatePlace(place.id, { name })}
+                        placeholder="给这个地点起个名字"
+                        placeholderTextColor={palette['tertiary-fixed']}
+                        className="flex-1 h-11 px-2 bg-transparent text-[11px] font-label text-on-surface"
+                        style={{ paddingVertical: 0, includeFontPadding: false }}
                       />
-                      <Text className="text-[13px] font-body text-on-surface-variant">dBm</Text>
+                      <Pressable
+                        onPress={() => removePlace(place.id)}
+                        accessibilityLabel="删除这个地点"
+                        className="w-11 h-11 items-center justify-center">
+                        <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.close}</Text>
+                      </Pressable>
+                    </View>
+                    <View className="flex-row items-center gap-2 pl-6">
+                      <Text className="text-[10px] font-label text-on-surface-variant">半径</Text>
+                      <TextInput
+                        value={String(place.radiusM)}
+                        onChangeText={(raw) => {
+                          const n = Number(raw.replace(/[^0-9]/g, ''));
+                          updatePlace(place.id, { radiusM: Number.isFinite(n) ? n : 0 });
+                        }}
+                        keyboardType="number-pad"
+                        className="w-16 h-9 bg-surface-dim border border-outline-variant rounded px-2 text-[11px] font-label text-on-surface text-center"
+                        style={{ paddingVertical: 0, includeFontPadding: false }}
+                      />
+                      <Text className="text-[10px] font-label text-on-surface-variant">米内不解锁</Text>
                     </View>
                   </View>
-                </View>
-                {phase.error ? (
-                  <Text className="text-[12px] font-body text-error leading-relaxed">{phase.error}</Text>
-                ) : null}
-                <View className="flex-row gap-3">
-                  <Pressable
-                    onPress={() => setPhase({ kind: 'intro' })}
-                    className="flex-1 h-[50px] rounded-full bg-inset items-center justify-center active:scale-95"
-                  >
-                    <Text className="text-[15px] font-headline font-semibold text-on-surface">返回</Text>
-                  </Pressable>
-                  <Primary
-                    label="保存"
-                    flex
-                    onPress={() => {
-                      if (phase.kind !== 'manual') return;
-                      const parsed = parseManualThresholds(phase.nearText);
-                      if (!parsed.ok) {
-                        setPhase((p) => (p.kind === 'manual'
-                          ? { ...p, error: '请填一个 1~120 的整数（例如 75）。' }
-                          : p));
-                        return;
-                      }
-                      onConfirmed(parsed.calibration);
-                    }}
-                  />
-                </View>
-              </>
-            ) : null}
-
-            {phase.kind === 'failed' ? (
-              <>
-                <View className="flex-row items-center gap-2">
-                  <Text className="text-[18px] font-icon text-error">{Icon.gpp_maybe}</Text>
-                  <Text className="text-[15px] font-headline font-semibold text-on-surface">这次没采够</Text>
-                </View>
-                <View className="rounded-2xl bg-inset p-4">
-                  <Text className="text-[13px] font-body text-on-surface leading-relaxed">{phase.reason}</Text>
-                </View>
-                <View className="flex-row gap-3">
-                  <Pressable onPress={close} className="flex-1 h-[50px] rounded-full bg-inset items-center justify-center active:scale-95">
-                    <Text className="text-[15px] font-headline font-semibold text-on-surface">稍后再说</Text>
-                  </Pressable>
-                  <Primary label="重新标定" onPress={start} flex />
-                </View>
-              </>
-            ) : null}
+                ))
+              )}
+            </View>
+            <Keycap
+              onPress={() => void addCurrentPlace()}
+              disabled={busy !== null}
+              accessibilityLabel="记录当前位置"
+              className="w-full h-11 rounded bg-surface-container-low items-center justify-center flex-row gap-2">
+              {busy === 'locate' ? (
+                <SpinnerIcon size={14} className="text-on-surface" />
+              ) : (
+                <Text className="text-[16px] font-icon text-on-surface">{Icon.my_location}</Text>
+              )}
+              <Text className="text-[11px] font-label text-on-surface">
+                {busy === 'locate' ? '正在取坐标，最多 8 秒…' : '记录当前位置（需精确位置权限）'}
+              </Text>
+            </Keycap>
           </View>
+
+          {message ? (
+            <Text className="text-[11px] font-body text-on-surface-variant">{message}</Text>
+          ) : null}
         </View>
-      </KeyboardAvoidingView>
-    </Modal>
-  );
-}
-
-// 2026-11-12 由 15 s 延长到 30 s：15 s 只有约 7 个有效样本，取中位数也偏噪声；
-// 门边实测 149 个样本才稳定反映分布，30 s（约 15~20 个样本）是可接受的下限。
-const SAMPLING_SECONDS = 15;
-
-function Primary({ label, onPress, flex }: { label: string; onPress: () => void; flex?: boolean }): React.JSX.Element {
-  return (
-    <Pressable
-      onPress={onPress}
-      className={`${flex ? 'flex-1' : 'w-full'} h-[50px] rounded-full bg-primary-container items-center justify-center active:scale-95`}
-      style={plateShadow}>
-      <Text className="text-[15px] font-headline font-semibold text-on-primary-fixed">{label}</Text>
-    </Pressable>
+      </ScrollView>
+    </SheetShell>
   );
 }

@@ -19,9 +19,11 @@ import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater } from './src/core/update';
 import { native, onNetworkChange, StorageKey } from './src/core/native';
 import { DEFAULT_CUSTOM_COMMAND_IDS, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
-import { Banner, BottomNav, TopBar, type TabKey } from './src/ui/components';
+import { BottomNav, OfflineBanner, TopBar, type TabKey } from './src/ui/components';
 import { SpinnerIcon } from './src/ui/atoms';
 import { ControlScreen } from './src/ui/screens/Control';
+import { ClimateControlSheet } from './src/ui/screens/ClimateControlSheet';
+import { BodySecuritySheet } from './src/ui/screens/BodySecuritySheet';
 import { CustomCommandSheet } from './src/ui/screens/CustomCommandSheet';
 import { LoginScreen } from './src/ui/screens/Login';
 import { SettingsScreen } from './src/ui/screens/Settings';
@@ -29,16 +31,9 @@ import { StatusScreen } from './src/ui/screens/Status';
 import { RemoteViewSheet } from './src/ui/screens/RemoteViewSheet';
 import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
 import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
-import { ProximitySuppressionSheet } from './src/ui/screens/ProximitySuppressionSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
-import { parseCalibration } from '@xpeng/protocol/src/proximity-calibration';
+import { parseCalibration, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import { DEFAULT_SUPPRESSION, parseSuppression, serializeSuppression, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
-
-const PAGE_TITLE: Record<TabKey, string> = {
-  control: '车控',
-  status: '状态',
-  settings: '设置',
-};
 
 export default function App() {
   return (
@@ -56,7 +51,6 @@ function Shell() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [status, setStatus] = useState<VehicleStatus | null>(null);
   const [link, setLink] = useState<LinkState>('idle');
-  const [linkReason, setLinkReason] = useState<string | undefined>();
   const [latency, setLatency] = useState<number | null>(null);
   const [bluetoothReady, setBluetoothReady] = useState(false);
   /**
@@ -77,6 +71,9 @@ function Shell() {
   const [materialsReady, setMaterialsReady] = useState(false);
   const [quickCommands, setQuickCommands] = useState<readonly CustomCommandId[]>(DEFAULT_CUSTOM_COMMAND_IDS);
   const [sheetVisible, setSheetVisible] = useState(false);
+  const [climateVisible, setClimateVisible] = useState(false);
+  const [bodyVisible, setBodyVisible] = useState(false);
+  const [bodySection, setBodySection] = useState<'doors' | 'security'>('doors');
   const [remoteViewVisible, setRemoteViewVisible] = useState(false);
   const [summonVisible, setSummonVisible] = useState(false);
   const [chargerVisible, setChargerVisible] = useState(false);
@@ -246,9 +243,8 @@ function Shell() {
         console.warn('[shell] 读取账号资料失败:', e instanceof Error ? e.message : String(e));
       }
     })();
-    const unsubLink = carLink.subscribe((s, reason) => {
+    const unsubLink = carLink.subscribe((s) => {
       setLink(s);
-      setLinkReason(reason);
     });
     const unsubStatus = carLink.subscribeStatus((s) => {
       setStatus(s);
@@ -365,11 +361,17 @@ function Shell() {
     native.storageSet(StorageKey.proximityVerboseLog, enabled ? '1' : '0').catch(() => {});
   };
 
-  const saveSuppression = (rules: ProximitySuppression) => {
+  const saveProximity = (calibration: ProximityCalibration | null, rules: ProximitySuppression) => {
+    if (calibration) {
+      bleLink.applyCalibration(calibration);
+      native.storageSet(StorageKey.proximityCalibration, bleLink.serializeCalibration(calibration)).catch(() => {});
+      setThresholds(bleLink.currentThresholds());
+    }
     bleLink.setSuppression(rules);
     setSuppression(rules);
-    setSuppressionVisible(false);
     native.storageSet(StorageKey.proximitySuppression, serializeSuppression(rules)).catch(() => {});
+    setCalibrationVisible(false);
+    setSuppressionVisible(false);
   };
 
   const suppressionSummary = (() => {
@@ -402,11 +404,11 @@ function Shell() {
       <View style={[themed, { flex: 1, paddingTop: insets.top }]} className="bg-background">
         <StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
         {session.kind === 'relogin' ? (
-          <Banner
-            tone="error"
-            text={`登录已失效，请重新登录（${session.reason}）`}
-            tag="RELOGIN"
-          />
+          <View className="w-full flex-row items-center px-4 py-2.5 bg-error-container border-b border-hairline">
+            <Text className="flex-1 text-[12px] font-body font-medium text-on-error-container" numberOfLines={2}>
+              {`登录已失效，请重新登录（${session.reason}）`}
+            </Text>
+          </View>
         ) : null}
         <LoginScreen />
       </View>
@@ -415,24 +417,20 @@ function Shell() {
 
   const plateNo = vehicle?.plateNo || '—';
   const modelName = (vehicle && vehicleModelLabel(vehicle)) || '—';
-  const vehicleLabel = `车牌 ${plateNo} ｜ 车型 ${modelName}`;
+  const vehicleLabel = `${modelName} · ${plateNo}`;
 
   return (
     <View style={[themed, { flex: 1, paddingTop: insets.top }]} className="bg-background">
       <StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
       <TopBar
-        title={PAGE_TITLE[tab]}
         vehicleLabel={vehicleLabel}
         online={link === 'online'}
         bluetoothState={bluetoothConnected ? 'connected' : bluetoothReady ? 'ready' : 'off'}
         onRefresh={refresh}
       />
 
-      {link === 'offline' && linkReason && vehicle ? (
-        <Banner
-          tone="error"
-          text={`连接断开：${linkReason}`}
-          tag="RETRY"
+      {link === 'offline' && vehicle ? (
+        <OfflineBanner
           onRetry={() => {
             void carLink.connect(vehicle.vin, session.session.uid);
           }}
@@ -454,28 +452,31 @@ function Shell() {
           <ControlScreen
             vehicle={vehicle}
             status={status}
-            onRefresh={refresh}
-            bottomInset={108 + insets.bottom}
+            bottomInset={52 + insets.bottom + 12}
             quickCommands={quickCommands}
             onCustomize={() => setSheetVisible(true)}
             onUnsupported={setUnsupported}
             onRemoteView={() => setRemoteViewVisible(true)}
             onSummon={() => setSummonVisible(true)}
             onConnectCharger={() => setChargerVisible(true)}
+            onOpenClimate={() => setClimateVisible(true)}
+            onOpenBodySecurity={(section) => {
+              setBodySection(section);
+              setBodyVisible(true);
+            }}
             // 车主判定不能依赖 myVehicles 的 ownerInfo：真机实测该账号
             // ownerInfo 恒为 null（子账号反而有值），拿它比对会把车主本人判成非车主。
             // 用 userinfoMask 的账号类型：车主本人 type=1，被分享子账号 type=4（均实测）。
             isOwner={profile !== null && profile.type === 1}
           />
         ) : tab === 'status' ? (
-          <StatusScreen status={status} bottomInset={108 + insets.bottom} />
+          <StatusScreen status={status} bottomInset={52 + insets.bottom + 12} />
         ) : (
           <SettingsScreen
-            bottomInset={108 + insets.bottom}
+            bottomInset={52 + insets.bottom + 12}
             session={session.session}
             vehicle={vehicle}
             profile={profile}
-            status={status}
             linkState={link}
             latencyMs={latency ?? carLink.latencyMs}
             mqttExpireAt={carLink.credentialsExpireAt}
@@ -484,6 +485,7 @@ function Shell() {
             onReconnect={() => carLink.connect(vehicle.vin, session.session.uid)}
             onLogout={() => sessionStore.logout()}
             versionName={updater.version?.versionName ?? '—'}
+            versionCode={updater.version?.versionCode}
             update={updater.state}
             onCheckUpdate={updater.check}
             onDownload={updater.download}
@@ -512,7 +514,25 @@ function Shell() {
       <RemoteViewSheet
         visible={remoteViewVisible}
         onClose={() => setRemoteViewVisible(false)}
+        isOwner={profile !== null && profile.type === 1}
       />
+      {vehicle ? (
+        <>
+          <ClimateControlSheet
+            visible={climateVisible}
+            onClose={() => setClimateVisible(false)}
+            vehicle={vehicle}
+            status={status}
+          />
+          <BodySecuritySheet
+            visible={bodyVisible}
+            onClose={() => setBodyVisible(false)}
+            vehicle={vehicle}
+            status={status}
+            initialSection={bodySection}
+          />
+        </>
+      ) : null}
       <StraightSummonSheet
         visible={summonVisible}
         onClose={() => setSummonVisible(false)}
@@ -529,21 +549,15 @@ function Shell() {
         }}
       />
       <ProximityCalibrationSheet
-        visible={calibrationVisible}
+        visible={calibrationVisible || suppressionVisible}
+        focus={suppressionVisible ? 'suppression' : 'calibration'}
         current={{ nearRssi: thresholds.nearRssi }}
-        onCancel={() => setCalibrationVisible(false)}
-        onConfirmed={(calibration) => {
-          bleLink.applyCalibration(calibration);
-          native.storageSet(StorageKey.proximityCalibration, bleLink.serializeCalibration(calibration)).catch(() => {});
-          setThresholds(bleLink.currentThresholds());
-          setCalibrationVisible(false);
-        }}
-      />
-      <ProximitySuppressionSheet
-        visible={suppressionVisible}
         rules={suppression}
-        onCancel={() => setSuppressionVisible(false)}
-        onSave={saveSuppression}
+        onCancel={() => {
+          setCalibrationVisible(false);
+          setSuppressionVisible(false);
+        }}
+        onSave={saveProximity}
       />
     </View>
   );

@@ -1,5 +1,5 @@
 /**
- * Volt Lime 设计令牌，逐项抄自 `docs/design/*.html` 的 `tailwind.config` 段。
+ * C1 铝面板设计令牌，逐项对齐 `docs/design/*.html` 的终审稿。
  *
  * 颜色只出现一次语义名，取值在 `src/core/colors.ts` 里按亮/暗各给一份，运行时由根
  * 节点注入 CSS 变量。所以组件里写 `bg-surface` 就同时适配两种主题，不用写 `dark:`。
@@ -70,10 +70,10 @@ module.exports = {
         accent: 'var(--c-accent)',
       },
       fontFamily: {
-        // Volt Lime：标题/数值 Space Grotesk、正文 Plus Jakarta Sans
+        // C1 铝面板：标题/数值 Space Grotesk、正文 Plus Jakarta Sans、标签 Space Mono
         headline: ['SpaceGrotesk'],
         display: ['SpaceGrotesk'],
-        label: ['SpaceGrotesk'],
+        label: ['SpaceMono'],
         body: ['PlusJakartaSans'],
         mono: ['SpaceMono'],
         icon: ['MaterialSymbols'],

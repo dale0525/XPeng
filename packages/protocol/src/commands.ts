@@ -79,6 +79,13 @@ export const COMMANDS: CommandDef[] = [
     msgContent: { cmd_type: 1 },
     confirmField: 'instant.door.driver_door_lock_st',
   },
+  {
+    id: 'temp.park',
+    label: '开启临停',
+    group: 'door',
+    serviceType: 9,
+    msgContent: { cmd_type: 3 },
+  },
   // BLE-only P5 V2 commands. Both share opcode 0x04; the open/close direction is
   // carried by the server-issued material, not by a distinct command byte. The MQTT
   // fields are placeholders: ble-v2-routing rejects these ids outside DF and never
@@ -175,6 +182,9 @@ export const COMMANDS: CommandDef[] = [
     confirmField: 'instant.ext.soldier_camera_status',
   },
 ];
+
+/** 临停：`st=9 / ct=3`，车门区「开启临停」与桌面组件共用同一条真实指令。 */
+export const TEMP_PARK_COMMAND: CommandDef = COMMANDS.find((command) => command.id === 'temp.park')!;
 
 /** 设温度：`cmd_value` 是整数摄氏度。会顺带开机，需要时补一条关闭。 */
 export function setTemperature(celsius: number): { serviceType: number; msgContent: Record<string, unknown> } {

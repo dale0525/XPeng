@@ -103,6 +103,19 @@ export const Icon = {
   wb_sunny: '\ue430',
   whatshot: '\ue80e',
   window: '\uf088',
+  // 终审稿里出现、但子集字体没有独立字形的图标：映射到已有等价字形。
+  blinds_closed: '\uec11',
+  flash_on: '\uea0b',
+  flashlight_on: '\ue25f',
+  local_fire_department: '\ue80e',
+  my_location: '\ue55c',
+  swap_vert: '\ue8c1',
+  visibility: '\ue04b',
+  wifi: '\ue9f4',
+  bluetooth_disabled: '\ue1a7',
+  bluetooth_searching: '\ue1a7',
+  sensors: '\ue9e4',
+  stop_circle: '\ue888',
 } as const;
 
 export type IconName = keyof typeof Icon;

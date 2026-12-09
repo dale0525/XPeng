@@ -16,4 +16,6 @@ const config = mergeConfig(base, {
   },
 });
 
-module.exports = withNativeWind(config, { input: './global.css' });
+// rem 基准显式设为 16px：NativeWind 默认 14px，会把 h-12 渲染成 42dp，
+// 全站热区整体缩水 12.5% 掉到 44dp 以下。
+module.exports = withNativeWind(config, { input: './global.css', inlineRem: 16 });
