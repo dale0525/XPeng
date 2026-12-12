@@ -34,10 +34,15 @@ export function BodySecuritySheet({
   const w = status?.instant?.window;
   const ext = status?.instant?.ext;
   const solar = status?.instant?.solarRoof;
-  const locked = d?.driver_door_lock_st === 1;
+  const lockSt = d?.driver_door_lock_st;
+  // 三态分开：1 已锁止 / 0 已解锁 / null 未同步。未同步绝不能当「已解锁」亮红灯。
+  const locked = lockSt === 1;
+  const unlocked = lockSt === 0;
   const tailgateOpen = (d?.trunk_ajar_st ?? 0) > 0;
   const sentinelOn = ext?.soldier_camera_status === 1;
-  const lockText = d === undefined ? DASH : locked ? '已锁止' : '已解锁';
+  const lockText = locked ? '已锁止' : unlocked ? '已解锁' : DASH;
+  // 门锁状态点：已解锁用 error（高风险）、已锁止用 secondary（安全常态）、未知用 outline。
+  const lockDot = unlocked ? palette.error : locked ? palette.secondary : palette.outline;
   const tailgateText =
     d?.trunk_ajar_st === undefined ? DASH : tailgateOpen ? '已开' : '已关';
   const sentinelText =
@@ -67,7 +72,10 @@ export function BodySecuritySheet({
 
   const feedback = runner.feedback
     ? { kind: runner.feedback.kind, text: `指令反馈：${runner.feedback.text}` }
-    : { kind: 'idle' as const, text: `指令反馈：${locked ? '车辆已锁止' : '车辆已解锁'}` };
+    : {
+        kind: 'idle' as const,
+        text: `指令反馈：${locked ? '车辆已锁止' : unlocked ? '车辆已解锁' : '车辆锁状态未知'}`,
+      };
 
   return (
     <SheetShell
@@ -92,7 +100,7 @@ export function BodySecuritySheet({
             <View className="flex-row items-center gap-1.5">
               <View
                 className="w-1.5 h-1.5 rounded-full"
-                style={{ backgroundColor: locked ? palette.accent : palette.outline }}
+                style={{ backgroundColor: lockDot }}
               />
               <Text className="text-[10px] font-label text-on-surface-variant">
                 {`${lockText} · ${fiveDoorText(status)} · 尾门${tailgateText}`}
@@ -101,10 +109,12 @@ export function BodySecuritySheet({
           </View>
           <View className="flex-row gap-2">
             <DoorKeycap
-              icon={locked ? 'lock' : 'lock_open'}
+              icon={unlocked ? 'lock_open' : 'lock'}
               title="中控锁"
-              note={locked ? '已锁止 · 点按解锁' : '已解锁 · 点按锁止'}
-              active={locked}
+              note={
+                locked ? '已锁止 · 点按解锁' : unlocked ? '已解锁 · 点按锁止' : '状态未同步 · 点按锁止'
+              }
+              risk={unlocked}
               pending={stateOf(locked ? 'door.unlock' : 'door.lock') === 'pending'}
               onPress={() => void runner.runId(locked ? 'door.unlock' : 'door.lock')}
             />
@@ -236,45 +246,46 @@ function DoorKeycap({
   icon,
   title,
   note,
-  active,
+  risk,
   pending,
   onPress,
 }: {
   icon: IconName;
   title: string;
   note: string;
-  active?: boolean;
+  /** 已解锁是高风险警示态：error 底 + on-error 字；已锁止与未同步都用常态铝面板底。 */
+  risk?: boolean;
   pending: boolean;
   onPress: () => void;
 }) {
   const palette = usePalette();
+  const background = risk ? palette.error : palette['surface-container-low'];
+  const foreground = risk ? palette['on-error'] : palette['on-surface'];
   return (
     <Keycap
       onPress={onPress}
       disabled={pending}
       accessibilityLabel={title}
       className="flex-1 min-h-[72px] rounded px-2 py-2.5 justify-between items-start"
-      style={{ backgroundColor: active ? palette.primary : palette['surface-container-low'] }}>
+      style={{ backgroundColor: background }}>
       {pending ? (
-        <SpinnerIcon size={20} color={active ? palette['on-primary'] : palette['on-surface']} />
+        <SpinnerIcon size={20} color={foreground} />
       ) : (
-        <Text
-          className="text-[20px] font-icon"
-          style={{ color: active ? palette['on-primary'] : palette['on-surface'] }}>
+        <Text className="text-[20px] font-icon" style={{ color: foreground }}>
           {Icon[icon]}
         </Text>
       )}
       <View>
         <Text
           className="text-[14px] font-body font-semibold leading-tight"
-          style={{ color: active ? palette['on-primary'] : palette['on-surface'] }}>
+          style={{ color: foreground }}>
           {title}
         </Text>
         <Text
           className="text-[10px] font-label mt-0.5"
           style={{
-            color: active ? palette['on-primary'] : palette['on-surface-variant'],
-            opacity: active ? 0.9 : 1,
+            color: risk ? palette['on-error'] : palette['on-surface-variant'],
+            opacity: risk ? 0.9 : 1,
           }}
           numberOfLines={1}>
           {note}

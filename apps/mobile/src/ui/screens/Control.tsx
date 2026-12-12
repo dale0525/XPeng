@@ -74,7 +74,12 @@ export function ControlScreen(props: {
   const c = i?.charge;
   const solar = i?.solarRoof;
   const ext = i?.ext;
-  const locked = d?.driver_door_lock_st === 1;
+  const lockSt = d?.driver_door_lock_st;
+  // 三态必须分开：`driver_door_lock_st === 1` 已锁止、`=== 0` 已解锁、`== null` 未同步。
+  // 把「未同步」并进「已解锁」会让没读过状态的页面直接亮红灯，并进「已锁止」则会
+  // 把高风险态藏起来。
+  const locked = lockSt === 1;
+  const unlocked = lockSt === 0;
   const tailgateOpen = (d?.trunk_ajar_st ?? 0) > 0;
   const bleV2 = isP5BleV2Vehicle(vehicle);
   const summonBlocked = !bleConnected;
@@ -96,7 +101,7 @@ export function ControlScreen(props: {
   const chargeText = charging ? `充电中 · 约 ${chargeMin} 分钟充满` : '未充电';
   const filledTicks = soc === undefined ? 0 : Math.round((Math.max(0, Math.min(100, soc)) / 100) * 40);
 
-  const lockText = d === undefined ? DASH : locked ? '已锁止' : '已解锁';
+  const lockText = locked ? '已锁止' : unlocked ? '已解锁' : DASH;
   const tailgateText =
     d?.trunk_ajar_st === undefined ? DASH : tailgateOpen ? '已开启' : '已关闭';
   const shadePercent =
@@ -177,7 +182,9 @@ export function ControlScreen(props: {
   };
 
   const iconFor = (id: CustomCommandId): IconName => {
-    if (id === 'doorLock') return locked ? 'lock' : 'lock_open';
+    // 未知态显示锁止图标：`lock_open` 会被读成「车是开着的」，那是我们在没有状态时
+    // 最不该给的暗示。
+    if (id === 'doorLock') return unlocked ? 'lock_open' : 'lock';
     return QUICK_META[id].icon;
   };
 
@@ -210,7 +217,9 @@ export function ControlScreen(props: {
           </View>
           <View className="items-end pb-2">
             <Text className="text-[12px] font-body text-on-surface-variant leading-snug">
-              {`${lockText} · ${fiveDoorText(status)} · 尾门${tailgateText}`}
+              {/* 已解锁是高风险提示态，用 error 文字色单独强调，其余仍是次要文字色。 */}
+              <Text style={unlocked ? { color: palette.error } : undefined}>{lockText}</Text>
+              {` · ${fiveDoorText(status)} · 尾门${tailgateText}`}
             </Text>
             <Text className="text-[12px] font-body text-on-surface-variant leading-snug">
               {`窗 ${windowPercent(status)}% · 帘 ${shadePercent}% · ${solarText}`}
@@ -254,6 +263,20 @@ export function ControlScreen(props: {
             const pending = stateFor(id) === 'pending';
             const active = activeFor(id);
             const disabled = disabledFor(id);
+            // 中控锁不是「选中态」而是风险指示器：已解锁用 error 红警示，已锁止与未同步
+            // 都回到常态铝面板底。其余快捷键保持原有的「已开启 = primary」语义。
+            const risk = id === 'doorLock' && unlocked;
+            const highlight = !risk && id !== 'doorLock' && active;
+            const background = risk
+              ? palette.error
+              : highlight
+                ? palette.primary
+                : palette.surface;
+            const foreground = risk
+              ? palette['on-error']
+              : highlight
+                ? palette['on-primary']
+                : palette['on-surface'];
             return (
               <Keycap
                 key={id}
@@ -263,21 +286,28 @@ export function ControlScreen(props: {
                 className="flex-1 items-center justify-center gap-1.5 py-2.5 px-1 rounded-lg"
                 radius={8}
                 style={{
-                  backgroundColor: active ? palette.primary : palette.surface,
+                  backgroundColor: background,
                   opacity: disabled ? 0.45 : 1,
                 }}>
+                {/* 已锁止的安全常态用一颗 6dp 绿点指示，与桌面组件的键帽角标同一套语义；
+                    未同步态不画点，避免把「不知道」装成「已锁好」。 */}
+                {id === 'doorLock' && locked ? (
+                  <View
+                    pointerEvents="none"
+                    className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: palette.secondary }}
+                  />
+                ) : null}
                 {pending ? (
-                  <SpinnerIcon size={20} color={active ? palette['on-primary'] : palette['on-surface']} />
+                  <SpinnerIcon size={20} color={foreground} />
                 ) : (
-                  <Text
-                    className="text-[20px] font-icon"
-                    style={{ color: active ? palette['on-primary'] : palette['on-surface'] }}>
+                  <Text className="text-[20px] font-icon" style={{ color: foreground }}>
                     {Icon[iconFor(id)]}
                   </Text>
                 )}
                 <Text
                   className="text-[12px] font-body font-medium"
-                  style={{ color: active ? palette['on-primary'] : palette['on-surface'] }}
+                  style={{ color: foreground }}
                   numberOfLines={1}>
                   {pending ? '执行中…' : QUICK_META[id].label}
                 </Text>

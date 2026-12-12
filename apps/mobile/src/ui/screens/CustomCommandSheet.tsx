@@ -128,6 +128,9 @@ export function CustomCommandSheet(props: {
             );
           })}
         </View>
+        <Text className="text-[10px] font-label text-on-surface-variant mt-2">
+          同步应用于首页快捷控制与桌面组件
+        </Text>
       </View>
 
       <View className="px-4 py-3">

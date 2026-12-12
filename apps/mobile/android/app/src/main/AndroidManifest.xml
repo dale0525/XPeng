@@ -26,6 +26,9 @@
          location 类型，系统才允许在后台读位置（Android 10 起强制）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 组件点击后的无界面下发：普通 startService 被系统拒绝时退到 shortService 前台服务
+         （Android 14 起前台服务必须声明类型，shortService 上限 3 分钟，够一次下发+回读）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE" />
     <!-- 常驻 BLE 要在熄屏/Doze 下继续跑 JS 重连与重鉴权定时器；前台服务本身不阻止 CPU 挂起。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -90,10 +93,13 @@
       <receiver
         android:name=".widgets.WidgetActionReceiver"
         android:exported="false" />
-      <!-- 无界面任务：App 进程不在时由它拉起 RN 运行时跑一次下发 -->
+      <!-- 无界面任务：App 进程不在时由它拉起 RN 运行时跑一次下发。
+           foregroundServiceType 只在退路（startForegroundService）里用到：shortService 上限
+           3 分钟，正好覆盖一次「建连 + 下发 + 回读」。 -->
       <service
         android:name=".widgets.headless.WidgetHeadlessService"
-        android:exported="false" />
+        android:exported="false"
+        android:foregroundServiceType="shortService" />
       <!-- 下载到 cacheDir/updates 的 APK 通过它授权给系统安装器读取 -->
       <provider
         android:name="androidx.core.content.FileProvider"

@@ -12,7 +12,7 @@ import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { SHIFT_STATE_PARK } from '@xpeng/protocol/src/proximity';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import { carLink, type LinkState } from './src/core/car';
-import { publishWidgetSnapshot } from './src/core/widget-bridge';
+import { publishConnectionState, publishWidgetSnapshot } from './src/core/widget-bridge';
 import { bleLink } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
@@ -107,6 +107,9 @@ function Shell() {
     native.storageGet(StorageKey.quickCommands)
       .then((saved) => setQuickCommands(parseQuickCommands(saved)))
       .catch(() => {});
+    // 启动时也让桌面组件对齐一次配置：组件读的是同一份 ui.quickCommands，但用户可能
+    // 在上次保存后换过键位而组件实例还挂在桌面上，这里补一次重画，避免显示旧键位。
+    void native.refreshWidgets().catch(() => 0);
     // 阈值：标定入口已移除，但此前存下的标定值仍然生效（不必强制重新标定）。
     native.storageGet(StorageKey.proximityCalibration).then((raw) => {
       bleLink.applyCalibration(parseCalibration(raw));
@@ -162,6 +165,8 @@ function Shell() {
       // authenticating/authenticated/command 三个活跃阶段置 true）。
       setBluetoothConnected(state.connected);
       setMaterialsReady(bleLink.contextState.kind === 'ready');
+      // 连接态也要进组件快照：组件要区分「离线」与「状态未知」，两者显示与可点性不同。
+      void publishConnectionState().catch(() => {});
     });
   }, []);
 
@@ -245,6 +250,7 @@ function Shell() {
     })();
     const unsubLink = carLink.subscribe((s) => {
       setLink(s);
+      void publishConnectionState().catch(() => {});
     });
     const unsubStatus = carLink.subscribeStatus((s) => {
       setStatus(s);
@@ -280,7 +286,8 @@ function Shell() {
         );
       }
       // 2x4 组件要显示的电量与续航：每次拿到新状态就落一份快照并让桌面重画。
-      // 组件的 updatePeriodMillis 是 0（系统最短 30 分钟、不够用），只能靠这里推。
+      // 组件的 updatePeriodMillis 是 1800000（30 分钟，系统下限）只负责清过期反馈，
+      // 真正及时的刷新只能靠这里推。
       void publishWidgetSnapshot(s).catch(() => {});
     });
     return () => {
@@ -331,6 +338,8 @@ function Shell() {
       if (next === 'active') {
         void carLink.resume();
         retryVehicleLoad();
+        // 回到前台补一次组件重画：后台期间组件上的「执行中…」可能已经过期。
+        void native.refreshWidgets().catch(() => 0);
       }
     });
     return () => sub.remove();
@@ -386,7 +395,11 @@ function Shell() {
   const saveQuickCommands = (ids: CustomCommandId[]) => {
     setQuickCommands(ids);
     setSheetVisible(false);
-    native.storageSet(StorageKey.quickCommands, JSON.stringify(ids)).catch(() => {});
+    // 必须先写完再重画：两条都是异步原生命令，并发发出去时重画可能先到，组件读到的
+    // 还是旧键位（表现：改完键位桌面没变，要再点一次才生效）。
+    void native.storageSet(StorageKey.quickCommands, JSON.stringify(ids))
+      .then(() => native.refreshWidgets())
+      .catch(() => {});
   };
 
   const themed = themeVars(scheme);

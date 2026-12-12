@@ -14,7 +14,8 @@ export type CustomCommandId =
   | 'tailgateOpen'
   | 'tempPark';
 
-const CUSTOM_COMMAND_IDS: readonly CustomCommandId[] = [
+/** 14 项快捷指令全集：主 App 的自定义面板与桌面组件共用这一份清单。 */
+export const CUSTOM_COMMAND_IDS: readonly CustomCommandId[] = [
   'doorLock', 'acOn', 'flash', 'horn', 'windowClose', 'windowVent',
   'shadeOpen', 'shadeClose', 'quickCool', 'quickWarm', 'highTempSterilize',
   'sentinelOn', 'tailgateOpen', 'tempPark',
