@@ -12,12 +12,44 @@ import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { SHIFT_STATE_PARK } from '@xpeng/protocol/src/proximity';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import { carLink, type LinkState } from './src/core/car';
-import { publishConnectionState, publishWidgetSnapshot } from './src/core/widget-bridge';
+import {
+  invalidateVehicleCache,
+  publishConnectionState,
+  publishVehicleSwitch,
+  publishWidgetSnapshot,
+} from './src/core/widget-bridge';
 import { bleLink } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater } from './src/core/update';
-import { native, onNetworkChange, StorageKey } from './src/core/native';
+import {
+  clearLog,
+  exportLog,
+  logInfo,
+  native,
+  onNetworkChange,
+  readSelectedVin,
+  shareLog,
+  StorageKey,
+  writeSelectedVin,
+} from './src/core/native';
+import { buildDiagnosticHeader, diagLog, redactor, vehicleDiagnosticInput } from './src/core/diag';
+import {
+  loadProximityPrefs,
+  migrateLegacyProximityPrefs,
+  saveProximityPref,
+  serializeCalibrationValue,
+  serializeSuppressionValue,
+} from './src/core/proximity-prefs';
+import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
+import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
+import {
+  switchVehicleLogLine,
+  vehicleListLogLine,
+  type SwitchSource,
+} from '@xpeng/protocol/src/diagnostic-log';
+import { closeRemoteView } from './src/core/remote-view';
+import { exitSummon } from './src/core/summon';
 import { DEFAULT_CUSTOM_COMMAND_IDS, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
 import { BottomNav, OfflineBanner, TopBar, type TabKey } from './src/ui/components';
 import { SpinnerIcon } from './src/ui/atoms';
@@ -32,8 +64,9 @@ import { RemoteViewSheet } from './src/ui/screens/RemoteViewSheet';
 import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
 import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
-import { parseCalibration, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
-import { DEFAULT_SUPPRESSION, parseSuppression, serializeSuppression, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
+import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
+import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
+import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
 
 export default function App() {
   return (
@@ -48,6 +81,13 @@ function Shell() {
   const [session, setSession] = useState<SessionState>({ kind: 'loading' });
   const [tab, setTab] = useState<TabKey>('control');
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
+  /**
+   * 账号下全部车辆。多车切车入口、设置页「共 N 辆」与诊断日志的车辆数都读它。
+   *
+   * 不能只留 `vehicle` 一个：切车需要候选列表，而单车用户不该为这个列表多看到任何控件。
+   */
+  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [vehiclePickerVisible, setVehiclePickerVisible] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [status, setStatus] = useState<VehicleStatus | null>(null);
   const [link, setLink] = useState<LinkState>('idle');
@@ -89,6 +129,12 @@ function Shell() {
   const [suppression, setSuppression] = useState<ProximitySuppression>(DEFAULT_SUPPRESSION);
   const [suppressionVisible, setSuppressionVisible] = useState(false);
   const [thresholds, setThresholds] = useState(bleLink.currentThresholds());
+  /** 诊断日志文件体积（来自原生 logInfo）；null 表示还没读到。 */
+  const [logBytes, setLogBytes] = useState<number | null>(null);
+  /** 诊断按钮的在途态：防止连点重复导出/分享。 */
+  const [logBusy, setLogBusy] = useState(false);
+  /** 一次性提示（导出位置、清空结果）；与 `unsupported` 分开，措辞才不会被套上「暂不可用」。 */
+  const [notice, setNotice] = useState<string | null>(null);
   /**
    * 站位对照采样的当前状态（临时取证用，非功能路径）。
    *
@@ -110,31 +156,29 @@ function Shell() {
     // 启动时也让桌面组件对齐一次配置：组件读的是同一份 ui.quickCommands，但用户可能
     // 在上次保存后换过键位而组件实例还挂在桌面上，这里补一次重画，避免显示旧键位。
     void native.refreshWidgets().catch(() => 0);
-    // 阈值：标定入口已移除，但此前存下的标定值仍然生效（不必强制重新标定）。
-    native.storageGet(StorageKey.proximityCalibration).then((raw) => {
-      bleLink.applyCalibration(parseCalibration(raw));
-      setThresholds(bleLink.currentThresholds());
-    }).catch(() => {});
-    // 例外名单要在判距动作能触发之前就装进运行时，否则冷启动后第一次靠近会按"无例外"执行。
-    native.storageGet(StorageKey.proximitySuppression).then((raw) => {
-      const rules = parseSuppression(raw);
-      bleLink.setSuppression(rules);
-      setSuppression(rules);
-    }).catch(() => {});
-    native.storageGet(StorageKey.proximity).then((saved) => {
-      if (saved !== '1') return;
-      setProximityEnabled(true);
-      // 决策函数自己会看前后台：前台开开关也不会起扫描（车端连上就不广播）。
-      void bleLink.setProximityEnabled(true).catch(() => {});
-    }).catch(() => {});
+    // 判距配置（开关/标定/例外名单）不再在启动时直接读全局键：它们是**按车**的，
+    // 必须等选车完成后由 `switchToVehicle` 按 vin 读取并完成一次性迁移。
+    // 在这里读全局键会把「上一辆车」或「别人的车」的标定先装进运行时。
     // 自动闭锁的云端兜底：BLE 发不出去的锁车改走云端 MQTT（service_type 9 / cmd_type 1）。
     // 闭锁天然发生在人已走远、蓝牙已断的时刻，没有这条退路就会像 2026-11-20 那样锁不上。
-    bleLink.setCloudLockFallback(async () => {
+    bleLink.setCloudLockFallback(async (expectedVin) => {
+      // 云端兜底跨几秒 await（补连 + 下发 + 等回执），这期间用户可能已经切了车。
+      // 把锁 A 车的意图落到 B 车上是最坏的一种误操作，所以每次下发前现比一次当前车。
+      if (vehicleRef.current?.vin !== expectedVin) {
+        diagLog(`cloud lock abandoned: switched away from ${redactor.hash(expectedVin)}`);
+        return false;
+      }
       const def = COMMANDS.find((c) => c.id === 'door.lock');
       if (!def) return false;
       // 云端闭锁发生在离车急需锁车的时刻：若 MQTT 正处于退避或离线，先立刻补连一次。
       if (carLink.linkState !== 'online') {
         await carLink.resume().catch(() => {});
+        // 补连同样跨数秒：补连期间用户可能已经切了车，下发前必须再比一次当前车，
+        // 否则「锁 A 车」的意图会在补连成功后落到 B 车上。
+        if (vehicleRef.current?.vin !== expectedVin) {
+          diagLog(`cloud lock abandoned after resume: switched away from ${redactor.hash(expectedVin)}`);
+          return false;
+        }
       }
       const r = await carLink.send(def);
       return r.ok;
@@ -171,6 +215,12 @@ function Shell() {
   }, []);
 
   useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 2600);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
     if (!unsupported) return;
     const timer = setTimeout(() => setUnsupported(null), 2400);
     return () => clearTimeout(timer);
@@ -179,6 +229,123 @@ function Shell() {
   const vehicleRef = useRef<Vehicle | null>(null);
   const vehicleOwnerUid = useRef<number | null>(null);
   const vehicleLoadUid = useRef<number | null>(null);
+  /** 账号下全部车辆的最新值（切车与诊断头需要在回调里读到，不能靠 state 闭包）。 */
+  const vehiclesRef = useRef<Vehicle[]>([]);
+  /**
+   * 切车代次（epoch）。
+   *
+   * 切车流程横跨多个 await（写存储、重连 MQTT、断蓝牙、装配置、备物料）。用户快速连续
+   * 切 A→B→A 时，早期流程的后半段会追上来，把界面刷成中间态。每段 await 后都比一次
+   * epoch，不是最新一次就整个放弃——界面状态只能由最后一次选择决定。
+   */
+  const epochRef = useRef(0);
+  /** 直线召唤/远程查看是否正在使用：切车时只停真正开着的会话（避免白发退出帧）。 */
+  const summonOpenRef = useRef(false);
+  const remoteViewOpenRef = useRef(false);
+
+  /** 按账号写「当前选中车 vin」，键名带上 uid，切号不串数据。 */
+  const persistSelectedVin = useCallback(async (uid: number, vin: string): Promise<void> => {
+    await writeSelectedVin(uid, vin);
+  }, []);
+
+  /**
+   * 切到指定车辆：清旧车状态 → 持久化选择 → 云端链路 → 组件快照 → BLE → 按车配置。
+   *
+   * 顺序是防串车的关键：
+   * 1. **先清界面状态**（`status = null`）：否则界面会出现「标题已变 B 车、读数还是 A 车」；
+   * 2. **先持久化再连接**：冷启动 / 组件无界面任务读的是同一份存储，先写才能同源；
+   * 3. **组件快照先作废旧车**（清缓存 + 读数归零）：必须抢在云端切车之前，否则新车
+   *    刚拉回的读数会被随后的清空抹掉；
+   * 4. **云端再切**：MQTT 是状态来源，切完才有新车数据可推；旧车报文由 carLink 的 vin
+   *    过滤挡掉，这里清的是本地残留状态与在途回执；
+   * 5. **BLE 最后切**：它需要先释放旧车连接才能拿新车物料（两个 GATT 不能串用），
+   *    且 per-vin 配置必须在 prepareV2 之前装好，否则会按旧车的开关/禁区决定行为。
+   */
+  const switchToVehicle = useCallback(async (
+    next: Vehicle,
+    uid: number,
+    source: SwitchSource,
+    list?: Vehicle[],
+  ): Promise<void> => {
+    const previousVin = vehicleRef.current?.vin ?? null;
+    if (source !== 'init' && previousVin === next.vin) {
+      setVehiclePickerVisible(false);
+      return;
+    }
+    const epoch = epochRef.current + 1;
+    epochRef.current = epoch;
+    diagLog(switchVehicleLogLine(redactor, previousVin, next.vin, source));
+
+    // 旧车的单车会话（直线召唤 / 远程查看）必须立即停：它们拿的是旧车的 vin 与 MAC，
+    // 切车后继续跑等于用新车的能力去收旧车的会话。只停真正开着的，不白发退出帧。
+    if (summonOpenRef.current) {
+      summonOpenRef.current = false;
+      setSummonVisible(false);
+      void exitSummon().catch(() => {});
+    }
+    if (remoteViewOpenRef.current) {
+      remoteViewOpenRef.current = false;
+      setRemoteViewVisible(false);
+      void closeRemoteView().catch(() => {});
+    }
+
+    setStatus(null);
+    setLatency(null);
+    // 与旧车绑定的弹层（标定 / 例外名单）必须一起关：它们拿的是旧车的 MAC 与阈值，
+    // 留着窗口继续操作就是拿旧车的配置改新车。
+    setCalibrationVisible(false);
+    setSuppressionVisible(false);
+    setVehicle(next);
+    vehicleRef.current = next;
+    vehicleOwnerUid.current = uid;
+    if (list) {
+      vehiclesRef.current = list;
+      setVehicles(list);
+    }
+    setVehiclePickerVisible(false);
+
+    await persistSelectedVin(uid, next.vin);
+    if (epoch !== epochRef.current) return;
+
+    // 组件快照必须先作废旧车（清缓存 + 归零读数），再让 `carLink.switchVehicle` 把新车
+    // 真实状态拉回来。顺序反过来的话，切车后到达的新车读数会被随后的「清空快照」抹掉，
+    // 桌面组件就停在「—」直到下一次状态推送（可能是几分钟后）。
+    invalidateVehicleCache();
+    await publishVehicleSwitch(next).catch(() => {});
+    if (epoch !== epochRef.current) return;
+
+    try {
+      await carLink.switchVehicle(next.vin, uid);
+    } catch (e) {
+      console.warn('[shell] 切换车辆失败:', e instanceof Error ? e.message : String(e));
+    }
+    if (epoch !== epochRef.current) return;
+
+    try {
+      await bleLink.switchVehicle(next);
+    } catch (e) {
+      console.warn('[shell] 切换蓝牙状态失败:', e instanceof Error ? e.message : String(e));
+    }
+    if (epoch !== epochRef.current) return;
+
+    // per-vin 配置：首次读取会把旧全局键的值迁到本车桶并删除旧键（老用户零感知）。
+    const prefs = await loadProximityPrefs(next.vin);
+    if (epoch !== epochRef.current) return;
+    bleLink.applyCalibration(prefs.calibration);
+    bleLink.setSuppression(prefs.suppression);
+    setThresholds(bleLink.currentThresholds());
+    setSuppression(prefs.suppression);
+    setProximityEnabled(prefs.autoUnlock);
+    await bleLink.setProximityEnabled(prefs.autoUnlock).catch(() => {});
+    if (epoch !== epochRef.current) return;
+
+    // 不支持 BLE V2 的车在这里就是空操作，`switchVehicle` 已把蓝牙停干净，只走云控。
+    try {
+      await bleLink.autoPrepareV2(next);
+    } catch (error) {
+      console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
+    }
+  }, [persistSelectedVin]);
 
   const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
     if (vehicleRef.current && vehicleOwnerUid.current === uid) return;
@@ -192,24 +359,45 @@ function Shell() {
         '/biz/v5/vehicle/v2/myVehicles',
         {},
       );
-      const first = data?.vehicles?.[0];
-      if (!first) return;
+      const list = data?.vehicles ?? [];
       // 请求期间可能已登出或切号：旧请求不得覆盖新账号的状态。
       const current = sessionStore.current;
       if (current.kind !== 'active' || current.session.uid !== uid) return;
-      vehicleOwnerUid.current = uid;
-      vehicleRef.current = first;
-      setVehicle(first);
-      void bleLink.autoPrepareV2(first).catch((error) => {
-        console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
-      });
-      await carLink.connect(first.vin, current.session.uid);
+      if (list.length === 0) return;
+      // 选车与桌面组件同源：先看按账号持久化的 vin，未命中才回退列表第一辆。
+      const preferred = await readSelectedVin(uid);
+      const after = sessionStore.current;
+      if (after.kind !== 'active' || after.session.uid !== uid) return;
+      const selected = selectVehicle(list, preferred);
+      if (!selected) return;
+      diagLog(vehicleListLogLine(redactor, list.map(vehicleDiagnosticInput)));
+      // 首次选车时先把旧全局键一次性迁进本车桶（写成功才删旧键），再把选择交给切车流程。
+      // 迁移必须抢在 `carLink.switchVehicle` 之前：网络 IO 一开跑，用户就可能先切到
+      // B 车，旧键届时会被 B 车继承。
+      await migrateLegacyProximityPrefs(selected.vin);
+      await switchToVehicle(selected, uid, 'init', list);
     } catch (e) {
       console.warn('[shell] 读取车辆失败:', e instanceof Error ? e.message : String(e));
     } finally {
       if (vehicleLoadUid.current === uid) vehicleLoadUid.current = null;
     }
+  }, [switchToVehicle]);
+
+  /** 弹层是从哪打开的：只影响日志里的来源字段，不影响切车流程。 */
+  const pickerSourceRef = useRef<SwitchSource>('topbar');
+
+  /** 顶栏/设置页的切车入口：同一份弹层，触发来源分开记账。 */
+  const openVehiclePicker = useCallback((source: 'topbar' | 'settings'): void => {
+    if (vehiclesRef.current.length <= 1) return;
+    pickerSourceRef.current = source;
+    setVehiclePickerVisible(true);
   }, []);
+
+  const pickVehicle = useCallback((next: Vehicle): void => {
+    const current = sessionStore.current;
+    if (current.kind !== 'active') return;
+    void switchToVehicle(next, current.session.uid, pickerSourceRef.current);
+  }, [switchToVehicle]);
 
   /**
    * 地库/断网冷启动时首次 myVehicles 可能失败（vehicle 仍为 null）。在 token
@@ -226,8 +414,14 @@ function Shell() {
     if (session.kind !== 'active') {
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
+      vehiclesRef.current = [];
       setVehicle(null);
+      setVehicles([]);
+      setVehiclePickerVisible(false);
       void carLink.disconnect();
+      // 登出/重登也走同一条「断开旧车」清理：否则上一账号的扫描、判距标定与常驻
+      // 连接会留在进程里，下一个账号一登录就带着别人的车况与阈值。
+      void bleLink.switchVehicle(null).catch(() => {});
       return;
     }
     const uid = session.session.uid;
@@ -235,7 +429,9 @@ function Shell() {
     if (vehicleOwnerUid.current !== null && vehicleOwnerUid.current !== uid) {
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
+      vehiclesRef.current = [];
       setVehicle(null);
+      setVehicles([]);
     }
     let alive = true;
     (async () => {
@@ -314,10 +510,14 @@ function Shell() {
 
   const refresh = useMemo(
     () => async () => {
+      const epoch = epochRef.current;
       const t0 = Date.now();
       const s = await carLink.readStatus();
+      // 只接受「这一次刷新真的拿到状态、且期间没切车」的往返：null（离线/超时）的耗时
+      // 不是往返延迟，切车后旧请求的耗时更不是新车的。
+      if (s === null || epoch !== epochRef.current) return;
       setLatency(Date.now() - t0);
-      if (s) setStatus(s);
+      setStatus(s);
     },
     [],
   );
@@ -347,9 +547,10 @@ function Shell() {
 
   const toggleProximity = (enabled: boolean) => {
     // 手动操作必须落盘：排查「功能为什么会关着」时，只有记录能证明是谁在什么时候关的。
-    void bleLink.logUserAction(`toggle proximity=${enabled}`);
+    void bleLink.logUserAction(`toggle proximity=${enabled} vin=${redactor.hash(vehicleRef.current?.vin)}`);
     setProximityEnabled(enabled);
-    native.storageSet(StorageKey.proximity, enabled ? '1' : '0').catch(() => {});
+    // 按车分桶：A 车关、B 车开必须各存各的，否则切回 A 车会静默变成开。
+    void saveProximityPref(vehicleRef.current?.vin ?? '', 'autoUnlock', enabled);
     void bleLink.setProximityEnabled(enabled).catch((error) => {
       console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
     });
@@ -371,14 +572,15 @@ function Shell() {
   };
 
   const saveProximity = (calibration: ProximityCalibration | null, rules: ProximitySuppression) => {
+    const vin = vehicleRef.current?.vin ?? '';
     if (calibration) {
       bleLink.applyCalibration(calibration);
-      native.storageSet(StorageKey.proximityCalibration, bleLink.serializeCalibration(calibration)).catch(() => {});
+      void saveProximityPref(vin, 'calibration', serializeCalibrationValue(calibration));
       setThresholds(bleLink.currentThresholds());
     }
     bleLink.setSuppression(rules);
     setSuppression(rules);
-    native.storageSet(StorageKey.proximitySuppression, serializeSuppression(rules)).catch(() => {});
+    void saveProximityPref(vin, 'suppression', serializeSuppressionValue(rules));
     setCalibrationVisible(false);
     setSuppressionVisible(false);
   };
@@ -392,8 +594,7 @@ function Shell() {
     return `已在 ${places} 个地点附近停用。`;
   })();
 
-  const saveQuickCommands = (ids: CustomCommandId[]) => {
-    setQuickCommands(ids);
+  const saveQuickCommands = (ids: CustomCommandId[]) => {    setQuickCommands(ids);
     setSheetVisible(false);
     // 必须先写完再重画：两条都是异步原生命令，并发发出去时重画可能先到，组件读到的
     // 还是旧键位（表现：改完键位桌面没变，要再点一次才生效）。
@@ -402,8 +603,80 @@ function Shell() {
       .catch(() => {});
   };
 
-  const themed = themeVars(scheme);
+  /** 读一次日志体积（设置页「日志多大」与清空后的刷新）。 */
+  const refreshLogSize = useCallback(async (): Promise<void> => {
+    try {
+      const info = await logInfo();
+      setLogBytes(info.bytes);
+    } catch {
+      // 原生模块不可用（例如非 Android 环境）时退化成「—」，不让设置页报错。
+      setLogBytes(null);
+    }
+  }, []);
 
+  useEffect(() => {
+    void refreshLogSize();
+  }, [refreshLogSize]);
+
+  /**
+   * 进设置页时补读一次日志体积。
+   *
+   * 只在挂载时读的话，设置页显示的永远是「刚启动那一刻」的大小：用户在后台跑了一小时
+   * 判距再回来看，数字停在旧值；清空/导出后的刷新只在按钮回调里，别处产生的日志看不到。
+   */
+  useEffect(() => {
+    if (tab === 'settings') void refreshLogSize();
+  }, [tab, refreshLogSize]);
+
+  /** 导出/共享文件头：车辆数 / 车型代码 / 脱敏声明（导出时刻与版本由原生侧补）。 */
+  const diagnosticHeaderText = useCallback(
+    (): string => buildDiagnosticHeader({ vehicles: vehiclesRef.current }),
+    [],
+  );
+
+  const shareDiagnostics = useCallback(async (): Promise<void> => {
+    if (logBusy) return;
+    setLogBusy(true);
+    try {
+      await shareLog(diagnosticHeaderText());
+      setNotice('已打开系统分享面板，可直接发到微信 / 浏览器 / GitHub');
+    } catch (e) {
+      setNotice(`分享失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLogBusy(false);
+      void refreshLogSize();
+    }
+  }, [diagnosticHeaderText, logBusy, refreshLogSize]);
+
+  const saveDiagnostics = useCallback(async (): Promise<void> => {
+    if (logBusy) return;
+    setLogBusy(true);
+    try {
+      const where = await exportLog(diagnosticHeaderText());
+      setNotice(`已保存：${where}`);
+    } catch (e) {
+      setNotice(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLogBusy(false);
+      void refreshLogSize();
+    }
+  }, [diagnosticHeaderText, logBusy, refreshLogSize]);
+
+  const clearDiagnostics = useCallback(async (): Promise<void> => {
+    if (logBusy) return;
+    setLogBusy(true);
+    try {
+      await clearLog();
+      setNotice('日志已清空');
+    } catch (e) {
+      setNotice(`清空失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setLogBusy(false);
+      await refreshLogSize();
+    }
+  }, [logBusy, refreshLogSize]);
+
+  const themed = themeVars(scheme);
   if (session.kind === 'loading') {
     return (
       <View style={[themed, { flex: 1 }]} className="bg-background items-center justify-center">
@@ -431,6 +704,8 @@ function Shell() {
   const plateNo = vehicle?.plateNo || '—';
   const modelName = (vehicle && vehicleModelLabel(vehicle)) || '—';
   const vehicleLabel = `${modelName} · ${plateNo}`;
+  // 单车账号：完全不出现切车控件（`onPressVehicle` 传 null）。
+  const switchable = vehicles.length > 1;
 
   return (
     <View style={[themed, { flex: 1, paddingTop: insets.top }]} className="bg-background">
@@ -440,6 +715,7 @@ function Shell() {
         online={link === 'online'}
         bluetoothState={bluetoothConnected ? 'connected' : bluetoothReady ? 'ready' : 'off'}
         onRefresh={refresh}
+        onPressVehicle={switchable ? () => openVehiclePicker('topbar') : null}
       />
 
       {link === 'offline' && vehicle ? (
@@ -452,6 +728,13 @@ function Shell() {
       {unsupported ? (
         <View className="mx-5 mb-2 rounded-box bg-surface-container-highest px-4 py-2.5">
           <Text className="text-[12px] font-body text-on-surface">{`${unsupported} 暂不可用`}</Text>
+        </View>
+      ) : null}
+      {notice ? (
+        <View className="mx-5 mb-2 rounded-box bg-surface-container-highest px-4 py-2.5">
+          <Text className="text-[12px] font-body text-on-surface" numberOfLines={2}>
+            {notice}
+          </Text>
         </View>
       ) : null}
 
@@ -469,8 +752,14 @@ function Shell() {
             quickCommands={quickCommands}
             onCustomize={() => setSheetVisible(true)}
             onUnsupported={setUnsupported}
-            onRemoteView={() => setRemoteViewVisible(true)}
-            onSummon={() => setSummonVisible(true)}
+            onRemoteView={() => {
+              remoteViewOpenRef.current = true;
+              setRemoteViewVisible(true);
+            }}
+            onSummon={() => {
+              summonOpenRef.current = true;
+              setSummonVisible(true);
+            }}
             onConnectCharger={() => setChargerVisible(true)}
             onOpenClimate={() => setClimateVisible(true)}
             onOpenBodySecurity={(section) => {
@@ -504,6 +793,7 @@ function Shell() {
             onDownload={updater.download}
             proximityEnabled={proximityEnabled}
             onProximityChange={toggleProximity}
+            bleSupported={isP5BleV2Vehicle(vehicle)}
             thresholds={thresholds}
 
             bluetoothReady={materialsReady}
@@ -513,10 +803,24 @@ function Shell() {
             verboseLog={verboseLog}
             onVerboseLogChange={changeVerboseLog}
             onRecalibrate={() => setCalibrationVisible(true)}
+            vehicles={vehicles}
+            onOpenVehicleSwitch={() => openVehiclePicker('settings')}
+            logBytes={logBytes}
+            logBusy={logBusy}
+            onShareLog={shareDiagnostics}
+            onSaveLog={saveDiagnostics}
+            onClearLog={clearDiagnostics}
           />
         )}
       </View>
 
+      <VehiclePickerSheet
+        visible={vehiclePickerVisible}
+        vehicles={vehicles}
+        activeVin={vehicle?.vin ?? null}
+        onCancel={() => setVehiclePickerVisible(false)}
+        onSelect={pickVehicle}
+      />
       <BottomNav active={tab} onChange={setTab} insetBottom={insets.bottom} />
       <CustomCommandSheet
         visible={sheetVisible}
@@ -526,7 +830,10 @@ function Shell() {
       />
       <RemoteViewSheet
         visible={remoteViewVisible}
-        onClose={() => setRemoteViewVisible(false)}
+        onClose={() => {
+          remoteViewOpenRef.current = false;
+          setRemoteViewVisible(false);
+        }}
         isOwner={profile !== null && profile.type === 1}
       />
       {vehicle ? (
@@ -548,7 +855,10 @@ function Shell() {
       ) : null}
       <StraightSummonSheet
         visible={summonVisible}
-        onClose={() => setSummonVisible(false)}
+        onClose={() => {
+          summonOpenRef.current = false;
+          setSummonVisible(false);
+        }}
         bluetoothConnected={bluetoothConnected}
       />
       <ConnectChargerSheet

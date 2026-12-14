@@ -14,6 +14,8 @@ export interface BleV2Material {
 interface MaterialQueue {
   cardNo: string;
   messages: string[];
+  /** 服务端本次下发的 authDataList 总条数（不受消耗影响），仅用于脱敏诊断。 */
+  total: number;
   verifyCode: BleV2VerifyCode;
 }
 
@@ -76,6 +78,33 @@ export class BleV2MaterialService {
     this.consumed.clear();
   }
 
+  /**
+   * 只读摘要：“已准备好的材料长什么样”，供脱敏诊断日志使用。
+   *
+   * 返回值故意不含 `message` / `verifyCode` 原文：`cardNo` 交给调用方决定是否只留尾号，
+   * `verifyShape` 只有类型与长度，日志里绝不会出现可用材料。
+   */
+  describe(accountId: string | number, vin: string): {
+    cardNo: string;
+    authDataCount: number;
+    authDataRemaining: number;
+    verifyShape: { code: string; index: string };
+  } | null {
+    const queue = this.queues.get(JSON.stringify([String(accountId), vin]));
+    if (!queue) return null;
+    return {
+      cardNo: queue.cardNo,
+      authDataCount: queue.total,
+      authDataRemaining: queue.messages.length,
+      verifyShape: {
+        code: `string(${queue.verifyCode.code.length})`,
+        index: queue.verifyCode.index === undefined || queue.verifyCode.index === null
+          ? 'null'
+          : 'number',
+      },
+    };
+  }
+
   private async refill(key: string, vin: string, generation: number): Promise<void> {
     const auth = parseAuth(await this.call(authPath, { vin, count: 300, autoCreateKey: false }));
     if (generation !== this.generation) throw new Error('BLE V2 material reset during request');
@@ -84,7 +113,7 @@ export class BleV2MaterialService {
     if (!messages.length) throw new Error(`${authPath}: no unused material in response`);
     const verifyCode = parseVerify(await this.call(verifyPath, { vin, typeList: [1, 2] }));
     if (generation !== this.generation) throw new Error('BLE V2 material reset during request');
-    this.queues.set(key, { cardNo: auth.cardNo, messages, verifyCode });
+    this.queues.set(key, { cardNo: auth.cardNo, messages, total: auth.messages.length, verifyCode });
   }
 }
 

@@ -4,25 +4,44 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.modules.core.PermissionAwareActivity
 import com.facebook.react.modules.core.PermissionListener
+import com.logiconsole.xpcarinfo.BuildConfig
 import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 @SuppressLint("MissingPermission")
 class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx) {
     override fun getName() = "XpengBle"
     private val handler = Handler(Looper.getMainLooper())
+    /**
+     * 诊断日志导出/分享的 IO 线程。
+     *
+     * 日志文件最大 16 MB，在主线程复制会卡界面甚至 ANR。Promise 可以从工作线程
+     * resolve/reject，所以只把「读写文件 + 起分享 Intent」放进来。
+     */
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private val adapter get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
     // Defaults are the vehicle digital-key profile. A Bluetooth charging pile uses
     // a different service and characteristic set, so `connectProfile` overrides
@@ -119,7 +138,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         }
 
         fun close(reason: String) {
-            XpengLog.log("ble", "close mac=$mac reason=$reason")
+            XpengLog.log("ble", "close mac=${LogScrubber.macHash(mac)} reason=$reason")
             clearDeadline()
             retry?.let { handler.removeCallbacks(it) }; retry = null
             val old = gatt
@@ -206,7 +225,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) { handler.post {
                 if (g !== gatt) return@post
                 // 建连结果必须落盘：排查「为什么没连上」时，status 与 state 是唯一的一手事实。
-                XpengLog.log("ble", "conn state=$state status=$status mac=${g.device.address}")
+                XpengLog.log("ble", "conn state=$state status=$status mac=${LogScrubber.macHash(g.device.address)}")
                 if (status != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) {
                     if (status == 133 && retryOnEstablishFailure("GATT disconnected: $status")) return@post
                     close("GATT disconnected: $status")
@@ -280,7 +299,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 val ok = status == BluetoothGatt.GATT_SUCCESS
                 // 同时落文件：真机对照采样要不接电脑也能事后取（`adb pull` 或界面导出）。
                 // 记「读到的值」本身，不在这里做任何滤波或判定。
-                XpengLog.log("probe", "link-rssi mac=${g.device.address} " +
+                XpengLog.log("probe", "link-rssi mac=${LogScrubber.macHash(g.device.address)} " +
                     (if (ok) "rssi=$rssi" else "status=$status"))
                 emit("xpeng-ble-link-rssi", Arguments.createMap().apply {
                     putString("mac", g.device.address)
@@ -292,7 +311,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
         fun incoming(g: BluetoothGatt, uuid: UUID, value: ByteArray) { handler.post {
             if (g !== gatt || uuid != readId) return@post
-            XpengLog.log("ble", "rx ${value.size}B ${value.joinToString("") { "%02x".format(it.toInt() and 255) }}")
+            // 原始帧不进日志：一帧 20~30 B 的十六进制既没人看得懂，又是蓝牙明文。只留方向与长度。
+                XpengLog.log("ble", "rx ${value.size}B [redacted]")
             emit("xpeng-ble-data", Arguments.createMap().apply {
                 putString("mac", g.device.address); putString("hex", value.joinToString("") { "%02x".format(it.toInt() and 255) })
             })
@@ -456,7 +476,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             }
         }
         linkRssiProbeTick = tick
-        XpengLog.log("probe", "link-rssi probe start mac=$m interval=${interval}ms")
+        XpengLog.log("probe", "link-rssi probe start mac=${LogScrubber.macHash(m)} interval=${interval}ms")
         handler.postDelayed(tick, 0L)
         p.resolve(null)
     } }
@@ -469,7 +489,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         val was = linkRssiProbeMac
         linkRssiProbeMac = null
         linkRssiProbeTick?.let { handler.removeCallbacks(it) }; linkRssiProbeTick = null
-        if (was != null) XpengLog.log("probe", "link-rssi probe stop mac=$was reason=$reason")
+        if (was != null) XpengLog.log("probe", "link-rssi probe stop mac=${LogScrubber.macHash(was)} reason=$reason")
     }
 
     @ReactMethod fun connect(mac: String, p: Promise) = startConnect(mac, false, 3000, p)
@@ -584,7 +604,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             p.reject("E_HEX", "Invalid hexadecimal frame"); return@post
         }
         val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-        XpengLog.log("ble", "tx ${bytes.size}B $hex")
+        XpengLog.log("ble", "tx ${bytes.size}B [redacted]")
         link.writes.addLast(Write(bytes, p)); link.drain()
     } }
     @ReactMethod fun disconnect(mac: String, p: Promise) { handler.post {
@@ -743,7 +763,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             p.reject("E_SCAN", e.message ?: "startProximityScan failed")
             return@post
         }
-        XpengLog.log("ble", "scan start: mac=$proximityMac mode=BALANCED")
+        XpengLog.log("ble", "scan start: mac=${LogScrubber.macHash(proximityMac)} mode=BALANCED")
         p.resolve(null)
         scheduleProximityTick()
         scheduleProximityRefresh()
@@ -763,25 +783,106 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     }
 
     /**
-     * 导出日志到用户可直接取的位置。
+     * 导出日志到 Download/，并把「诊断头 + 日志正文」写成带时间戳的文件。
      *
-     * 返回文件绝对路径；`adb pull <path>` 即可取走。日志本身一直在写外部私有目录，
-     * 这里只是把它复制一份到 Download 下，方便不接电脑时用文件管理器取。
+     * 为什么要重写而不是直接 copy：用户把文件发到 Issue 时，没有头部就无法判断它对应
+     * 哪个 App 版本、哪台设备、几辆车。头部由 JS 侧（车辆数/车型代码/脱敏声明）与原生
+     * （版本/Android/机型）各出一段拼成。
+     *
+     * Android 10+ 走 MediaStore（Scoped Storage）：写公共 Downloads 不再需要任何存储
+     * 权限，`File` 直写会被 SELinux 拒绝。API 26–28 先试公共目录（需要运行时权限，本 App
+     * 不申请），失败就退回应用专属下载目录——两者都在文件管理器里能找到，但后者永不
+     * 因权限失败。
+     *
+     * 返回值：API 29+ 是 `Download/<name>`；兼容路径是文件绝对路径。
      */
-    @ReactMethod fun exportLog(p: Promise) { handler.post {
+    @ReactMethod fun exportLog(headerText: String, p: Promise) { handler.post { ioExecutor.execute {
         try {
-            val src = XpengLog.file()
-            if (src == null) { p.reject("E_NO_LOG", "No log file yet"); return@post }
-            val downloads = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            downloads.mkdirs()
-            val dst = File(downloads, "xpcarinfo.log")
-            src.copyTo(dst, overwrite = true)
-            XpengLog.log("ble", "log exported to ${dst.absolutePath}")
-            p.resolve(dst.absolutePath)
+            val name = diagnosticFileName()
+            val written = writeToDownloads(name, diagnosticHeader(headerText))
+            XpengLog.log("ble", "log exported to $written")
+            p.resolve(written)
         } catch (e: Throwable) {
             p.reject("E_EXPORT", e.message ?: e.javaClass.simpleName)
         }
-    } }
+    } } }
+
+    /**
+     * 分享日志：写 cacheDir/logs 后经 FileProvider 拉起系统分享面板。
+     *
+     * 这是多车用户实测出问题后的主路径：点一下就能发到微信 / 浏览器 / GitHub / 网盘，
+     * 不必先去文件管理器翻文件。`text/plain` 让浏览器与 GitHub 客户端能直接收附件。
+     *
+     * 三个容易踩的点都在这里处理：
+     * 1. Android 10+ 只带 `FLAG_GRANT_READ_URI_PERMISSION` 不够——部分接收方（旧版微信、
+     *    文件管理器）只读 clipData 里的 uri，必须 `ClipData.newRawUri` 再配合 chooser 的
+     *    grant 标志，否则对方拿到 uri 却是空的；
+     * 2. `startActivity` 必须在主线程：本方法跑在 `ioExecutor` 上，直接起 Activity 会
+     *    抛 "Calling startActivity() from outside of an Activity context"；
+     * 3. cacheDir 里的旧分享文件要在生成本次文件之前清掉，否则日志越攒越多。
+     */
+    @ReactMethod fun shareLog(headerText: String, p: Promise) { handler.post { ioExecutor.execute {
+        // 生成文件 + 组 Intent 都在 IO 线程做（读 16 MB 日志），但 startActivity 必须回主线程。
+        val prepared = try {
+            val dir = File(ctx.cacheDir, "logs").apply { mkdirs() }
+            pruneSharedLogs(dir)
+            val file = File(dir, diagnosticFileName())
+            file.outputStream().use { XpengLog.writeHeaderAndLog(it, diagnosticHeader(headerText)) }
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.diag", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                // clipData 是 Android 10+ 分享 URI 的正式授权通道之一：缺了它，部分接收方
+                // 只能看到一个读不了的 content:// 地址。
+                clipData = ClipData.newRawUri(null, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "小鹏友诊断日志")
+                putExtra(Intent.EXTRA_TEXT, "小鹏友脱敏诊断日志：不含登录令牌、Cookie、完整车架号、车牌、蓝牙密钥与精确坐标。")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // chooser 也要带读权限：多数系统版本只把 chooser 上的 grant 转给最终目标，
+            // send 上的那份在转包时可能丢失。
+            val chooser = Intent.createChooser(send, "分享诊断日志").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            file.absolutePath to chooser
+        } catch (e: Throwable) {
+            p.reject("E_SHARE", e.message ?: e.javaClass.simpleName)
+            return@execute
+        }
+        handler.post {
+            try {
+                val activity = ctx.currentActivity
+                if (activity != null) {
+                    activity.startActivity(prepared.second)
+                } else {
+                    // 没有 Activity 时只能借 Application context 起，此路径必须带 NEW_TASK。
+                    ctx.startActivity(prepared.second.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                }
+                XpengLog.log("ble", "log shared from ${prepared.first}")
+                p.resolve(prepared.first)
+            } catch (e: ActivityNotFoundException) {
+                // 而不是把系统异常的英文原文丢给用户（release 包里根本看不到那个类名）。
+                p.reject("E_SHARE", "没有可用的分享应用，请先安装微信、浏览器或文件管理器")
+            } catch (e: Throwable) {
+                p.reject("E_SHARE", e.message ?: e.javaClass.simpleName)
+            }
+        }
+    } } }
+
+    /**
+     * 清掉上一次分享留在 cacheDir/logs 里的临时文件。
+     *
+     * 每分享一次就多一份完整日志（最大 16 MB），用户排查几天就会把缓存撑满；而系统
+     * 「清理缓存」并不会因为分享面板还开着就保住哪一个。分享是「现在这一份」，
+     * 旧的没有任何保留理由。
+     */
+    private fun pruneSharedLogs(dir: File) {
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("xpcarinfo-diag-") && f.name.endsWith(".log")) {
+                runCatching { f.delete() }
+            }
+        }
+    }
 
     /** 日志文件当前路径与大小，给界面显示"日志在哪、有多少"。 */
     @ReactMethod fun logInfo(p: Promise) { handler.post {
@@ -792,11 +893,85 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         })
     } }
 
-    /** 清空日志（用户主动要求时用；平时永不自动清理）。 */
+    /**
+     * 清空日志（用户主动要求时用；平时永不自动清理）。
+     *
+     * 必须等原生真删完再 resolve：设置页拿到结果立刻重读体积，删与读之间抢跑的话
+     * 界面会显示旧的非零大小，用户以为没清掉、再点一次。
+     */
     @ReactMethod fun clearLog(p: Promise) { handler.post {
-        XpengLog.clear()
-        p.resolve(null)
+        XpengLog.clear { p.resolve(null) }
     } }
+
+    /** 带时间戳的诊断文件名：多次导出不会互相覆盖，也不用用户自己改名。 */
+    private fun diagnosticFileName(): String {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        return "xpcarinfo-diag-$stamp.log"
+    }
+
+    /**
+     * 诊断头：原生侧只能给出自己知道的部分（版本、Android、机型、导出时刻）。
+     * 车辆数与车型代码由 JS 传入的 `headerText` 带进来，脱敏声明也随它一起落地。
+     */
+    private fun diagnosticHeader(headerText: String): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val sb = StringBuilder()
+        sb.appendLine("=== xpcarinfo diagnostic log ===")
+        sb.appendLine("# exported: $stamp")
+        sb.appendLine("# app: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        sb.appendLine("# android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        sb.appendLine("# device: ${Build.MANUFACTURER} ${Build.MODEL}")
+        headerText.trim().lines().filter { it.isNotBlank() }.forEach { sb.appendLine(it) }
+        sb.appendLine("=== end of header ===")
+        return sb.toString()
+    }
+
+    /** 写公共 Download；API 29+ 用 MediaStore（无需权限），否则尽力直写或退回专属目录。 */
+    private fun writeToDownloads(name: String, header: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                // IS_PENDING：写完整之前对其他 App 不可见，避免分享到一半的半截文件。
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = ctx.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore refused to create $name")
+            try {
+                val stream = resolver.openOutputStream(uri)
+                    ?: throw IOException("MediaStore openOutputStream returned null")
+                stream.use { XpengLog.writeHeaderAndLog(it, header) }
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
+            return "${Environment.DIRECTORY_DOWNLOADS}/$name"
+        }
+
+        val public = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (public.exists() || public.mkdirs()) {
+            val direct = runCatching {
+                val dst = File(public, name)
+                dst.outputStream().use { XpengLog.writeHeaderAndLog(it, header) }
+                dst.absolutePath
+            }
+            if (direct.isSuccess) return direct.getOrThrow()
+            XpengLog.log("ble", "public Downloads unavailable (${direct.exceptionOrNull()?.javaClass?.simpleName}), using app dir")
+        }
+        val fallback = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+        fallback.mkdirs()
+        val dst = File(fallback, name)
+        dst.outputStream().use { XpengLog.writeHeaderAndLog(it, header) }
+        return dst.absolutePath
+    }
 
     /**
      * 屏幕开关对判距的影响，直接写进日志。
@@ -882,7 +1057,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                         ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(),
                         proximityCallback,
                     )
-                    XpengLog.log("ble", "scan refreshed (fresh active window) mac=$mac")
+                    XpengLog.log("ble", "scan refreshed (fresh active window) mac=${LogScrubber.macHash(mac)}")
                 }
             } catch (e: Exception) {
                 XpengLog.log("ble", "scan refresh failed: ${e.message}")
@@ -944,6 +1119,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             permissionPromise?.reject("E_INVALIDATED", "Module invalidated"); permissionPromise = null }
         stopProximityLoop("module invalidated")
         stopLinkRssiProbeInternal("module invalidated")
+        ioExecutor.shutdown()
         super.invalidate()
     }
 

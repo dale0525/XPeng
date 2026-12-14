@@ -10,6 +10,10 @@
  * XPSession 作 TAG，一条 `adb logcat -s XPSession` 就能收全续期链路。
  */
 import { NativeEventEmitter, NativeModules } from 'react-native';
+import { StorageKey, selectedVinKey } from './storage-keys';
+
+/** 存储键名在 `storage-keys.ts` 里唯一定义（零依赖，可被 Node 单测直接 import）。 */
+export { StorageKey, selectedVinKey } from './storage-keys';
 
 const Native = NativeModules.XpengNet as {
   post(
@@ -58,6 +62,72 @@ if (!Native) {
 
 export const native = Native;
 
+/**
+ * 诊断日志的原生门面（`XpengBleModule.kt` 的 logInfo / exportLog / clearLog / shareLog）。
+ *
+ * 日志文件由原生 `XpengLog` 写在外部私有目录（`Android/data/<pkg>/files`），JS 侧既读不到
+ * 也无法自己分享，所以导出与分享必须走原生：
+ *
+ * - `shareLog`：写进 cacheDir 后经 FileProvider 拉起系统分享面板（用户一步就能发到
+ *   微信 / 浏览器 / GitHub / 网盘，不必去文件管理器里翻）；
+ * - `exportLog`：写进公共 Download 目录（API 29+ 用 MediaStore，无需存储权限）；
+ * - `logInfo`：拿路径与体积，设置页显示「日志有多大」。
+ */
+export interface LogInfo {
+  path: string | null;
+  bytes: number;
+}
+
+interface LogNative {
+  logInfo(): Promise<{ path?: string | null; bytes?: number }>;
+  exportLog(headerText: string): Promise<string>;
+  shareLog(headerText: string): Promise<string>;
+  clearLog(): Promise<null>;
+}
+
+const logBridge = NativeModules.XpengBle as LogNative | undefined;
+
+function requireLogBridge(): LogNative {
+  if (!logBridge) throw new Error('XpengBle 原生模块未注册：诊断日志不可用');
+  return logBridge;
+}
+
+/** 日志文件路径与体积；文件还不存在时 bytes=0。 */
+export async function logInfo(): Promise<LogInfo> {
+  const info = await requireLogBridge().logInfo();
+  return { path: info?.path ?? null, bytes: typeof info?.bytes === 'number' ? info.bytes : 0 };
+}
+
+/** 导出到 Download/，返回可直接展示给用户的位置描述。 */
+export function exportLog(headerText: string): Promise<string> {
+  return requireLogBridge().exportLog(headerText);
+}
+
+/** 拉起系统分享面板，返回缓存里的实际文件路径。 */
+export function shareLog(headerText: string): Promise<string> {
+  return requireLogBridge().shareLog(headerText);
+}
+
+/** 清空日志（只在用户显式点击时调用）。 */
+export async function clearLog(): Promise<void> {
+  await requireLogBridge().clearLog();
+}
+
+/**
+ * 按账号读「当前选中车 vin」。键名带 uid（`vehicle.selectedVin.<uid>`），切号不串数据。
+ *
+ * 读失败返回 null（调用方按「没选过」处理，回退列表第一辆）：一条读不到的偏好不该
+ * 让整个车辆加载失败。
+ */
+export async function readSelectedVin(uid: string | number): Promise<string | null> {
+  return native.storageGet(selectedVinKey(uid)).catch(() => null);
+}
+
+/** 按账号写「当前选中车 vin」；写失败只影响下次冷启动，不抛给调用方。 */
+export async function writeSelectedVin(uid: string | number, vin: string): Promise<void> {
+  await native.storageSet(selectedVinKey(uid), vin).catch(() => {});
+}
+
 const emitter = new NativeEventEmitter(NativeModules.XpengNet);
 
 export interface MqttEvent {
@@ -99,18 +169,5 @@ export function onNetworkChange(cb: (e: NetworkChangeEvent) => void): () => void
   return () => sub.remove();
 }
 
-/** 会话与偏好都存这里；键名集中在这几个常量里，避免拼错。 */
-export const StorageKey = {
-  session: 'session.v1',
-  deviceId: 'device.id',
-  lastRefresh: 'session.lastRefresh',
-  theme: 'ui.theme',
-  quickCommands: 'ui.quickCommands',
-  proximity: 'ui.proximityAutoUnlock',
-  proximityCalibration: 'ui.proximityCalibration',
-  proximitySuppression: 'ui.proximitySuppression',
-  /** 详细日志开关：打开后每轮 RSSI 与状态切换都落盘，便于排查判距问题。 */
-  proximityVerboseLog: 'ui.proximityVerboseLog',
-  /** 2x4 组件读的电量/续航快照，键名与原生 `WidgetSnapshot.KEY_SNAPSHOT` 一致。 */
-  widgetSnapshot: 'widget.snapshot',
-} as const;
+/** 会话与偏好都存这里；键名集中在 `storage-keys.ts` 定义，避免拼错。 */
+export type { ProximityPrefKind } from './storage-keys';

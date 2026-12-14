@@ -110,5 +110,19 @@
           android:name="android.support.FILE_PROVIDER_PATHS"
           android:resource="@xml/updates_paths" />
       </provider>
+      <!-- 诊断日志分享：cacheDir/logs 下的脱敏日志经它授权给系统分享面板。
+           exported="false"：只有本 App 能发起，不会成为对外的隐式入口。
+           `android:name` 必须是独立类 `DiagFileProvider`：与上面 `.updates` 那条若同名，
+           manifest 里就会出现两个 `androidx.core.content.FileProvider` 声明，授权查找
+           可能落到另一条 authorities 上（见 `DiagFileProvider.kt` 的说明）。 -->
+      <provider
+        android:name=".bridge.DiagFileProvider"
+        android:authorities="${applicationId}.diag"
+        android:exported="false"
+        android:grantUriPermissions="true">
+        <meta-data
+          android:name="android.support.FILE_PROVIDER_PATHS"
+          android:resource="@xml/file_paths" />
+      </provider>
     </application>
 </manifest>

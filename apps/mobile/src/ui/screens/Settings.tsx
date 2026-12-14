@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
+import { DIAGNOSTIC_PRIVACY_NOTE } from '@xpeng/protocol/src/diagnostic-log';
 import type { LinkState } from '../../core/car';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
@@ -35,6 +36,8 @@ export function SettingsScreen(props: {
   onDownload: () => void;
   proximityEnabled: boolean;
   onProximityChange: (enabled: boolean) => void;
+  /** 当前车是否支持 BLE V2（数字钥匙）。不支持时「靠近自动解闭锁」整块只读。 */
+  bleSupported: boolean;
   thresholds: { nearRssi: number; calibrated: boolean };
   onRecalibrate: () => void;
   verboseLog: boolean;
@@ -43,6 +46,15 @@ export function SettingsScreen(props: {
   onUnsupported: (label: string) => void;
   suppressionSummary: string;
   onEditSuppression: () => void;
+  /** 账号下全部车辆；长度 > 1 时才出现「切换车辆」入口。 */
+  vehicles: readonly Vehicle[];
+  onOpenVehicleSwitch: () => void;
+  /** 诊断日志文件体积（原生 logInfo）。 */
+  logBytes: number | null;
+  logBusy: boolean;
+  onShareLog: () => void | Promise<void>;
+  onSaveLog: () => void | Promise<void>;
+  onClearLog: () => void | Promise<void>;
 }): React.JSX.Element {
   const {
     bottomInset,
@@ -63,6 +75,7 @@ export function SettingsScreen(props: {
     onDownload,
     proximityEnabled,
     onProximityChange,
+    bleSupported,
     thresholds,
     onRecalibrate,
     verboseLog,
@@ -71,6 +84,13 @@ export function SettingsScreen(props: {
     onUnsupported,
     suppressionSummary,
     onEditSuppression,
+    vehicles,
+    onOpenVehicleSwitch,
+    logBytes,
+    logBusy,
+    onShareLog,
+    onSaveLog,
+    onClearLog,
   } = props;
   const palette = usePalette();
 
@@ -116,18 +136,108 @@ export function SettingsScreen(props: {
                 ? '—'
                 : `${vehicle.totalMileage.toLocaleString()} km`
             }
-            last
+            last={vehicles.length <= 1}
           />
+          {/* 多车账号才出现切换入口；单车用户看到的车辆档案与以前完全一致。 */}
+          {vehicles.length > 1 ? (
+            <View className="flex-row items-center justify-between px-3 py-2.5 border-t border-outline-variant min-h-[44px]">
+              <View className="flex-1 pr-3">
+                <Text className="text-[14px] font-body text-on-surface-variant">切换车辆</Text>
+                <Text className="text-[11px] font-label text-on-surface mt-0.5">
+                  {`当前共 ${vehicles.length} 辆车`}
+                </Text>
+              </View>
+              <Pressable
+                onPress={onOpenVehicleSwitch}
+                accessibilityRole="button"
+                accessibilityLabel="切换车辆"
+                className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
+                {/* 右侧不再重复「共 N 辆」：左侧已经写明，两遍只会让这一行显得拥挤。 */}
+                <Text className="text-[11px] font-label text-on-surface">去切换</Text>
+                <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
+              </Pressable>
+            </View>
+          ) : null}
         </Card>
       </Section>
 
-      <Section title="03 // 靠近自动解闭锁">
+      {/*
+        诊断与日志独立成块：多车用户实测遇到问题的第一反应是「找日志」——之前它埋在
+        「靠近自动解闭锁」卡片里，只有懂代码的用户才找得到。分享是主按钮（一步到系统分享
+        面板），保存到下载是次按钮（能给电脑或 Issue 上传用）。
+      */}
+      <Section title="03 // 诊断与日志">
         <Card>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <Text className="text-[14px] font-body text-on-surface-variant">日志文件</Text>
+            <Text className="text-[11px] font-label text-on-surface tabular-nums">
+              {logBytes === null ? '—' : formatBytes(logBytes)}
+            </Text>
+          </View>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">详细判距日志</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                打开后记录每轮 RSSI 与状态切换
+              </Text>
+            </View>
+            <HardwareSwitch
+              value={verboseLog}
+              onChange={onVerboseLogChange}
+              accessibilityLabel="详细判距日志"
+            />
+          </View>
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Text className="text-[11px] font-body text-on-surface-variant">{DIAGNOSTIC_PRIVACY_NOTE}</Text>
+          </View>
+          <View className="flex-row gap-2 px-3 py-2.5 border-b border-outline-variant">
+            <Keycap
+              onPress={onShareLog}
+              disabled={logBusy}
+              accessibilityLabel="分享诊断日志"
+              className="flex-1 min-h-[44px] rounded bg-primary items-center justify-center">
+              <Text className="text-[11px] font-label text-on-primary">分享诊断日志</Text>
+            </Keycap>
+            <Keycap
+              onPress={onSaveLog}
+              disabled={logBusy}
+              accessibilityLabel="保存到下载目录"
+              className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
+              <Text className="text-[11px] font-label text-on-surface">保存到下载目录</Text>
+            </Keycap>
+          </View>
+          <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+            <Text className="text-[11px] font-label text-on-surface-variant">
+              日志只存在本机，导出后也保持脱敏
+            </Text>
+            <Keycap
+              onPress={onClearLog}
+              disabled={logBusy}
+              accessibilityLabel="清空日志"
+              className="min-h-[44px] px-3.5 rounded bg-surface-container-low items-center justify-center">
+              <Text className="text-[11px] font-label text-on-surface">清空日志</Text>
+            </Keycap>
+          </View>
+        </Card>
+      </Section>
+
+      <Section title="04 // 靠近自动解闭锁">
+        <Card>
+          {!bleSupported ? (
+            // 非 DF 车型没有 BLE V2 数字钥匙，判距无从谈起。不禁用开关的话，用户拨开
+            // 只会看到「功能开着但什么都不发生」——那比直接说“不支持”更让人迷惑。
+            <View className="px-3 py-3 border-b border-outline-variant">
+              <Text className="text-[12px] font-body text-on-surface-variant">
+                当前车型不支持蓝牙数字钥匙，靠近自动解闭锁不可用（云端车控不受影响）。
+              </Text>
+            </View>
+          ) : null}
           <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
             <Text className="text-[14px] font-body text-on-surface">靠近自动解闭锁</Text>
             <HardwareSwitch
               value={proximityEnabled}
               onChange={onProximityChange}
+              disabled={!bleSupported}
               accessibilityLabel="靠近自动解闭锁"
             />
           </View>
@@ -140,12 +250,14 @@ export function SettingsScreen(props: {
             </View>
             <Pressable
               onPress={() => (bluetoothReady ? onRecalibrate() : onUnsupported('蓝牙未连接'))}
+              disabled={!bleSupported}
+              style={!bleSupported ? { opacity: 0.4 } : undefined}
               className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
               <Text className="text-[11px] font-label text-on-surface">重新标定</Text>
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
             </Pressable>
           </View>
-          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+          <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
             <View className="flex-1 pr-3">
               <Text className="text-[14px] font-body text-on-surface-variant">例外规则</Text>
               <Text className="text-[11px] font-label text-on-surface mt-0.5">
@@ -154,23 +266,17 @@ export function SettingsScreen(props: {
             </View>
             <Pressable
               onPress={onEditSuppression}
+              disabled={!bleSupported}
+              style={!bleSupported ? { opacity: 0.4 } : undefined}
               className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
               <Text className="text-[11px] font-label text-on-surface">设置例外</Text>
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
             </Pressable>
           </View>
-          <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
-            <Text className="text-[14px] font-body text-on-surface">详细日志</Text>
-            <HardwareSwitch
-              value={verboseLog}
-              onChange={onVerboseLogChange}
-              accessibilityLabel="详细日志"
-            />
-          </View>
         </Card>
       </Section>
 
-      <Section title="04 // 通讯与遥测连接">
+      <Section title="05 // 通讯与遥测连接">
         <Card>
           <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant">
             <Text className="text-[14px] font-body text-on-surface-variant">云端状态</Text>
@@ -202,7 +308,7 @@ export function SettingsScreen(props: {
         </Card>
       </Section>
 
-      <Section title="05 // 外观与主题">
+      <Section title="06 // 外观与主题">
         <View className="bg-surface-dim border border-ink p-1 flex-row gap-1">
           {THEME_OPTIONS.map((option) => {
             const selected = theme === option.key;
@@ -226,7 +332,7 @@ export function SettingsScreen(props: {
         </View>
       </Section>
 
-      <Section title="06 // 关于客户端">
+      <Section title="07 // 关于客户端">
         <Card>
           <HairlineRow
             label="当前版本"

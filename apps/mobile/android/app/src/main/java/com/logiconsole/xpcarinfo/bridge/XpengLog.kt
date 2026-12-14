@@ -35,7 +35,24 @@ object XpengLog {
     private var appCtx: Context? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
-    private val stamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    /**
+     * 文件锁：写、滚、删、读快照全走它。
+     *
+     * 四个操作在两个线程上：写/滚/删在 `xpeng-log` 线程，导出时读快照在 `ioExecutor` 线程。
+     * 导出读到一半被滚动（rename + 重建文件）会得到一个半截日志，或者写进一个已经被
+     * 重命名的文件句柄——两者都让用户发上来的证据直接不可用。
+     */
+    private val fileLock = Any()
+    /**
+     * 时间戳格式化器。
+     *
+     * `SimpleDateFormat` 不是线程安全的，共用一份时高频日志（详细判距每轮一行）会在
+     * 内部 Calendar 上打出错乱时间甚至抛异常。写入现在集中在 `xpeng-log` 单线程，但
+     * 时间戳是在**调用线程**上取的，所以按线程各持一份最稳妥。
+     */
+    private val stamp: ThreadLocal<SimpleDateFormat> = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    }
 
     fun init(ctx: Context) {
         if (appCtx != null) return
@@ -82,35 +99,73 @@ object XpengLog {
         return if (f.exists()) f else null
     }
 
-    /** 清空：只由用户显式触发，平常永不自动删除。 */
-    fun clear() {
-        val h = handler ?: return
+    /**
+     * 把「诊断头 + 已脱敏的日志正文」写进给定输出流。
+     *
+     * 导出与分享共用：两处都必须带同一份头部（App 版本、Android 版本、车辆数、脱敏
+     * 声明），否则用户把文件发上来时无法判断它对应哪个版本、哪辆车。文件不存在时只写
+     * 头部——第一次启动就点分享也不该报错。
+     *
+     * 正文**逐行强制过 [LogScrubber]**：历史文件里可能有旧版本写下的明文 MAC 与完整
+     * BLE 帧，源头减敏救不了它们，只有出口擦一遍才安全。
+     *
+     * 调用方必须在工作线程上执行：日志最大 16 MB，主线程复制会卡界面。
+     */
+    fun writeHeaderAndLog(out: java.io.OutputStream, header: String) {
+        out.write(header.toByteArray(Charsets.UTF_8))
+        out.write('\n'.code)
+        // 与写/滚/删互斥：读取期间文件不能被 rename 掉。
+        synchronized(fileLock) {
+            val source = file() ?: return
+            source.inputStream().use { LogScrubber.scrubStream(it, out) }
+        }
+    }
+
+    /**
+     * 清空：只由用户显式触发，平常永不自动删除。
+     *
+     * 删除排在同一个 `xpeng-log` 队列里，且**删完才回调**：设置页拿到回调后立刻重读
+     * 体积，这时文件一定已经不在（否则会显示旧的非零大小，用户以为没清掉）。
+     */
+    fun clear(onDone: () -> Unit) {
+        val h = handler
+        if (h == null) {
+            onDone()
+            return
+        }
         h.post {
-            val ctx = appCtx ?: return@post
             runCatching {
-                val d = dir(ctx)
-                File(d, FILE_NAME).delete()
-                File(d, "$FILE_NAME.1").delete()
+                val ctx = appCtx
+                if (ctx != null) {
+                    val d = dir(ctx)
+                    synchronized(fileLock) {
+                        File(d, FILE_NAME).delete()
+                        File(d, "$FILE_NAME.1").delete()
+                    }
+                }
             }
+            onDone()
         }
     }
 
     private fun write(line: String) {
         val h = handler ?: return
-        val ts = stamp.format(Date())
+        val ts = stamp.get().format(Date())
         h.post {
             val ctx = appCtx ?: return@post
             try {
                 val dir = dir(ctx)
                 dir.mkdirs()
-                val f = File(dir, FILE_NAME)
-                if (f.length() > MAX_BYTES) {
-                    // 只滚一代：旧代直接覆盖，不累积多份，免得占满存储。
-                    val prev = File(dir, "$FILE_NAME.1")
-                    if (prev.exists()) prev.delete()
-                    f.renameTo(prev)
+                synchronized(fileLock) {
+                    val f = File(dir, FILE_NAME)
+                    if (f.length() > MAX_BYTES) {
+                        // 只滚一代：旧代直接覆盖，不累积多份，免得占满存储。
+                        val prev = File(dir, "$FILE_NAME.1")
+                        if (prev.exists()) prev.delete()
+                        f.renameTo(prev)
+                    }
+                    f.appendText("$ts $line\n")
                 }
-                f.appendText("$ts $line\n")
             } catch (t: Throwable) {
                 Log.w(TAG, "write failed: ${t.javaClass.simpleName}")
             }

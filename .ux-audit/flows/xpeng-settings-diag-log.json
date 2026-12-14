@@ -1,0 +1,20 @@
+{
+  "name": "xpeng-settings-diag-log",
+  "description": "XPeng 小鹏友 Android 设置页「03 // 诊断与日志」核心路径可复跑冒烟：进入设置→分屏滚动，断言诊断区块标题、隐私脱敏提示与分享/保存/清空三个操作按钮均存在可见（真实保存/分享/清空与导出日志脱敏已由 adb 实测取证）。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 冷启动就绪", "action": "wait", "ms": 2200 },
+    { "name": "进入设置页", "action": "click", "target": "设置" },
+    { "name": "等待设置页渲染", "action": "wait", "ms": 900 },
+    { "name": "断言诊断区块标题(设置页首屏)", "action": "assert", "expect": { "text": "诊断与日志" } },
+    { "name": "上滑露出脱敏提示", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 380 },
+    { "name": "断言隐私脱敏提示", "action": "assert", "expect": { "text": "日志已自动脱敏" } },
+    { "name": "继续上滑露出操作按钮", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 380 },
+    { "name": "断言分享诊断日志按钮", "action": "assert", "expect": { "visible": "分享诊断日志" } },
+    { "name": "断言保存到下载目录按钮", "action": "assert", "expect": { "visible": "保存到下载目录" } },
+    { "name": "断言清空日志按钮", "action": "assert", "expect": { "visible": "清空日志" } }
+  ]
+}

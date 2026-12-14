@@ -1,0 +1,437 @@
+/**
+ * 脱敏诊断日志的隐私红线。这个文件是「可以安全上传到公开 Issue」这件事的唯一保证。
+ *
+ * 必须逐条守住的红线（全部有断言）：
+ * - 不得出现 accessToken / refreshToken / Cookie / sData / MQTT 密码；
+ * - 不得出现蓝牙明文 authData / verifyCode / 私钥证书；
+ * - 不得出现精确 GPS 经纬度；
+ * - 不得出现完整 17 位 VIN、完整车牌、完整手机号、蓝牙 MAC、完整卡片号；
+ * - 车牌最多留省份简称，cardNo 最多留尾 4 位。
+ *
+ * 同时必须保住可观测性：同一次会话里两辆车要能区分（vinHash 不同）、同一辆车要能
+ * 关联（vinHash 稳定）。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  blePrepareLogLine,
+  createRedactor,
+  createSessionSalt,
+  DIAGNOSTIC_PRIVACY_NOTE,
+  diagnosticFileHeader,
+  downlinkLogLine,
+  fieldShape,
+  fieldShapes,
+  shortHash,
+  switchVehicleLogLine,
+  vehicleListLogLine,
+} from '../packages/protocol/src/diagnostic-log.ts';
+
+const VIN_A = 'LDC61A2A1NG123456';
+const VIN_B = 'LDC61A2A1NG654321';
+const UID = 1234567890;
+const MOBILE = '13812345678';
+const PLATE = '粤B12345';
+const MAC = 'AA:BB:CC:DD:EE:FF';
+const CARD_NO = '6222020200112345678';
+const ACCESS_TOKEN = 'at_' + 'e3b0c44298fc1c14';
+const REFRESH_TOKEN = 'rt_' + '9f86d081884c7d65';
+const COOKIE = 'acw_tc=' + '1a2b3c4d5e6f7a8b';
+const SDATA = 'sData_' + 'cHVibGljLXNlY3JldC1ib2JieQ==';
+const MQTT_PASSWORD = 'pw_' + 'eXBlbmdkYXRhaA==';
+const AUTH_DATA = 'AUTH_' + 'B2fHh4YWJsZS1hdXRoLWRhdGE=';
+const VERIFY_CODE = 'a1b2c3d4';
+const LAT = 22.543096;
+const LON = 114.057865;
+
+/** 一轮「用户把日志发给别人」的真实内容。 */
+function allLines(redactor = createRedactor('session-salt-0001')): string[] {
+  return [
+    vehicleListLogLine(redactor, [
+      {
+        vin: VIN_A,
+        plateNo: PLATE,
+        vehicleTypeCode: 'D55',
+        relationType: 1,
+        ownerInfo: { uid: UID, mobile: MOBILE, nickName: '车主' },
+        permissions: { remoteControl: { isPermanent: true, expireTime: null } },
+        function: { findCar: true, remoteAc: true, sentinel: false },
+      },
+      {
+        vin: VIN_B,
+        plateNo: '',
+        vehicleTypeCode: 'DF',
+        relationType: 2,
+        ownerInfo: null,
+        permissions: { remoteControl: { isPermanent: false, expireTime: 0 } },
+        function: {},
+      },
+    ]),
+    switchVehicleLogLine(redactor, VIN_A, VIN_B, 'topbar'),
+    downlinkLogLine(redactor, {
+      topic: `Xmart/Msg/User/${UID}/${VIN_A}`,
+      serviceType: 19,
+      msgType: 2,
+      msgVin: VIN_B,
+      currentVin: VIN_A,
+      accepted: false,
+      matchedCurrent: false,
+      hasVin: true,
+    }),
+    blePrepareLogLine(redactor, {
+      phase: 'prepare',
+      vin: VIN_A,
+      mac: MAC,
+      cardNo: CARD_NO,
+      authDataCount: 300,
+      verifyShape: { code: 'string(32)', index: 'number' },
+      result: 'ready',
+    }),
+    // 兜底擦除必须能处理「顺手拼了原文」的文本。
+    redactor.text(
+      `accessToken=${ACCESS_TOKEN} refreshToken=${REFRESH_TOKEN} ` +
+      `cookie=${COOKIE} sData=${SDATA} password=${MQTT_PASSWORD} ` +
+      `authData=${AUTH_DATA} verifyCode=${VERIFY_CODE} ` +
+      `vin=${VIN_A} plate=${PLATE} mobile=${MOBILE} mac=${MAC} ` +
+      `lat=${LAT} lon=${LON} cardNo=${CARD_NO}`,
+    ),
+  ];
+}
+
+const FORBIDDEN_RAW_VALUES = [
+  VIN_A,
+  VIN_B,
+  MOBILE,
+  PLATE,
+  MAC,
+  CARD_NO,
+  ACCESS_TOKEN,
+  REFRESH_TOKEN,
+  COOKIE,
+  SDATA,
+  MQTT_PASSWORD,
+  AUTH_DATA,
+  VERIFY_CODE,
+  String(LAT),
+  String(LON),
+  String(UID),
+];
+
+test('no log line ever contains a raw identifier, token, key or coordinate', () => {
+  for (const line of allLines()) {
+    for (const raw of FORBIDDEN_RAW_VALUES) {
+      assert.ok(!line.includes(raw), `日志行泄漏了原文「${raw}」：${line}`);
+    }
+  }
+});
+
+
+test('session salt is random per process, stable inside a session and never logged', () => {
+  const one = createSessionSalt(1_700_000_000_000, () => 0.123456);
+  const two = createSessionSalt(1_700_000_000_000, () => 0.654321);
+  assert.notEqual(one, two, '两次启动必须换盐');
+  assert.ok(/^[0-9a-f]{24}$/.test(one), `盐要是 hex：${one}`);
+  assert.ok(!allLines().join('\n').includes(one), '盐绝不能被写进日志');
+});
+
+test('short hash is 8 hex chars, session-scoped and irreversible-looking', () => {
+  const redactor = createRedactor('salt-a');
+  const hashed = redactor.hash(VIN_A);
+  assert.ok(/^[0-9a-f]{8}$/.test(hashed), hashed);
+  assert.equal(redactor.hash(VIN_A), hashed, '同一会话内必须稳定');
+  assert.notEqual(redactor.hash(VIN_A), redactor.hash(VIN_B), '两辆车必须能区分');
+  assert.notEqual(createRedactor('salt-b').hash(VIN_A), hashed, '换盐后对不上，无法跨会话反查');
+  assert.equal(shortHash('salt-a', VIN_A.toLowerCase()), hashed);
+  assert.equal(redactor.hash(''), '-');
+  assert.equal(redactor.hash(null), '-');
+});
+
+test('vehicle list line keeps the counts and field shapes but no field values', () => {
+  const redactor = createRedactor('salt-a');
+  const line = vehicleListLogLine(redactor, [
+    {
+      vin: VIN_A,
+      plateNo: PLATE,
+      vehicleTypeCode: 'DF',
+      relationType: 1,
+      ownerInfo: { uid: UID },
+      permissions: { remoteControl: { isPermanent: true } },
+      function: { sentinel: true, findCar: false },
+    },
+  ]);
+  assert.match(line, /myVehicles count=1/);
+  assert.match(line, new RegExp(`vin=${redactor.hash(VIN_A)}`));
+  assert.match(line, /type=DF/);
+  assert.match(line, /relation=1/);
+  assert.match(line, /hasOwnerInfo=true/);
+  assert.match(line, /remoteControl=true/);
+  assert.match(line, /functions=sentinel/, '只列开启的 function 键');
+  assert.match(line, /fields=.*vehicleTypeCode:string\(2\)/);
+  assert.match(line, /ownerInfo:object\(1\)/, '只记类型与字段数，不记内容');
+  assert.ok(!line.includes(VIN_A));
+});
+
+test('switch line records from/to hashes and the trigger source', () => {
+  const redactor = createRedactor('salt-a');
+  for (const source of ['init', 'topbar', 'settings', 'widget'] as const) {
+    const line = switchVehicleLogLine(redactor, VIN_A, VIN_B, source);
+    assert.equal(
+      line,
+      `switchVehicle from=${redactor.hash(VIN_A)} -> to=${redactor.hash(VIN_B)} source=${source}`,
+    );
+    assert.ok(!line.includes(VIN_A) && !line.includes(VIN_B));
+  }
+  assert.match(switchVehicleLogLine(redactor, null, VIN_B, 'init'), /from=- ->/);
+});
+
+test('downlink line reports hasVin / vinHash / matchedCurrent and the drop mark', () => {
+  const redactor = createRedactor('salt-a');
+  const foreign = downlinkLogLine(redactor, {
+    topic: `Xmart/Msg/User/${UID}/${VIN_A}`,
+    serviceType: 19,
+    msgType: 2,
+    msgVin: VIN_B,
+    currentVin: VIN_A,
+    accepted: false,
+    matchedCurrent: false,
+    hasVin: true,
+  });
+  assert.match(foreign, /serviceType=19/);
+  assert.match(foreign, /msgType=2/);
+  assert.match(foreign, /hasVin=true/);
+  assert.match(foreign, new RegExp(`vin=${redactor.hash(VIN_B)}`));
+  assert.match(foreign, /matchedCurrent=false/);
+  assert.match(foreign, /dropped=foreign-vin/);
+  assert.ok(!foreign.includes(String(UID)), 'topic 里的 uid 必须被哈希');
+  assert.ok(!foreign.includes(VIN_A) && !foreign.includes(VIN_B));
+
+  const legacy = downlinkLogLine(redactor, {
+    topic: 'Xp/Msg/Push/dev',
+    serviceType: 19,
+    msgType: 2,
+    msgVin: undefined,
+    currentVin: VIN_A,
+    accepted: true,
+    matchedCurrent: false,
+    hasVin: false,
+  });
+  assert.match(legacy, /hasVin=false/);
+  assert.match(legacy, /vin=- /);
+  assert.ok(!legacy.includes('dropped='), '没有 vin 的报文不算异车，不能被打上丢弃标记');
+});
+
+test('ble line keeps only hashes, card tail and counts', () => {
+  const redactor = createRedactor('salt-a');
+  const line = blePrepareLogLine(redactor, {
+    phase: 'prepare',
+    vin: VIN_A,
+    mac: MAC,
+    cardNo: CARD_NO,
+    authDataCount: 300,
+    verifyShape: { code: 'string(32)', index: 'number' },
+    result: 'ready',
+  });
+  assert.match(line, /phase=prepare/);
+  assert.match(line, new RegExp(`vin=${redactor.hash(VIN_A)}`));
+  assert.match(line, new RegExp(`mac=${redactor.hash(MAC)}`));
+  assert.match(line, /cardNoTail=\*\*\*\*5678/, '卡片号只留尾 4 位');
+  assert.match(line, /authDataCount=300/);
+  assert.match(line, /verifyShape=code:string\(32\),index:number/);
+  for (const raw of [VIN_A, MAC, CARD_NO]) assert.ok(!line.includes(raw));
+});
+
+test('card tail refuses to leak short card numbers whole', () => {
+  const redactor = createRedactor('salt-a');
+  assert.equal(redactor.cardNoTail('1234'), '****');
+  assert.equal(redactor.cardNoTail('12345'), '****2345');
+  assert.equal(redactor.cardNoTail(''), '-');
+});
+
+test('plate keeps at most the province abbreviation', () => {
+  const redactor = createRedactor('salt-a');
+  assert.equal(redactor.plateNo(PLATE), '粤**');
+  assert.equal(redactor.plateNo('苏E88888'), '苏**');
+  assert.equal(redactor.plateNo('AB12345'), '**');
+  assert.equal(redactor.plateNo(''), '-');
+});
+
+test('mobile numbers are removed entirely', () => {
+  const redactor = createRedactor('salt-a');
+  assert.equal(redactor.mobile(MOBILE), '1**********');
+  assert.equal(redactor.mobile(''), '-');
+  const scrubbed = redactor.text(`call ${MOBILE}`);
+  assert.ok(!scrubbed.includes(MOBILE));
+  assert.match(scrubbed, /phone:\*\*\*/);
+});
+
+test('the fallback scrubber redacts every sensitive key shape', () => {
+  const redactor = createRedactor('salt-a');
+  const cases = [
+    `accessToken=${ACCESS_TOKEN}`,
+    `"refreshToken":"${REFRESH_TOKEN}"`,
+    `Cookie: ${COOKIE}`,
+    `sData=${SDATA}`,
+    `password='${MQTT_PASSWORD}'`,
+    `authData=${AUTH_DATA}`,
+    `verifyCode=${VERIFY_CODE}`,
+    `Authorization=Bearer ${ACCESS_TOKEN}`,
+  ];
+  for (const input of cases) {
+    const out = redactor.text(input);
+    for (const raw of [ACCESS_TOKEN, REFRESH_TOKEN, COOKIE, SDATA, MQTT_PASSWORD, AUTH_DATA, VERIFY_CODE]) {
+      assert.ok(!out.includes(raw), `${input} → ${out} 仍含原文`);
+    }
+  }
+});
+
+test('the fallback scrubber rewrites full VIN / MAC / plate / coordinates', () => {
+  const redactor = createRedactor('salt-a');
+  const out = redactor.text(
+    `vin=${VIN_A} plate=${PLATE} mac=${MAC} lat=${LAT} lon=${LON}`,
+  );
+  assert.ok(!out.includes(VIN_A) && !out.includes(MAC) && !out.includes(PLATE));
+  assert.ok(!out.includes(String(LAT)) && !out.includes(String(LON)));
+  assert.match(out, /vin:[0-9a-f]{8}/);
+  assert.match(out, /mac:[0-9a-f]{8}/);
+  assert.match(out, /粤\*\*/);
+  assert.match(out, /lat=\*\*\*/);
+});
+
+test('multi-segment Cookie / Set-Cookie is erased to end of line, not at the first semicolon', () => {
+  const redactor = createRedactor('salt-a');
+  const segments = ['acw_tc=1a2b3c4d5e6f7a8b', '_uab_collina=1728000000000123456789', 'x = y'];
+  for (const header of ['Cookie:', 'cookie:', 'Set-Cookie:', 'set-cookie=']) {
+    const out = redactor.text(`${header} ${segments.join('; ')}`);
+    for (const segment of segments) assert.ok(!out.includes(segment), `${header} 只擦到了第一段：${out}`);
+    assert.ok(!out.includes(segments[0].split('=')[1]), `首段值仍在：${out}`);
+    assert.match(out, /=\*\*\*/);
+  }
+  // 同一行里 Cookie 之前的内容必须保留，否则会把排查需要的上下文一并抹掉。
+  const kept = redactor.text(`request id=42 Cookie: ${segments[0]}; ${segments[1]}`);
+  assert.match(kept, /request id=42/);
+
+  assert.ok(!kept.includes(segments[1]));
+});
+
+test('bare JWTs and Bearer tokens are erased even without the Authorization label', () => {
+  const redactor = createRedactor('salt-a');
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjEyMzQ1Njc4OTB9.c2lnbmF0dXJlLXZhbHVl';
+  const out = redactor.text(`header token ${jwt} and Authorization: Bearer ${ACCESS_TOKEN}`);
+  assert.ok(!out.includes(jwt), out);
+  assert.ok(!out.includes(ACCESS_TOKEN), out);
+  assert.match(out, /jwt:\*\*\*/);
+  // `Authorization: Bearer x` 同时命中 Bearer 与 authorization 两条规则，最终只剩 ***。
+  assert.match(out, /\*\*\*/);
+});
+
+test('lowercase VINs and dash-separated MACs are redacted to stable session hashes', () => {
+  const redactor = createRedactor('salt-a');
+  const lowerVin = VIN_A.toLowerCase();
+  const dashMac = MAC.replace(/:/g, '-');
+  const out = redactor.text(`vin=${lowerVin} mac=${dashMac}`);
+  assert.ok(!out.includes(lowerVin), out);
+  assert.ok(!out.includes(dashMac), out);
+  // 同一辆车 / 同一根 MAC 在同一次会话里必须映射成同一个短哈希，大小写与分隔符都不影响。
+  assert.match(out, new RegExp(`vin:${redactor.hash(VIN_A)}`));
+  assert.match(out, /mac:[0-9a-f]{8}/);
+  assert.equal(
+    redactor.text(`mac=${dashMac}`),
+    redactor.text(`mac=${MAC}`),
+    '连字符与冒号两种写法必须归一到同一个哈希',
+  );
+});
+
+test('BLE tx/rx frames keep only the direction and byte count', () => {
+  const redactor = createRedactor('salt-a');
+  const frame = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const out = redactor.text(`tx 16B ${frame} rx 17B ${frame}00`);
+  assert.ok(!out.includes(frame), out);
+  assert.match(out, /tx 16B \[redacted\]/);
+  assert.match(out, /rx 17B \[redacted\]/);
+});
+
+test('plates are limited to a province abbreviation, with spaces and lowercase tolerated', () => {
+  const redactor = createRedactor('salt-a');
+  for (const plate of ['粤B12345', '粤b12345', '沪 AD88888', '苏 e88888']) {
+    const out = redactor.text(`plate=${plate} done`);
+    assert.ok(!out.includes(plate), `${plate} 未被擦除：${out}`);
+  }
+  const out = redactor.text('车 粤B12345 已解锁');
+  assert.match(out, /车 粤\*\* 已解锁/);
+  assert.ok(!out.includes('B12345'));
+  // 不是车牌的中文句子不该被当成车牌吃掉。
+  assert.equal(redactor.text('已行驶 12345 公里'), '已行驶 12345 公里');
+});
+
+test('the fallback scrubber also erases the identity keys multi-car logs tend to include', () => {
+  const redactor = createRedactor('salt-a');
+  const cases: Array<[string, string]> = [
+    ['uid', String(UID)],
+    ['xp-uid', String(UID)],
+    ['userId', String(UID)],
+    ['mobile', MOBILE],
+    ['phone', MOBILE],
+    ['plateNo', PLATE],
+    ['keyMac', MAC],
+    ['bleMac', MAC],
+    ['xpSign', 'xp-sign-value-0102030405'],
+    ['signature', 'sig-abcdef0123456789'],
+    ['ticket', 'ticket-abcdef012345'],
+    ['camera_live_url', 'rtmp://live.xiaopeng.com/live/abcdef?token=deadbeef'],
+  ];
+  for (const [key, value] of cases) {
+    const out = redactor.text(`${key}=${value}`);
+    assert.ok(!out.includes(value), `${key} 的值仍原文：${out}`);
+    assert.match(out, new RegExp(`${key.replace(/[-_]/g, '[-_]')}=\\*\\*\\*`, 'i'));
+  }
+});
+
+test('field shape records names and types only', () => {
+  assert.equal(fieldShape('secret-value'), 'string(12)');
+  assert.equal(fieldShape(123), 'number');
+  assert.equal(fieldShape(true), 'boolean');
+  assert.equal(fieldShape(null), 'null');
+  assert.equal(fieldShape(undefined), 'undefined');
+  assert.equal(fieldShape({ a: 1, b: 2 }), 'object(2)');
+  assert.equal(fieldShape([1, 2, 3]), 'array(3)');
+  assert.equal(fieldShapes({ vin: VIN_A, n: 1 }), 'n:number,vin:string(17)');
+  assert.equal(fieldShapes(null), '-');
+});
+
+test('the fallback scrubber leaves field-shape summaries readable', () => {
+  const redactor = createRedactor('salt-a');
+  // `fields=` 是「字段名:形状」列表，它回答的是「服务端下发了哪些顶层字段」。
+  // 把它当「键=值」擦掉，排查面就消失了，而形状声明本身不含任何原文。
+  const shapes =
+    'fields=function:object(0),ownerInfo:object(2),permissions:object(1),' +
+    'plateNo:string(7),relationType:number,uid:number,vin:string(17)';
+  assert.equal(redactor.text(shapes), shapes);
+  // 但同一个键带上真实值时仍必须擦。
+  assert.ok(!redactor.text('plateNo=粤B12345').includes('B12345'));
+  assert.ok(!redactor.text(`uid=${UID}`).includes(String(UID)));
+  // 整行 myVehicles 诊断行经过双保险后，仍然看得出字段清单与两辆车。
+  const line = redactor.text(
+    vehicleListLogLine(redactor, [
+      { vin: VIN_A, plateNo: PLATE, vehicleTypeCode: 'DF', relationType: 1, ownerInfo: { uid: UID } },
+    ]),
+  );
+  assert.match(line, /myVehicles count=1/);
+  assert.match(line, /plateNo:string\(7\)/);
+  assert.match(line, new RegExp(`vin=${redactor.hash(VIN_A)}`));
+  assert.ok(!line.includes(VIN_A) && !line.includes(PLATE) && !line.includes(String(UID)));
+});
+
+test('diagnostic file header carries counts, type codes and the privacy note', () => {
+  const header = diagnosticFileHeader({
+    vehicleCount: 2,
+    typeCodes: ['DF', 'D55', 'DF'],
+  });
+  assert.match(header, /# vehicles: 2/);
+  assert.match(header, /# typeCodes: D55,DF/, '车型代码去重并排序');
+  assert.match(header, new RegExp(`# privacy: ${DIAGNOSTIC_PRIVACY_NOTE}`));
+  assert.ok(!header.includes(VIN_A) && !header.includes(PLATE));
+  // 导出时刻 / App 版本只由原生侧输出，JS 段重复输出会让文件头出现两组同名行。
+  assert.ok(!header.includes('# exported:'), header);
+  assert.ok(!header.includes('# app:'), header);
+  assert.match(diagnosticFileHeader({}), /# vehicles: unknown/);
+});

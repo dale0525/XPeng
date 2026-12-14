@@ -1,0 +1,62 @@
+/**
+ * 本地存储键名集中定义（零依赖：可被 Node 单测直接 import）。
+ *
+ * 全部走一个 SharedPreferences（"xpeng"），键名写错在两侧都只会静默读到 null，
+ * 所以一条键只有一处定义，`native.ts` 只做 re-export。
+ *
+ * 多车相关的两类键：
+ *
+ * 1. `vehicle.selectedVin.<uid>`：按**账号**隔离的当前活跃车。切号绝不能沿用上一个人
+ *    选的车（哪怕 vin 恰好相同也不该共用存储：那是两个账号的数据）；
+ * 2. `ui.proximity*.<vin>`：靠近判距的开关/标定/例外名单按**车**分桶。同一个人有两辆
+ *    车时，A 车的标定值套到 B 车上就是永远不解锁或提前解锁。
+ */
+
+export const StorageKey = {
+  session: 'session.v1',
+  deviceId: 'device.id',
+  lastRefresh: 'session.lastRefresh',
+  theme: 'ui.theme',
+  quickCommands: 'ui.quickCommands',
+  /**
+   * 旧版全局键（单车时代）。**只用于迁移**：读到值就写进当前车的分桶再删除，
+   * 保证老用户升级后标定与开关不丢，同时第二辆车不会继承第一辆的值。
+   */
+  proximity: 'ui.proximityAutoUnlock',
+  proximityCalibration: 'ui.proximityCalibration',
+  proximitySuppression: 'ui.proximitySuppression',
+  /** 详细日志开关：打开后每轮 RSSI 与状态切换都落盘，便于排查判距问题。 */
+  proximityVerboseLog: 'ui.proximityVerboseLog',
+  /** 2x4 组件读的电量/续航快照，键名与原生 `WidgetSnapshot.KEY_SNAPSHOT` 一致。 */
+  widgetSnapshot: 'widget.snapshot',
+  /** 按账号保存的当前活跃车 vin 的前缀；完整键见 `selectedVinKey`。 */
+  selectedVin: 'vehicle.selectedVin',
+} as const;
+
+/** 靠近判距里按车分桶的三类配置。 */
+export type ProximityPrefKind = 'autoUnlock' | 'calibration' | 'suppression';
+
+/** 三类配置对应的旧全局键（迁移来源）。 */
+export const PROXIMITY_LEGACY_KEY: Record<ProximityPrefKind, string> = {
+  autoUnlock: StorageKey.proximity,
+  calibration: StorageKey.proximityCalibration,
+  suppression: StorageKey.proximitySuppression,
+};
+
+/** 按账号隔离的选中 vin 键；uid 为数字或字符串都能生成同一个键。 */
+export function selectedVinKey(uid: string | number): string {
+  const id = typeof uid === 'number' ? String(uid) : uid.trim();
+  return `${StorageKey.selectedVin}.${id}`;
+}
+
+/**
+ * 按车分桶的配置键。
+ *
+ * vin 为空（还没拿到车辆）时退回旧全局键：此时写分桶等于给「不知道哪辆车」建桶，
+ * 冷启动早于车辆列表的读取也就没有可继承的对象。
+ */
+export function proximityPrefKey(kind: ProximityPrefKind, vin: string | null | undefined): string {
+  const base = PROXIMITY_LEGACY_KEY[kind];
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  诊断日志分享用的 FileProvider 路径：只暴露 cacheDir/logs 一个目录。
+
+  为什么单独一个 provider（不复用 updates）：updates 那一份暴露的是下载的 APK，
+  给它加日志目录等于顺带把另一类文件也授予出去。分享日志只授权 cacheDir/logs 下
+  那一个文件，且是 `FLAG_GRANT_READ_URI_PERMISSION` 的一次性读权限。
+-->
+<paths>
+    <cache-path name="diag" path="logs/" />
+</paths>

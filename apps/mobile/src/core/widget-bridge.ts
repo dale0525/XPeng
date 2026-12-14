@@ -15,7 +15,7 @@
  * 车辆读数，覆盖会把对方刚写的那几个字段清掉。
  */
 import { carLink, type LinkState } from './car';
-import { native, StorageKey, xpLog } from './native';
+import { native, readSelectedVin, StorageKey, xpLog } from './native';
 import { sessionStore } from './session';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
@@ -24,6 +24,7 @@ import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
 import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import { bleLink } from './ble';
 import { CUSTOM_COMMAND_IDS, type CustomCommandId } from './quick-commands';
+import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
 
 /** 组件上能触发的动作：主 App 的 14 项快捷指令 + 手动刷新。 */
@@ -291,6 +292,10 @@ async function readStatusQuietly(): Promise<VehicleStatus | null> {
  * 组件任务里没有界面持有的车辆对象，需要自己拉一次；同一账号、同一进程内只拉一次。
  *
  * 缓存必须带 uid：切号后旧账号的车还留着的话，组件上的点击会把指令发给上一个人的车。
+ *
+ * 选中哪一辆必须与 App 同源：读 `vehicle.selectedVin.<uid>` 再回退列表第一辆。
+ * 组件读 `vehicles[0]` 会让「用户已经在 App 里切到 B 车」这件事在桌面上失效——
+ * 点一下键帽，指令发给了 A 车。
  */
 let cachedVehicle: Vehicle | null = null;
 let cachedVehicleUid: number | null = null;
@@ -304,13 +309,53 @@ async function ensureVehicle(): Promise<Vehicle | null> {
     const after = sessionStore.current;
     // 请求期间可能已登出或切号：旧请求不得写进新账号的缓存。
     if (after.kind !== 'active' || after.session.uid !== uid) return null;
-    cachedVehicle = data?.vehicles?.[0] ?? null;
+    const preferred = await readSelectedVin(uid);
+    if (sessionStore.current.kind !== 'active') return null;
+    cachedVehicle = selectVehicle(data?.vehicles, preferred);
     cachedVehicleUid = uid;
     return cachedVehicle;
   } catch (e) {
     xpLog('widget', `load vehicles failed: ${errText(e)}`, 'w');
     return null;
   }
+}
+
+/** 切车/切号后清掉组件侧的车辆缓存，下一次组件点击会重新拉列表并按持久化 vin 选车。 */
+export function invalidateVehicleCache(): void {
+  cachedVehicle = null;
+  cachedVehicleUid = null;
+}
+
+/**
+ * 切车后立刻重置组件快照：旧车的电量/锁态/反馈不能留在桌面上。
+ *
+ * 组件读的是同一份 `widget.snapshot`，所以只清读数会让它显示「—」（正确）；留着旧读数
+ * 才是灾难——用户看着 A 车的 80% 电量去开 B 车。旧车的在途态与反馈也必须一起清：
+ * 否则新车上桌的第一眼会是「正在解锁…」或「失败：未获取到锁状态」（那是上一辆车的
+ * 操作结果，与当前车毫无关系）。新车读数到达后由 `publishStatus` 自动补全。
+ */
+export async function publishVehicleSwitch(vehicle: Vehicle): Promise<void> {
+  await writeSnapshot({
+    soc: null,
+    rangeKm: null,
+    updatedAt: 0,
+    isCharging: false,
+    chargeRemainMin: null,
+    lockState: -1,
+    fiveDoorClosed: -1,
+    acOn: -1,
+    innerTemp: null,
+    targetTemp: null,
+    vehicleTypeCode: vehicle.vehicleTypeCode || null,
+    // 上一辆车的在途动作与执行结果全部作废（不含当前车）。
+    pendingAction: null,
+    feedbackAction: null,
+    feedbackTone: null,
+    feedbackText: null,
+    feedbackUpdatedAt: 0,
+    ...connectionPatch(),
+  });
+  xpLog('widget', `vehicle switched, snapshot reset type=${vehicle.vehicleTypeCode || '-'}`);
 }
 
 /**
@@ -524,6 +569,23 @@ export async function publishWidgetSnapshot(status: VehicleStatus | null): Promi
  * SharedPreferences 并广播重画是白烧电。
  */
 let lastConnection: { online: boolean; bleConnected: boolean } | null = null;
+
+/**
+ * 当前连接态快照字段；同时刷新「上次写过什么」的缓存。
+ *
+ * 单独拎出来是因为**所有**连写快照的路径都必须同步这份缓存：只由
+ * `publishConnectionState` 维护的话，`publishVehicleSwitch` 写完的 online/bleConnected
+ * 就不在缓存里，下一次 `publishConnectionState` 会以为「值没变」而直接返回，组件于是
+ * 一直停在切车那一刻的连接态。
+ */
+function connectionPatch(): { online: boolean; bleConnected: boolean } {
+  lastConnection = {
+    online: carLink.linkState === 'online',
+    bleConnected: bleLink.uiState.connected,
+  };
+  return lastConnection;
+}
+
 export async function publishConnectionState(): Promise<void> {
   const next = {
     online: carLink.linkState === 'online',

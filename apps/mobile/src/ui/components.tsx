@@ -45,11 +45,19 @@ export function TopBar({
   online,
   bluetoothState,
   onRefresh,
+  onPressVehicle,
 }: {
   vehicleLabel: string;
   online: boolean;
   bluetoothState: BluetoothState;
   onRefresh: () => void | Promise<void>;
+  /**
+   * 多车账号的切车入口；单车账号传 null，顶栏保持原来的纯文本样式且不可点。
+   *
+   * 入口不能“一直显形但不可点”：单车用户看到可点的车辆标题、点了没反应，比没有入口
+   * 更让人困惑。所以由 App 按车辆数决定传不传。
+   */
+  onPressVehicle?: (() => void) | null;
 }) {
   const palette = usePalette();
   const [refreshing, setRefreshing] = useState(false);
@@ -69,12 +77,28 @@ export function TopBar({
     <View className="w-full flex-row items-center justify-between px-4 py-3 border-b border-hairline bg-background">
       <View className="flex-row items-center gap-2 flex-shrink">
         <Text className="text-[20px] font-icon text-on-surface">{Icon.directions_car}</Text>
-        <Text
-          className="text-[13px] font-label font-bold text-on-surface tracking-wider flex-shrink"
-          numberOfLines={1}
-          ellipsizeMode="tail">
-          {vehicleLabel}
-        </Text>
+        {onPressVehicle ? (
+          <Pressable
+            onPress={onPressVehicle}
+            accessibilityRole="button"
+            accessibilityLabel="切换车辆"
+            className="flex-row items-center gap-0.5 flex-shrink min-h-[44px] active:translate-y-[1px]">
+            <Text
+              className="text-[13px] font-label font-bold text-on-surface tracking-wider flex-shrink"
+              numberOfLines={1}
+              ellipsizeMode="tail">
+              {vehicleLabel}
+            </Text>
+            <Text className="text-[15px] font-icon text-on-surface-variant">{Icon.expand_more}</Text>
+          </Pressable>
+        ) : (
+          <Text
+            className="text-[13px] font-label font-bold text-on-surface tracking-wider flex-shrink"
+            numberOfLines={1}
+            ellipsizeMode="tail">
+            {vehicleLabel}
+          </Text>
+        )}
       </View>
       <View className="flex-row items-center gap-3">
         <View className="flex-row items-center gap-1.5">
@@ -307,18 +331,23 @@ export function HardwareSwitch({
   value,
   onChange,
   accessibilityLabel,
+  disabled = false,
 }: {
   value: boolean;
   onChange: (next: boolean) => void;
   accessibilityLabel?: string;
+  /** 置灰不可拖动：例如车型不支持这个开关时，拨开也没效果。 */
+  disabled?: boolean;
 }) {
   const palette = usePalette();
   return (
     <Pressable
       onPress={() => onChange(!value)}
+      disabled={disabled}
       accessibilityRole="switch"
-      accessibilityState={{ checked: value }}
+      accessibilityState={{ checked: value, disabled }}
       accessibilityLabel={accessibilityLabel}
+      style={disabled ? { opacity: 0.4 } : undefined}
       className="min-h-[44px] justify-center pl-2">
       <View
         className="w-12 h-6 border border-ink p-0.5 flex-row items-center"

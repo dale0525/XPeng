@@ -20,7 +20,17 @@ import {
   nextMqttReconnectDelay,
 } from '@xpeng/protocol/src/mqtt-reconnect';
 import { onMqttDisconnect, onMqttMessage, onMqttReconnectDue, onNetworkChange, native, xpLog } from './native';
+import {
+  beginGeneration,
+  createVehicleRuntime,
+  isStale,
+  resetForDisconnect,
+  resetForSwitch,
+} from '@xpeng/protocol/src/vehicle-runtime';
 import { sessionStore } from './session';
+import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
+import { downlinkLogLine } from '@xpeng/protocol/src/diagnostic-log';
+import { diagLog, redactor } from './diag';
 
 const CONNECTION_ID = 'car';
 
@@ -49,17 +59,15 @@ class CarLink {
   private pending = new Map<string, (r: CommandResult) => boolean>();
   private unsubs: Array<() => void> = [];
   private account: MqttAccount | null = null;
-  private lastStatus: VehicleStatus | null = null;
   private statusListeners = new Set<(s: VehicleStatus) => void>();
-  private vin = '';
-  private uid = '';
-  private rtt: number | null = null;
-  /** 最近一次发出 st=19 查询的时刻；主动推送也可能先于回执到达，用它兜住延迟显示。 */
-  private statusQueryAt: number | null = null;
-  /** 回执到达后到此刻为止的推送视为过期快照，不回写界面（见 acceptPush）。 */
-  private ignorePushesUntil = 0;
-  /** 已采纳过的推送 `msg_id`。旧报文会被重放第二次，同一个 msg_id 不该再回写。 */
-  private readonly seenPushIds = new Set<string>();
+  /**
+   * 「当前这辆车」的全部运行时状态（vin/uid/最后状态/推送去重/延迟/代次）。
+   *
+   * 集中成一个对象而不是散成字段：切车与断开只需要调一次 `resetForSwitch` /
+   * `resetForDisconnect`，漏清某一项的可能性就从「靠人记住」变成「不存在」。
+   * 规则与清理结果在 `@xpeng/protocol/src/vehicle-runtime`（纯函数、有单测）。
+   */
+  private readonly runtime = createVehicleRuntime();
   /** 自动重连到期时刻（ms）；用于防止断线退避把更早的切网重连推迟。 */
   private reconnectDueAt = 0;
   /** 连续断线重连次数（0 起始）；连上或切网时清零。 */
@@ -70,16 +78,15 @@ class CarLink {
   private pendingNetworkReconnect = false;
   /** 原生默认网络变化监听的退订句柄；仅在显式 disconnect 时撤掉。 */
   private netUnsub: (() => void) | null = null;
-
   constructor() {
     // 原生退避计时器到点 → 触发重连。放构造器（而非 connect 内）注册，保证只注册一次，
     // 不会随每次重连重复叠加。计时全部在原生侧，后台不再依赖会被冻结的 JS 定时器。
     onMqttReconnectDue((e) => {
       if (e.id !== CONNECTION_ID) return;
       this.reconnectDueAt = 0;
-      if (!this.vin || sessionStore.current.kind !== 'active') return;
+      if (!this.runtime.vin || sessionStore.current.kind !== 'active') return;
       if (this.state === 'connecting') return;
-      void this.connect(this.vin, Number(this.uid));
+      void this.connect(this.runtime.vin, Number(this.runtime.uid));
     });
   }
 
@@ -88,12 +95,12 @@ class CarLink {
   }
 
   get status(): VehicleStatus | null {
-    return this.lastStatus;
+    return this.runtime.lastStatus;
   }
 
   /** 最近一次读状态的往返耗时（毫秒）。 */
   get latencyMs(): number | null {
-    return this.rtt;
+    return this.runtime.rtt;
   }
 
   /** MQTT 凭据到期时间（毫秒时间戳）；未连过则为 null。 */
@@ -109,7 +116,7 @@ class CarLink {
 
   subscribeStatus(fn: (s: VehicleStatus) => void): () => void {
     this.statusListeners.add(fn);
-    if (this.lastStatus) fn(this.lastStatus);
+    if (this.runtime.lastStatus) fn(this.runtime.lastStatus);
     return () => this.statusListeners.delete(fn);
   }
 
@@ -130,7 +137,7 @@ class CarLink {
     this.netUnsub = onNetworkChange((e) => {
       this.networkAvailable = e.available;
       const decision = decideNetworkChangeAction({
-        hasSession: Boolean(this.vin) && sessionStore.current.kind === 'active',
+        hasSession: Boolean(this.runtime.vin) && sessionStore.current.kind === 'active',
         state: this.state,
         available: e.available,
         switched: e.switched,
@@ -155,7 +162,7 @@ class CarLink {
   }
 
   private scheduleReconnect(delayMs: number, trigger: string) {
-    if (!this.vin || sessionStore.current.kind !== 'active') return;
+    if (!this.runtime.vin || sessionStore.current.kind !== 'active') return;
     const dueAt = Date.now() + delayMs;
     // 已有更早的重连在排队（例如切网 500 ms 防抖）时，不要被较长的断线退避往后推。
     if (this.reconnectDueAt !== 0 && this.reconnectDueAt <= dueAt) return;
@@ -175,7 +182,7 @@ class CarLink {
       xpLog('mqtt', `skip backoff reconnect (${trigger}): network unavailable`);
       return;
     }
-    if (!this.vin || sessionStore.current.kind !== 'active') return;
+    if (!this.runtime.vin || sessionStore.current.kind !== 'active') return;
     const delayMs = nextMqttReconnectDelay(this.reconnectAttempt);
     this.reconnectAttempt += 1;
     this.scheduleReconnect(delayMs, `${trigger}#${this.reconnectAttempt}`);
@@ -188,18 +195,22 @@ class CarLink {
   }
 
   /** 取凭据 → 连 broker → 订阅。凭据每次签发都会作废旧凭据，所以每次连接都重取。 */
-  async connect(vin: string, uid: number): Promise<void> {
-    if (this.state === 'connecting') return;
+  async connect(vin: string, uid: number, opts: { force?: boolean } = {}): Promise<void> {
+    if (this.state === 'connecting' && !opts.force) return;
     this.clearReconnectTimer();
     this.pendingNetworkReconnect = false;
-    this.vin = vin;
-    this.uid = String(uid);
+    this.runtime.vin = vin;
+    this.runtime.uid = String(uid);
+    const gen = beginGeneration(this.runtime);
     this.ensureNetworkListener();
     // 续期成功或切网重连时 App 会从 online 态重跑连接：必须先断干净旧 socket 再重取，
     // 否则旧凭据/旧接口的读取循环还会留着。注意这里不清空 vin 与网络监听。
     if (this.state === 'online') {
       xpLog('mqtt', 'reconnect: disconnect previous socket first');
       await this.closeSocket();
+      // 关旧 socket 期间可能已经切车（switchVehicle 会自己建新链）：这一次连接属于上一辆车，
+      // 继续往下走会把新车的 runtime 覆盖成旧车，并把旧凭据插回新链路。
+      if (gen !== this.runtime.generation) return;
     }
     this.setState('connecting');
     // 每次重连都会重新注册两个原生监听；不先撤掉旧的，回前台重连几次后同一条
@@ -211,19 +222,25 @@ class CarLink {
         '/biz/v5/mqtt/createMqttAccount/app',
         {},
       );
+      // 取凭据期间可能已经切车/登出：这一次连接的凭据属于上一辆车，丢掉。
+      if (gen !== this.runtime.generation) return;
       this.account = account;
       const [host, portText] = account.serverSsl.split(':');
       const topics: Record<string, string> = {};
-      downlinkTopics(this.uid, account.clientId.split(':').pop() ?? '').forEach((t, i) => {
+      downlinkTopics(this.runtime.uid, account.clientId.split(':').pop() ?? '').forEach((t, i) => {
         topics[String(i)] = t;
       });
 
       this.unsubs.push(
         onMqttMessage((e) => {
+          if (gen !== this.runtime.generation) return;
           if (e.id === CONNECTION_ID) this.handleDownlink(e.topic, e.payload);
         }),
         onMqttDisconnect((e) => {
           if (e.id !== CONNECTION_ID) return;
+          // 旧代次的断线通知不能改新车状态：切车时 closeSocket 关掉旧链路同样会回一条
+          // disconnect，照单处理会把刚进入 connecting 的新车直接刷成 offline 并排一次无意义的退避。
+          if (gen !== this.runtime.generation) return;
           this.setState('offline', e.reason);
           this.failAllPending('连接断开');
           this.scheduleBackoffReconnect('disconnect');
@@ -239,6 +256,14 @@ class CarLink {
         account.password,
         topics,
       );
+      if (gen !== this.runtime.generation) {
+        // 握手期间已切车：这次连接的凭据与 socket 都作废，什么也不要写。
+        //
+        // 注意**不要**在这里调 mqttDisconnect：CONNECTION_ID 是共享的，新连接
+        // 可能已经用同一个 id 建好了，这一刀会关掉新连接（原生侧 mqttConnect 自己会
+        // `clients.remove(id)?.disconnect()` 清掉旧 client）。
+        return;
+      }
       if (rc !== 0) {
         xpLog('mqtt', `connect refused rc=${rc}`, 'w');
         this.setState('offline', `broker 拒绝连接（返回码 ${rc}）`);
@@ -257,6 +282,7 @@ class CarLink {
         // 首次读状态失败不阻断连接；用户可手动刷新
       });
     } catch (e) {
+      if (gen !== this.runtime.generation) return;
       this.setState('offline', e instanceof Error ? e.message : String(e));
       this.finishConnectWithRetry('connect-error');
     }
@@ -276,11 +302,49 @@ class CarLink {
     this.clearReconnectTimer();
     this.pendingNetworkReconnect = false;
     this.reconnectAttempt = 0;
-    this.vin = '';
+    // 代次递增并清空 vin/uid/状态在同一个纯函数里完成：递增之后，任何在途回调都不再
+    // 可能写进已清空的状态。
+    resetForDisconnect(this.runtime);
+    this.failAllPending('连接已断开');
     this.netUnsub?.();
     this.netUnsub = null;
     await this.closeSocket();
     this.setState('idle');
+  }
+
+  /**
+   * 切车：把「这辆车」的全部运行时状态清干净，再按新车重建连接。
+   *
+   * 为什么不能只改 `vin` 就复用旧连接：
+   * - **状态会串**：`lastStatus` 是增量合并的，旧车的锁态/电量会留在界面与组件快照里；
+   * - **回执会串**：`pending` 里旧车的在途请求会被新车回执命中（同一账号、同一
+   *   broker，`msg_ref` 不看 vin），把 A 车的回执当成 B 车的结果；
+   * - **过期推送会串**：`seenPushIds`、`ignorePushesUntil`、`statusQueryAt` 都是按车
+   *   语义的，不清理会让新车的真实变化被当成「过期推送」丢掉。
+   *
+   * 顺序：递增代次 → 清运行时 → 请 UI 进入连接中 → 关旧 socket → 连新车。代次在
+   * 最前面：代次一变，旧连接任何 await 落地时都会被丢弃。
+   */
+  async switchVehicle(nextVin: string, uid: number): Promise<void> {
+    const target = nextVin.trim();
+    if (!target) return;
+    // 上一辆车排着的重连不能再落地：它会在新车刚建链时把旧 vin/旧凭据的 connect 插进来
+    // （`reconnectDueAt` 不清就是一颗定时炸弹）。计数器一并复位，否则新车接手的是旧车的
+    // 退避档位，第一次断线就要等 30 秒。
+    this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
+    this.pendingNetworkReconnect = false;
+    // 一次调用清完全部按车状态并取到新代次（见 vehicle-runtime 的 resetForSwitch）。
+    const gen = resetForSwitch(this.runtime, target, String(uid));
+    // `pending` 里的等待者必须**结束**而不是丢弃：调用方（车控按钮、组件任务）正
+    // await 着它，静默丢弃会让按钮永远停在「下发中」。
+    this.failAllPending('已切换车辆');
+    // UI 立刻离开「在线」：否则切车后的第一秒仍显示旧车的在线点，且 send 会往旧链路上发。
+    this.setState('connecting');
+    await this.closeSocket();
+    if (isStale(this.runtime, gen)) return;
+    xpLog('mqtt', `switch vehicle generation=${gen}`);
+    await this.connect(target, uid, { force: true });
   }
 
   /**
@@ -291,7 +355,7 @@ class CarLink {
    * 2. 即使连接没断，界面上的车况也可能是进后台前的旧值，补读一次确保界面最新。
    */
   async resume(): Promise<void> {
-    if (!this.vin || sessionStore.current.kind !== 'active') return;
+    if (!this.runtime.vin || sessionStore.current.kind !== 'active') return;
     if (this.state === 'online') {
       await this.readStatus().catch(() => {});
       return;
@@ -300,7 +364,7 @@ class CarLink {
     this.clearReconnectTimer();
     this.reconnectAttempt = 0;
     xpLog('mqtt', `resume, previous=${this.state}`);
-    await this.connect(this.vin, Number(this.uid));
+    await this.connect(this.runtime.vin, Number(this.runtime.uid));
   }
 
   /** 下发一条指令并等待回执。默认 20 s 超时（实测车端回执 3–12 s）。 */
@@ -308,15 +372,17 @@ class CarLink {
     if (this.state !== 'online') {
       return { msgId: '', ok: false, error: '连接未就绪' };
     }
+    const gen = this.runtime.generation;
+    const vin = this.runtime.vin;
     const { payload, msgId } = buildCarMessage(
-      this.uid,
-      this.vin,
+      this.runtime.uid,
+      vin,
       def.serviceType,
       def.msgContent,
     );
     const waiter = new Promise<CommandResult>((resolve) => {
       this.pending.set(msgId, (r) => {
-        resolve(r);
+        resolve(gen === this.runtime.generation ? r : { msgId, ok: false, error: '车辆已切换' });
         return true;
       });
       setTimeout(() => {
@@ -326,7 +392,7 @@ class CarLink {
       }, timeoutMs);
     });
     try {
-      await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.uid), payload);
+      await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.runtime.uid), payload);
     } catch (e) {
       this.pending.delete(msgId);
       return { msgId, ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -337,14 +403,20 @@ class CarLink {
   /** 读全车状态（只读通道 service_type:19 / cmd_type:2）。 */
   async readStatus(timeoutMs = 15_000): Promise<VehicleStatus | null> {
     if (this.state !== 'online') return null;
+    const gen = this.runtime.generation;
     const { payload, msgId } = buildCarMessage(
-      this.uid,
-      this.vin,
+      this.runtime.uid,
+      this.runtime.vin,
       READ_STATUS.serviceType,
       READ_STATUS.msgContent,
     );
     const got = new Promise<VehicleStatus | null>((resolve) => {
       this.pending.set(msgId, (r) => {
+        // 切车后旧请求的回执一律作废：它读的是上一辆车。
+        if (gen !== this.runtime.generation) {
+          resolve(null);
+          return true;
+        }
         // 无 `instant` 只是查询被受理的确认帧，不是结果：不终结，继续等第二段。
         // 2026-11-30 实测：若在此判 null 并删条目，随后 0.17–0.42 s 到达的完整快照
         // 就配不上了，续期每 30 s 必失败一次（全天 1117 次）。
@@ -364,22 +436,62 @@ class CarLink {
       }, timeoutMs);
     });
     const t0 = Date.now();
-    this.statusQueryAt = t0;
-    await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.uid), payload);
+    this.runtime.statusQueryAt = t0;
+    try {
+      await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.runtime.uid), payload);
+    } catch (error) {
+      // 发布失败必须立刻删掉等待条目：留着它既不会被回执命中（没发出去），也拿不到超时
+      // 回调的删除（timer 仍会跑，但 `pending.delete` 返回 false 时 resolve 永远不会发生），
+      // 而 Map 条目会一直留到进程退出。
+      this.pending.delete(msgId);
+      xpLog(
+        'mqtt',
+        `readStatus publish failed: ${error instanceof Error ? error.message : String(error)}`,
+        'w',
+      );
+      return null;
+    }
     const status = await got;
-    // 只有真的拿到回执才算往返：超时时记 null，不要用超时值污染延迟显示
-    if (status) this.rtt = Date.now() - t0;
-    return status;
+    // 只有真的拿到回执、且这次查询没被切车作废才算往返：否则 null / 超时值会污染延迟显示。
+    if (status && gen === this.runtime.generation) this.runtime.rtt = Date.now() - t0;
+    return gen === this.runtime.generation ? status : null;
   }
 
-  private handleDownlink(_topic: string, payload: string) {
-    let msg: DownlinkMessage;
+  private handleDownlink(topic: string, payload: string) {
+    let msg: DownlinkMessage | null;
     try {
       msg = JSON.parse(payload);
     } catch {
       return;
     }
+    // broker 上任何东西都可能进来（例如别处发的 `null`）。非对象报文没有 vin 也没有
+    // msg_content，后面每个 `.` 取值都是空指针——先挡掉，别让一条脏报文打断整条链路。
+    if (!msg || typeof msg !== 'object') return;
     const content = msg.msg_content as Record<string, any> | undefined;
+
+    // 多车串车的第一道闸门：先看 vin，再决定要不要碰状态。
+    //
+    // 订阅主题是按**账号**的（`Xmart/Msg/User/<uid>`），账号下两辆车的回执与主动推送
+    // 走同一批主题。只按 `msg_ref` 配对、按内容合并，会把另一辆车的增量状态写进当前
+    // 车的界面（用户看到 B 车窗户开着，操作的却是 A 车）。这里逐条判定并留痕：
+    // 「为什么没更新」必须能在日志里查到，否则只剩猜。
+    const vinDecision = decideDownlinkVin(msg?.vin, this.runtime.vin);
+    diagLog(
+      downlinkLogLine(redactor, {
+        topic,
+        serviceType: msg?.service_type,
+        msgType: msg?.msg_type,
+        msgVin: msg?.vin,
+        currentVin: this.runtime.vin,
+        accepted: vinDecision.accept,
+        matchedCurrent: vinDecision.matchedCurrent,
+        hasVin: vinDecision.hasVin,
+      }),
+    );
+    if (!vinDecision.accept) {
+      // 异车消息：不合并进 lastStatus、不通知 statusListeners、不刷新组件快照。
+      return;
+    }
 
     // 车辆会主动推 st=19 状态（命令回执，以及定时推送）。
     // 这些推送的 msg_ref 不一定等于我们发出的 msg_id，但内容正是界面要的数据，
@@ -398,19 +510,19 @@ class CarLink {
       isReply: resolve !== undefined,
       msgId: msg.msg_id,
       now: Date.now(),
-      ignoreUntil: this.ignorePushesUntil,
-      seen: this.seenPushIds,
+      ignoreUntil: this.runtime.ignorePushesUntil,
+      seen: this.runtime.seenPushIds,
     });
 
     if (content?.instant && accepted) {
       // 首读状态经常是「推送先到、回执后到」，此时配对不到 msg_id，量不到往返。
       // 用发出查询的时刻兜底，保证设置页的延迟不是恒为「—」。
-      if (this.statusQueryAt !== null) {
-        this.rtt = Date.now() - this.statusQueryAt;
-        this.statusQueryAt = null;
+      if (this.runtime.statusQueryAt !== null) {
+        this.runtime.rtt = Date.now() - this.runtime.statusQueryAt;
+        this.runtime.statusQueryAt = null;
       }
-      const status = mergeStatus(this.lastStatus, content as VehicleStatus);
-      this.lastStatus = status;
+      const status = mergeStatus(this.runtime.lastStatus, content as VehicleStatus);
+      this.runtime.lastStatus = status;
       for (const fn of this.statusListeners) fn(status);
     }
 
@@ -419,7 +531,7 @@ class CarLink {
     // 本次查询的回执是权威快照：开一个短窗口挡掉紧跟着到达的过期推送。
     // 实测迟到的旧快照在回执后 3.19 s 到达，窗口取 6 s 留余量：这期间不采纳非回执推送，
     // 界面停在刚查到的权威值上。真正的变化车端会在 6 s 后再推，不会丢。
-    if (content?.instant) this.ignorePushesUntil = Date.now() + IPUSH_WINDOW_MS;
+    if (content?.instant) this.runtime.ignorePushesUntil = Date.now() + IPUSH_WINDOW_MS;
     // 由回调决定是否终结：st=19 的确认帧（无 instant）不终结，等同一 msg_ref 的完整快照。
     const done = resolve({
       msgId: msg.msg_ref,
@@ -431,10 +543,10 @@ class CarLink {
   }
 
   private failAllPending(reason: string) {
-    for (const [id, resolve] of this.pending) {
+    for (const resolve of Array.from(this.pending.values())) {
       resolve({ msgId: '', ok: false, error: reason });
-      this.pending.delete(id);
     }
+    this.pending.clear();
   }
 }
 

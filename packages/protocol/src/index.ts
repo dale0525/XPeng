@@ -8,6 +8,10 @@ export * from './api.ts';
 export * from './session.ts';
 export * from './vehicles.ts';
 export * from './vehicle-model.ts';
+export * from './vehicle-selection.ts';
+export * from './downlink-filter.ts';
+export * from './vehicle-runtime.ts';
+export * from './diagnostic-log.ts';
 export * from './commands.ts';
 export * from './mqtt.ts';
 

@@ -1,0 +1,88 @@
+/**
+ * 「当前这辆车」的 MQTT 运行时状态：纯数据 + 纯函数，切车/重连时唯一的一处清理入口。
+ *
+ * 这些字段每一条都是**按车**语义的，混用就会串车：
+ *
+ * - `lastStatus`：增量合并的基准。留着上一辆车的状态，新车的推送只带某个子域时，
+ *   其余子域仍是旧车的（界面显示 B 车电量、确是 A 车的数值）；
+ * - `seenPushIds` / `ignorePushesUntil` / `statusQueryAt`：按 msg_id 与时刻做去重与
+ *   过期判定，车一换这些 id 与时刻就失去意义；
+ * - `rtt`：上一辆车的往返延迟，显示在新车上纯属误导；
+ * - `generation`：异步回调的作废令牌。任何跨 await 的回调落地前都要比它，
+ *   否则旧车连接迟到的回执会写进新车的状态。
+ *
+ * 放在独立模块里（而不是 `car.ts` 内部字段）是为了让「切车到底清了什么」可以被
+ * Node 单测直接断言——`car.ts` 依赖 react-native，在测试里根本加载不了。
+ */
+import type { VehicleStatus } from './vehicles.ts';
+
+export interface VehicleRuntime {
+  /** 连接/切车代次；每次 begin / 切车 / 断开都递增。 */
+  generation: number;
+  /** 当前活跃车 vin；空串表示没有活动车。 */
+  vin: string;
+  /** 当前账号 uid（字符串，与 MQTT 主题一致）。 */
+  uid: string;
+  lastStatus: VehicleStatus | null;
+  /** 已采纳过的推送 msg_id，旧报文重放时用来去重。 */
+  seenPushIds: Set<string>;
+  /** 回执之后的过期推送窗口截止时刻（ms）。 */
+  ignorePushesUntil: number;
+  /** 最近一次发出 st=19 查询的时刻（ms）。 */
+  statusQueryAt: number | null;
+  /** 最近一次读状态的往返耗时（ms）。 */
+  rtt: number | null;
+}
+
+export function createVehicleRuntime(): VehicleRuntime {
+  return {
+    generation: 0,
+    vin: '',
+    uid: '',
+    lastStatus: null,
+    seenPushIds: new Set<string>(),
+    ignorePushesUntil: 0,
+    statusQueryAt: null,
+    rtt: null,
+  };
+}
+
+/** 进入一次新的连接/切车：先递增代次，再返回本次的代次令牌。 */
+export function beginGeneration(runtime: VehicleRuntime): number {
+  runtime.generation += 1;
+  return runtime.generation;
+}
+
+/** 回调落地前自检：令牌不是当前代次即说明这次连接已作废。 */
+export function isStale(runtime: VehicleRuntime, generation: number): boolean {
+  return runtime.generation !== generation;
+}
+
+/**
+ * 切车清理：把全部按车状态清零，并递增代次作废旧回调。
+ *
+ * 不清 `pending`（在途请求的回调在 `car.ts` 里，需要逐个结束而不是丢弃）；
+ * 这里返回新代次，调用方用它给后续异步操作打令牌。
+ */
+export function resetForSwitch(runtime: VehicleRuntime, nextVin: string, nextUid: string): number {
+  runtime.vin = nextVin.trim();
+  runtime.uid = String(nextUid);
+  runtime.lastStatus = null;
+  runtime.seenPushIds.clear();
+  runtime.ignorePushesUntil = 0;
+  runtime.statusQueryAt = null;
+  runtime.rtt = null;
+  return beginGeneration(runtime);
+}
+
+/** 断开清理：vin/uid 一并清空，避免断线期间的任何报文被当成当前车。 */
+export function resetForDisconnect(runtime: VehicleRuntime): number {
+  runtime.vin = '';
+  runtime.uid = '';
+  runtime.lastStatus = null;
+  runtime.seenPushIds.clear();
+  runtime.ignorePushesUntil = 0;
+  runtime.statusQueryAt = null;
+  runtime.rtt = null;
+  return beginGeneration(runtime);
+}
