@@ -18,7 +18,7 @@ import {
   publishVehicleSwitch,
   publishWidgetSnapshot,
 } from './src/core/widget-bridge';
-import { bleLink } from './src/core/ble';
+import { bleLink, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater } from './src/core/update';
@@ -92,21 +92,27 @@ function Shell() {
   const [status, setStatus] = useState<VehicleStatus | null>(null);
   const [link, setLink] = useState<LinkState>('idle');
   const [latency, setLatency] = useState<number | null>(null);
-  const [bluetoothReady, setBluetoothReady] = useState(false);
   /**
-   * 真正有没有活动 GATT 链路。`bluetoothReady` 只表示数字钥匙材料已就绪
-   * （`phase === 'ready'`），链路本身并不存在——原生 `write` 在没有 GATT 时以
-   * `E_NOT_READY / BLE not subscribed` 拒绝（`XpengBleModule.kt` 的 write 判
-   * `gatt == null || writer == null`）。把 ready 当「已连接」显示，等于把
-   * 「按下去没有反应」这件事藏起来。
+   * 蓝牙真实阶段（`ble.ts` 的 `phase`）。
+   *
+   * 顶栏不能只拿到「ready / 非 ready」：`idle` / `ready` / `disconnected` 是没连上，
+   * `preparing` / `connecting` / `backoff` 是正在连，`error` 是故障——三者混成一个
+   * 「未连」就等于把蓝牙异常藏起来。
+   */
+  const [bluetoothPhase, setBluetoothPhase] = useState<BleV2UiState['phase']>('idle');
+  /**
+   * 真正有没有活动 GATT 链路。`phase === 'ready'` 只表示数字钥匙材料已就绪，
+   * 链路本身并不存在——原生 `write` 在没有 GATT 时以 `E_NOT_READY / BLE not
+   * subscribed` 拒绝（`XpengBleModule.kt` 的 write 判 `gatt == null || writer ==
+   * null`）。把 ready 当「已连接」显示，等于把「按下去没有反应」这件事藏起来。
    */
   const [bluetoothConnected, setBluetoothConnected] = useState(false);
   /**
    * 数字钥匙材料是否已取到（`contextState.kind === 'ready'`）。
    *
-   * 与 `bluetoothReady`（`phase === 'ready'`）不同：退避重连期间 phase 变成
-   * `backoff`，但材料仍在手、mac 也记着，靠近标定照样能跑。拿 phase 当判据会把
-   * 「人在车边刚被踢掉连接」这种最常见的情形误判成不可标定。
+   * 与 `bluetoothPhase === 'ready'` 不同：退避重连期间 phase 变成 `backoff`，但材料
+   * 仍在手、mac 也记着，靠近标定照样能跑。拿 phase 当判据会把「人在车边刚被踢掉
+   * 连接」这种最常见的情形误判成不可标定。
    */
   const [materialsReady, setMaterialsReady] = useState(false);
   const [quickCommands, setQuickCommands] = useState<readonly CustomCommandId[]>(DEFAULT_CUSTOM_COMMAND_IDS);
@@ -204,7 +210,7 @@ function Shell() {
       bleLink.setVerboseLog(on);
     }).catch(() => {});
     return bleLink.subscribe((state) => {
-      setBluetoothReady(state.phase === 'ready');
+      setBluetoothPhase(state.phase);
       // `connected` 才是 GATT 链路真实状态（ble.ts 的 uiState 只在
       // authenticating/authenticated/command 三个活跃阶段置 true）。
       setBluetoothConnected(state.connected);
@@ -712,8 +718,9 @@ function Shell() {
       <StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
       <TopBar
         vehicleLabel={vehicleLabel}
-        online={link === 'online'}
-        bluetoothState={bluetoothConnected ? 'connected' : bluetoothReady ? 'ready' : 'off'}
+        mqttState={link}
+        bluetoothPhase={bluetoothPhase}
+        bluetoothConnected={bluetoothConnected}
         onRefresh={refresh}
         onPressVehicle={switchable ? () => openVehiclePicker('topbar') : null}
       />

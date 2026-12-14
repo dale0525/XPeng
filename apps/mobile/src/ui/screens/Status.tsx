@@ -3,9 +3,30 @@ import { Text, View } from 'react-native';
 import type { VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { ScreenScroll, SectionLabel } from '../components';
 import { usePalette } from '../../core/theme';
-import { chargeGauge } from '../vehicle-summary';
+import {
+  buildChargeGaugeLayout,
+  chargeTickColor,
+  formatTotalMileage,
+  mileageFontSize,
+  CHARGE_LABEL_FONT_SIZE,
+  CHARGE_LABEL_LETTER_SPACING,
+  CHARGE_LABEL_SLOT_WIDTH,
+  type ChargeGaugeLabel,
+  type ChargeGaugeLayout,
+} from '../vehicle-summary';
 
 const EMPTY = '—';
+
+/** 三列仪表数值行统一高度：28px 字号的字体盒（asc 0.984 + desc 0.292 = 1.276em ≈ 35.7px）。 */
+const VALUE_ROW_HEIGHT = 36;
+/** SpaceGrotesk 基线到行盒底边的距离比例（hhea descent 0.292em），用于跨字号对齐基线。 */
+const GLYPH_DESCENT_EM = 0.292;
+/** 三列数值的基准字号：所有字号阶梯都按它的基线对齐。 */
+const VALUE_BASE_FONT_SIZE = 28;
+/** 轨道高度（h-5 = 20px）与主/次刻度高度。 */
+const TRACK_HEIGHT = 20;
+const MAJOR_TICK_HEIGHT = 12;
+const MINOR_TICK_HEIGHT = 7;
 
 type Scalar = number | string | null | undefined;
 
@@ -67,31 +88,199 @@ function Metric({
   label,
   value,
   unit,
-  small,
+  valueFontSize = 28,
   borderRight,
+  testID,
+  accessibilityLabel,
 }: {
   label: string;
   value: string;
   unit?: string;
-  small?: boolean;
+  valueFontSize?: number;
   borderRight?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
 }) {
   const palette = usePalette();
   return (
     <View
-      className="flex-1 p-2.5"
+      className="flex-1 p-2.5 justify-between"
       style={{
         borderRightWidth: borderRight ? 1 : 0,
         borderRightColor: palette['outline-variant'],
       }}>
-      <Text className="text-[10px] font-label text-on-surface-variant mb-1">{label}</Text>
+      {/* 小标题也必须单行限缩放：系统大字下折行会把数值行顶下去，三列底对齐随之破掉。 */}
       <Text
-        className="font-headline font-bold text-on-surface tabular-nums leading-none"
-        style={{ fontSize: small ? 13 : 28 }}
-        numberOfLines={1}>
-        {value}
-        {unit ? <Text className="text-[10px] font-label font-normal text-on-surface-variant">{` ${unit}`}</Text> : null}
+        className="text-[10px] font-label text-on-surface-variant mb-1"
+        numberOfLines={1}
+        maxFontSizeMultiplier={1.15}>
+        {label}
       </Text>
+      {/* 三列共用同一行盒高度：小字号按 descent 差额补底边距，数字底边严格齐平。 */}
+      <View className="flex-row items-end" style={{ height: VALUE_ROW_HEIGHT }}>
+        <Text
+          className="font-headline font-bold text-on-surface tabular-nums"
+          style={{
+            fontSize: valueFontSize,
+            includeFontPadding: false,
+            paddingBottom: Math.round(GLYPH_DESCENT_EM * (VALUE_BASE_FONT_SIZE - valueFontSize)),
+          }}
+          numberOfLines={1}
+          ellipsizeMode="clip"
+          maxFontSizeMultiplier={1}
+          testID={testID}
+          accessibilityLabel={accessibilityLabel}>
+          {value}
+          {unit ? <Text className="text-[10px] font-label font-normal text-on-surface-variant">{` ${unit}`}</Text> : null}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * 绝对定位在 `pct` 处的元素左边缘：贴住 0%/100% 的首尾元素向内收，不裁出轨道。
+ *
+ * 刻度、上限标线、底部标值全部走这一个换算，保证三条图层共享同一个坐标系。
+ */
+function anchoredLeft(pct: number, width: number, align: 'start' | 'center' | 'end' = 'center') {
+  if (align === 'start') return { left: `${pct}%` as const, marginLeft: 0 };
+  if (align === 'end') return { left: `${pct}%` as const, marginLeft: -width };
+  if (pct <= 0) return { left: 0, marginLeft: 0 };
+  if (pct >= 100) return { left: `${pct}%` as const, marginLeft: -width };
+  return { left: `${pct}%` as const, marginLeft: -width / 2 };
+}
+
+/**
+ * 充电上限卡片：填充条、11 根刻度、上限竖线、底部标值全部按同一个 `pct` 换算像素。
+ *
+ * 刻度配色由 `chargeTickColor()` 按「是否被电量覆盖」分色（浅色下填充与旧刻度同色，
+ * 有电区刻度会隐身），50% 主刻度另用 2px 宽 + 12px 高与次刻度拉开层次。
+ */
+function ChargeLimitCard({ layout }: { layout: ChargeGaugeLayout }) {
+  const palette = usePalette();
+  const { socPct, limitPct, socExceedsLimit, ticks, labels } = layout;
+  const socText = socPct === null ? EMPTY : `${Math.round(socPct)}%`;
+  const limitText = limitPct === null ? EMPTY : `${Math.round(limitPct)}%`;
+
+  return (
+    <View
+      className="mt-3 bg-surface-container border border-outline-variant p-3"
+      testID="status-charge-card"
+      accessibilityLabel={`充电上限标尺：当前电量 ${socText}，充电上限 ${limitText}${
+        socExceedsLimit ? '，已超出上限' : ''
+      }`}>
+      <View className="flex-row items-center justify-between mb-2">
+        <Text className="text-[11px] font-label text-on-surface" testID="status-charge-soc" numberOfLines={1}>
+          {`当前电量 ${socText}`}
+        </Text>
+        <Text
+          className="text-[11px] font-label text-on-surface-variant"
+          testID="status-charge-limit"
+          numberOfLines={1}>
+          {`充电上限 · 只读 ${limitText}`}
+        </Text>
+      </View>
+      {/*
+        轨道本身不画边框：边框会把内容原点右移 1px，而底部标值行没有边框，两者
+        的 pct → 像素就差了 1px。改画一层绝对定位的边框覆盖层，四个图层共享同一基准。
+      */}
+      <View
+        className="relative w-full bg-surface-dim overflow-hidden"
+        style={{ height: TRACK_HEIGHT }}
+        testID="status-charge-gauge">
+        {socPct !== null ? (
+          <View
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: `${socPct}%`,
+              backgroundColor: palette.ink,
+            }}
+            testID="status-charge-fill"
+          />
+        ) : null}
+        {ticks.map((tick) => {
+          const width = tick.isMajor ? 2 : 1;
+          return (
+            <View
+              key={`tick-${tick.pct}`}
+              style={{
+                position: 'absolute',
+                bottom: 0,
+                width,
+                height: tick.isMajor ? MAJOR_TICK_HEIGHT : MINOR_TICK_HEIGHT,
+                backgroundColor: chargeTickColor(palette, tick, socPct),
+                zIndex: 2,
+                ...anchoredLeft(tick.pct, width),
+              }}
+            />
+          );
+        })}
+        {limitPct !== null ? (
+          <>
+            <View
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                width: 2,
+                backgroundColor: palette.accent,
+                zIndex: 3,
+                ...anchoredLeft(limitPct, 2),
+              }}
+              testID="status-charge-limit-marker"
+            />
+            {/* 顶部指示块：电量超过上限时也能一眼找到目标上限的位置。 */}
+            <View
+              style={{
+                position: 'absolute',
+                top: 0,
+                width: 8,
+                height: 4,
+                backgroundColor: palette.accent,
+                zIndex: 4,
+                ...anchoredLeft(limitPct, 8),
+              }}
+            />
+          </>
+        ) : null}
+        <View
+          className="absolute inset-0 border border-outline-variant"
+          style={{ zIndex: 1 }}
+          pointerEvents="none"
+        />
+      </View>
+      <View className="relative mt-1" style={{ height: 14 }}>
+        {labels.map((label: ChargeGaugeLabel) => (
+          <View
+            key={`${label.isLimit ? 'limit' : 'anchor'}-${label.pct}`}
+            style={{
+              position: 'absolute',
+              top: 0,
+              width: CHARGE_LABEL_SLOT_WIDTH,
+              alignItems:
+                label.align === 'start' ? 'flex-start' : label.align === 'center' ? 'center' : 'flex-end',
+              ...anchoredLeft(label.pct, CHARGE_LABEL_SLOT_WIDTH, label.align),
+            }}>
+            <Text
+              className="font-label"
+              style={{
+                fontSize: CHARGE_LABEL_FONT_SIZE,
+                letterSpacing: CHARGE_LABEL_LETTER_SPACING,
+                color: label.isLimit ? palette['on-primary-container'] : palette['on-surface-variant'],
+                fontWeight: label.isLimit ? '700' : '400',
+              }}
+              numberOfLines={1}
+              maxFontSizeMultiplier={1}
+              testID={label.isLimit ? 'status-charge-limit-label' : undefined}>
+              {label.text}
+            </Text>
+          </View>
+        ))}
+      </View>
     </View>
   );
 }
@@ -194,7 +383,10 @@ export function StatusScreen({
 
   const soc = charge?.battery_soc;
   const limit = charge?.max_range_charge;
-  const gauge = chargeGauge(soc, limit);
+  const gauge = buildChargeGaugeLayout(soc, limit);
+  const mileage = formatTotalMileage(odometer?.total_mileage);
+  const mileageText = mileage?.text ?? EMPTY;
+  const mileageSize = mileageFontSize(mileage?.digits ?? 1);
   const tpmsValues = [
     tpms?.tpms_pressure_fl_warn,
     tpms?.tpms_pressure_fr_warn,
@@ -226,60 +418,16 @@ export function StatusScreen({
             />
             <Metric label="电量" value={readout(soc)} unit="%" borderRight />
             <Metric
-              label="总里程"
-              value={
-                odometer?.total_mileage === undefined
-                  ? EMPTY
-                  : odometer.total_mileage.toLocaleString()
-              }
-              unit="km"
-              small
+              label="总里程 (km)"
+              value={mileageText}
+              valueFontSize={mileageSize}
+              testID="status-total-mileage"
+              accessibilityLabel={`总里程 ${mileageText === EMPTY ? EMPTY : `${mileageText} 公里`}`}
             />
           </View>
         </Panel>
 
-        <View className="mt-3 bg-surface-container border border-outline-variant p-3">
-          <View className="flex-row items-center justify-between mb-2">
-            <Text className="text-[11px] font-label text-on-surface">
-              {`充电上限 · 只读 ${limit === undefined ? EMPTY : `${limit}%`}`}
-            </Text>
-            <Text className="text-[10px] font-label text-secondary">
-              {`MAX ${limit === undefined ? EMPTY : `${limit}%`}`}
-            </Text>
-          </View>
-          <View className="relative w-full h-5 bg-surface-dim border border-outline-variant overflow-hidden">
-            {gauge.socPct !== null ? (
-              <View className="h-full bg-ink" style={{ width: `${gauge.socPct}%` }} />
-            ) : null}
-            {gauge.limitPct !== null ? (
-              <View
-                className="absolute top-0 bottom-0 w-0.5 bg-accent"
-                style={{ left: `${gauge.limitPct}%` }}
-              />
-            ) : null}
-            <View className="absolute inset-0 flex-row justify-between pointer-events-none">
-              {Array.from({ length: 11 }).map((_, index) => (
-                <View
-                  key={index}
-                  className="self-end"
-                  style={{
-                    width: 1,
-                    height: index === 5 ? 10 : 8,
-                    backgroundColor: index === 5 ? palette['on-surface'] : palette.outline,
-                  }}
-                />
-              ))}
-            </View>
-          </View>
-          <View className="flex-row justify-between mt-1">
-            <Text className="text-[10px] font-label text-on-surface-variant">0%</Text>
-            <Text className="text-[10px] font-label text-on-surface-variant">50%</Text>
-            <Text className="text-[10px] font-label text-accent">
-              {limit === undefined ? EMPTY : `${limit}%`}
-            </Text>
-            <Text className="text-[10px] font-label text-on-surface-variant">100%</Text>
-          </View>
-        </View>
+        <ChargeLimitCard layout={gauge} />
 
         <View className="mt-3 border-t border-outline-variant">
           <SpecRow label="快充口状态" value={portText(charge?.fast_charge_port_status)} />

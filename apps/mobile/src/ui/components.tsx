@@ -21,11 +21,18 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { themeVars, usePalette, useScheme } from '../core/theme';
+import type { BleV2UiState } from '../core/ble';
+import type { LinkState } from '../core/car';
 import { Icon, type IconName } from './icons';
 import { SpinnerIcon } from './atoms';
+import {
+  bluetoothStatusView,
+  mqttStatusView,
+  statusChipStyle,
+  type StatusView,
+} from './vehicle-summary';
 
 export type TabKey = 'control' | 'status' | 'settings';
-export type BluetoothState = 'connected' | 'ready' | 'off';
 
 /**
  * 物理键帽的按压/禁用透明度。
@@ -42,14 +49,19 @@ export function keycapStyle(_scheme: 'light' | 'dark', disabled?: boolean): View
 
 export function TopBar({
   vehicleLabel,
-  online,
-  bluetoothState,
+  mqttState,
+  bluetoothPhase,
+  bluetoothConnected,
   onRefresh,
   onPressVehicle,
 }: {
   vehicleLabel: string;
-  online: boolean;
-  bluetoothState: BluetoothState;
+  /** 云端 MQTT 链路状态（`car.ts` 的 LinkState）。 */
+  mqttState: LinkState;
+  /** `ble.ts` 的 phase；与 `bluetoothConnected` 一起映射成四种视觉态。 */
+  bluetoothPhase: BleV2UiState['phase'];
+  /** GATT 链路是否真的建立（不是「材料就绪」）。 */
+  bluetoothConnected: boolean;
   onRefresh: () => void | Promise<void>;
   /**
    * 多车账号的切车入口；单车账号传 null，顶栏保持原来的纯文本样式且不可点。
@@ -61,7 +73,8 @@ export function TopBar({
 }) {
   const palette = usePalette();
   const [refreshing, setRefreshing] = useState(false);
-  const bluetoothOn = bluetoothState === 'connected';
+  const mqtt = mqttStatusView(mqttState);
+  const bluetooth = bluetoothStatusView(bluetoothPhase, bluetoothConnected);
 
   const pressRefresh = async () => {
     if (refreshing) return;
@@ -74,8 +87,9 @@ export function TopBar({
   };
 
   return (
-    <View className="w-full flex-row items-center justify-between px-4 py-3 border-b border-hairline bg-background">
-      <View className="flex-row items-center gap-2 flex-shrink">
+    <View className="w-full flex-row items-center justify-between gap-2 px-4 py-3 border-b border-hairline bg-background">
+      {/* 左侧必须可收缩（flex-1 min-w-0），360dp 窄屏下车名才不会被两个胶囊挤没。 */}
+      <View className="flex-row items-center gap-2 flex-1 min-w-0">
         <Text className="text-[20px] font-icon text-on-surface">{Icon.directions_car}</Text>
         {onPressVehicle ? (
           <Pressable
@@ -100,27 +114,9 @@ export function TopBar({
           </Text>
         )}
       </View>
-      <View className="flex-row items-center gap-3">
-        <View className="flex-row items-center gap-1.5">
-          <View
-            className="w-1.5 h-1.5 rounded-full"
-            style={{ backgroundColor: online ? palette['secondary-fixed'] : palette.error }}
-          />
-          <Text className="text-[10px] font-label text-on-surface-variant">
-            {online ? '在线' : '离线'}
-          </Text>
-        </View>
-        <View className="flex-row items-center gap-1.5">
-          <View
-            className="w-1.5 h-1.5 rounded-full"
-            style={{
-              backgroundColor: bluetoothOn ? palette['secondary-fixed'] : palette['tertiary-fixed'],
-            }}
-          />
-          <Text className="text-[10px] font-label text-on-surface-variant">
-            {bluetoothOn ? '蓝牙' : '蓝牙未连'}
-          </Text>
-        </View>
+      <View className="flex-row items-center gap-1.5 shrink-0">
+        <StatusChip view={mqtt} mark="dot" testID="topbar-mqtt-status" />
+        <StatusChip view={bluetooth} mark="bluetooth" testID="topbar-ble-status" />
         <Pressable
           onPress={pressRefresh}
           disabled={refreshing}
@@ -134,6 +130,55 @@ export function TopBar({
           )}
         </Pressable>
       </View>
+    </View>
+  );
+}
+
+/**
+ * 顶栏状态胶囊：**实心高亮 vs 空心虚线**，配色全走 `colors.ts` 的双主题变量。
+ *
+ * 纯 `View` 展示，不加点击（不与多车切换、刷新按钮抢点击）。
+ */
+function StatusChip({
+  view,
+  mark,
+  testID,
+}: {
+  view: StatusView;
+  mark: 'dot' | 'bluetooth';
+  testID: string;
+}) {
+  const palette = usePalette();
+  const chip = statusChipStyle(palette, view.tone);
+  return (
+    <View
+      className="flex-row items-center gap-1 rounded px-1.5 py-0.5"
+      style={{
+        backgroundColor: chip.backgroundColor,
+        borderWidth: chip.borderWidth,
+        borderStyle: chip.borderStyle,
+        borderColor: chip.borderColor,
+      }}
+      accessible
+      accessibilityLabel={view.accessibilityLabel}
+      testID={testID}>
+      {mark === 'dot' ? (
+        <View className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: chip.markColor }} />
+      ) : (
+        <Text
+          className="text-[12px] font-icon"
+          style={{ color: chip.markColor }}
+          maxFontSizeMultiplier={1.15}>
+          {Icon.bluetooth}
+        </Text>
+      )}
+      <Text
+        className="text-[10px] font-label"
+        style={{ color: chip.textColor }}
+        numberOfLines={1}
+        maxFontSizeMultiplier={1.15}>
+        {view.text}
+      </Text>
     </View>
   );
 }

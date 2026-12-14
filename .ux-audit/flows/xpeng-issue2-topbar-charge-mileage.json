@@ -1,0 +1,127 @@
+{
+  "name": "xpeng-issue2-topbar-charge-mileage",
+  "description": "XPeng 小鹏友 Android Issue #2 核心路径可复跑冒烟：车控屏顶栏 MQTT/蓝牙双状态胶囊（topbar-mqtt-status / topbar-ble-status，纯展示）→ 状态 Tab 充电上限标尺（status-charge-gauge，单一坐标源对齐的填充/刻度/上限标线/底部标值）与总里程自适应数值（status-total-mileage，单位已移至「总里程 (km)」标题）→ 设置页既有诊断区块 → 返回车控屏，覆盖三屏切换无退化。明暗主题由 App 设置页切换，剧本不改变主题，故两套主题下均可复跑。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "等待 App 就绪",
+      "action": "wait",
+      "ms": 1500
+    },
+    {
+      "name": "回到车控屏",
+      "action": "click",
+      "target": "车控"
+    },
+    {
+      "name": "等待车控屏渲染",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "断言顶栏 MQTT 状态胶囊存在(纯展示)",
+      "action": "assert",
+      "expect": {
+        "visible": "topbar-mqtt-status"
+      }
+    },
+    {
+      "name": "断言顶栏蓝牙状态胶囊存在(纯展示)",
+      "action": "assert",
+      "expect": {
+        "visible": "topbar-ble-status"
+      }
+    },
+    {
+      "name": "断言车控屏正文未被顶栏挤压",
+      "action": "assert",
+      "expect": {
+        "visible": "快捷控制"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "进入状态 Tab",
+      "action": "click",
+      "target": "状态"
+    },
+    {
+      "name": "等待状态屏渲染",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "断言总里程标题已带单位",
+      "action": "assert",
+      "expect": {
+        "text": "总里程 (km)"
+      }
+    },
+    {
+      "name": "断言总里程数值节点存在",
+      "action": "assert",
+      "expect": {
+        "visible": "status-total-mileage"
+      }
+    },
+    {
+      "name": "断言充电上限标尺轨道存在",
+      "action": "assert",
+      "expect": {
+        "visible": "status-charge-gauge"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "断言 100% 锚点标值已恢复(0/50/上限/100 四枚齐全)",
+      "action": "assert",
+      "expect": {
+        "text": "100%"
+      }
+    },
+    {
+      "name": "断言充电上限标值(只读配对)",
+      "action": "assert",
+      "expect": {
+        "text": "充电上限 · 只读"
+      }
+    },
+    {
+      "name": "进入设置 Tab",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "等待设置页渲染",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "断言设置页既有诊断区块仍在",
+      "action": "assert",
+      "expect": {
+        "text": "诊断与日志"
+      }
+    },
+    {
+      "name": "返回车控屏",
+      "action": "click",
+      "target": "车控"
+    },
+    {
+      "name": "等待车控屏回位",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "断言已回到车控屏",
+      "action": "assert",
+      "expect": {
+        "visible": "快捷控制"
+      }
+    }
+  ]
+}
