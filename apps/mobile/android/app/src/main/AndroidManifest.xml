@@ -32,6 +32,7 @@
     <!-- 常驻 BLE 要在熄屏/Doze 下继续跑 JS 重连与重鉴权定时器；前台服务本身不阻止 CPU 挂起。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- 全 HTTPS：业务主机均叶子证书 pin，禁明文。占位符全仓无赋值，此前靠 AGP 对未解析 placeholder 的 false 兜底（解包已发布 APK 实测），显式写死不再依赖工具链默认行为。 -->
     <application
       android:name=".MainApplication"
       android:label="@string/app_name"
@@ -39,7 +40,7 @@
       android:roundIcon="@mipmap/ic_launcher_round"
       android:allowBackup="false"
       android:theme="@style/AppTheme"
-      android:usesCleartextTraffic="${usesCleartextTraffic}"
+      android:usesCleartextTraffic="false"
       android:supportsRtl="true">
       <activity
         android:name=".MainActivity"
