@@ -22,6 +22,11 @@ apps/mobile/android/app/src/main/res/raw/
 # release 签名密钥与口令：绝不入库
 .release-keys/
 
+# 逆向提取的官方客户端身份（APP_SECRET / mTLS 客户端证书与私钥）：
+# 由 scripts/gen-secrets.py 从 work/local.env 与 work/certs/ 生成，真实值绝不入库。
+# 此前该目录未被忽略，生成文件连真值一起被提交（2026-12-15 审计发现）。
+packages/protocol/src/generated/
+
 .worktrees/
 
 # release 签名密钥与口令：本地留一份用于构建，CI 从 GitHub Secrets 取同一份。
