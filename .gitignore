@@ -9,6 +9,8 @@ __pycache__/
 node_modules/
 apps/mobile/android/.gradle/
 apps/mobile/android/app/build/
+# 小米手表互联系 SDK（厂商二进制，从官方示例包下载，不入库）
+apps/mobile/android/app/libs/xms-wearable-*.aar
 apps/mobile/android/build/
 apps/mobile/ios/Pods/
 apps/mobile/ios/build/
@@ -21,6 +23,11 @@ apps/mobile/android/app/src/main/res/raw/
 
 # release 签名密钥与口令：绝不入库
 .release-keys/
+
+# 逆向提取的官方客户端身份（APP_SECRET / mTLS 客户端证书与私钥）：
+# 由 scripts/gen-secrets.py 从 work/local.env 与 work/certs/ 生成，真实值绝不入库。
+# 此前该目录未被忽略，生成文件连真值一起被提交（2026-12-15 审计发现）。
+packages/protocol/src/generated/
 
 .worktrees/
 

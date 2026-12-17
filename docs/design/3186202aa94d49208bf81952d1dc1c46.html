@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>确认远程启动 - XPeng 小鹏友</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@500;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error-container": "#ffdad6",
+            "surface-dim": "#dcd9dd",
+            "on-secondary": "#ffffff",
+            "surface-container": "#f0edf1",
+            "on-tertiary-container": "#fffbff",
+            "secondary-fixed": "#95f8a7",
+            "on-secondary-fixed": "#00210a",
+            "surface": "#fbf8fc",
+            "inverse-surface": "#303033",
+            "tertiary-container": "#4069f2",
+            "tertiary-fixed-dim": "#b7c4ff",
+            "surface-variant": "#e4e1e6",
+            "on-secondary-fixed-variant": "#005323",
+            "on-tertiary-fixed": "#001551",
+            "on-error-container": "#93000a",
+            "on-surface-variant": "#5a4138",
+            "inverse-primary": "#ffb599",
+            "surface-container-lowest": "#ffffff",
+            "on-primary": "#ffffff",
+            "on-primary-fixed-variant": "#7f2b00",
+            "primary": "#a33900",
+            "on-surface": "#1b1b1e",
+            "tertiary-fixed": "#dce1ff",
+            "inverse-on-surface": "#f3f0f4",
+            "surface-container-low": "#f6f2f7",
+            "primary-fixed-dim": "#ffb599",
+            "background": "#fbf8fc",
+            "on-primary-fixed": "#370e00",
+            "on-secondary-container": "#007233",
+            "secondary": "#006d30",
+            "surface-container-highest": "#e4e1e6",
+            "on-tertiary-fixed-variant": "#0039b5",
+            "secondary-fixed-dim": "#79db8d",
+            "secondary-container": "#92f5a4",
+            "outline": "#8e7166",
+            "error": "#ba1a1a",
+            "on-tertiary": "#ffffff",
+            "surface-container-high": "#eae7eb",
+            "on-error": "#ffffff",
+            "surface-bright": "#fbf8fc",
+            "outline-variant": "#e2bfb2",
+            "on-background": "#1b1b1e",
+            "primary-container": "#cc4900",
+            "tertiary": "#1d4ed8",
+            "on-primary-container": "#fffbff",
+            "primary-fixed": "#ffdbce",
+            "surface-tint": "#a73a00"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "space-xl": "2rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1.5rem",
+            "space-md": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-md": [
+              "Space Grotesk"
+            ],
+            "display-md": [
+              "JetBrains Mono"
+            ],
+            "display-md-mobile": [
+              "JetBrains Mono"
+            ],
+            "body-lg": [
+              "Inter"
+            ],
+            "label-lg": [
+              "JetBrains Mono"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Space Grotesk"
+            ],
+            "label-sm": [
+              "JetBrains Mono"
+            ],
+            "display-lg-mobile": [
+              "JetBrains Mono"
+            ],
+            "headline-lg": [
+              "Space Grotesk"
+            ],
+            "display-lg": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {
+            "headline-md": [
+              "24px",
+              {
+                "lineHeight": "30px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "display-md": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "700"
+              }
+            ],
+            "display-md-mobile": [
+              "32px",
+              {
+                "lineHeight": "36px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "700"
+              }
+            ],
+            "body-lg": [
+              "16px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0.04em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "0em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.06em",
+                "fontWeight": "500"
+              }
+            ],
+            "display-lg-mobile": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.03em",
+                "fontWeight": "700"
+              }
+            ],
+            "headline-lg": [
+              "32px",
+              {
+                "lineHeight": "38px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "display-lg": [
+              "56px",
+              {
+                "lineHeight": "60px",
+                "letterSpacing": "-0.03em",
+                "fontWeight": "700"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 24;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased selection:bg-primary-fixed selection:text-on-primary-fixed">
+<!-- Mobile Viewport Container (360dp friendly) -->
+<div class="relative mx-auto min-h-screen w-full max-w-[390px] overflow-hidden bg-surface-container flex flex-col justify-between">
+<!-- Background Layer: Vehicle Control Home Screen (Dimmed behind overlay) -->
+<!-- Semi-Transparent Dark Backdrop -->
+<div class="fixed inset-0 z-40 mx-auto max-w-[390px] bg-on-surface/45 transition-opacity" style="background-color: rgba(23, 23, 23, 0.55);"></div>
+<!-- Foreground Bottom Confirmation Drawer (SheetShell) -->
+<section aria-labelledby="sheet-title" aria-modal="true" class="fixed bottom-0 left-0 right-0 z-50 mx-auto w-full max-w-[390px] bg-surface-container-low rounded-t-xl border-t border-outline-variant" role="dialog" style="background-color: #F2F0EA;">
+<!-- Top Centered Handle -->
+<div class="flex justify-center pt-3 pb-2">
+<div class="w-10 h-1 rounded-full bg-outline-variant"></div>
+</div>
+<!-- 1px Industrial Divider -->
+<div class="w-full h-px bg-outline-variant"></div>
+<!-- Sheet Content -->
+<div class="px-5 pt-5 pb-6 flex flex-col">
+<!-- Prominent Feature Icon Area -->
+<div class="w-12 h-12 rounded-lg bg-primary-fixed border border-outline-variant flex items-center justify-center mb-4">
+<span class="material-symbols-outlined text-primary text-2xl">power_settings_new</span>
+</div>
+<!-- Title -->
+<h2 class="font-headline-md text-headline-md text-on-surface font-bold" id="sheet-title">
+          确认远程启动
+        </h2>
+<!-- Body Safety Notice -->
+<p class="mt-2 font-body-md text-body-md text-on-surface-variant">
+          将解锁车门并开启 2 分钟无钥匙启动窗口，请确认车辆周边环境安全
+        </p>
+<!-- Key Risk / Mechanism Recessed Strip -->
+<div class="mt-4 bg-surface-container border border-outline-variant rounded-lg p-3 grid grid-cols-2 gap-3" style="background-color: #DCD8D0;">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-lg">timer</span>
+<span class="font-label-lg text-label-lg text-on-surface">2 分钟有效窗口</span>
+</div>
+<div class="flex items-center gap-2 border-l border-outline-variant pl-3">
+<span class="material-symbols-outlined text-primary text-lg">directions_car</span>
+<span class="font-label-lg text-label-lg text-on-surface">上车踩刹车挂挡</span>
+</div>
+</div>
+<!-- Bottom Dual-Button Action Bar (Physical Keycap Feel, >=44px height) -->
+<div class="mt-6 grid grid-cols-2 gap-3">
+<button class="min-h-[48px] px-4 py-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant border-b-2 border-b-on-surface text-on-surface font-body-md text-body-md font-semibold active:translate-y-px transition-transform" style="background-color: #ECE9E2; color: #171717;" type="button">
+            取消
+          </button>
+<button class="min-h-[48px] px-4 py-2.5 rounded-lg bg-primary border border-on-surface border-b-2 border-b-on-surface text-on-primary font-body-md text-body-md font-semibold active:translate-y-px transition-transform" style="background-color: #D63D00; color: #FFFFFF;" type="button">
+            确认启动
+          </button>
+</div>
+</div>
+</section>
+</div>
+</body></html>

@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.log('xpeng-watch app created')
+  },
+  onDestroy() {
+    console.log('xpeng-watch app destroyed')
+  },
+}
+</script>

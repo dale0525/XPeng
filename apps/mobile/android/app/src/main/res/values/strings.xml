@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">小鹏友</string>
+
+    <!-- 小米手表 Watch Gateway 的前台服务通知。 -->
+    <string name="watch_gateway_channel_name">手表遥控</string>
+    <string name="watch_gateway_channel_desc">保持小鹏友与小米手表的通信</string>
+    <string name="watch_gateway_notification_title">手表遥控已开启</string>
+    <string name="watch_gateway_notification_text">保持与小米手表的连接</string>
 </resources>

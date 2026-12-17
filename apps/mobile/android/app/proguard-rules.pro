@@ -32,5 +32,9 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
+# XMS Wearable SDK 由 AIDL 与运行时类名发现，R8 不能改名/裁掉
+-keep class com.xiaomi.xms.wearable.** { *; }
+-dontwarn com.xiaomi.xms.wearable.**
+
 # Hermes 不需要额外规则；保留注解避免误删
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod

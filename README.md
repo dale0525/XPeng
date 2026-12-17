@@ -36,6 +36,15 @@
 - 4 格键位与主 App「快捷控制」配置实时同步，可从 14 项内置指令中任选 4 项（中控锁、空调、闪灯、鸣笛、关闭车窗、车窗通风、打开/关闭遮阳帘、极速降温、极速升温、高温抑菌、哨兵模式、电动尾门、开启临停）。
 - 点击键帽通过 Android `HeadlessJsTaskService` 在后台无界面下发车控指令，无需打开主应用；支持系统明暗主题自适应。
 
+### 小米手表/手环 Watch Gateway（实验性 / 开发者自建）
+
+通过小米 Vela 手表/手环（当前目标为 Watch S4）查看电量/续航/门锁状态并触发部分车控。手机端新增 `XpengWatch` 原生模块与前台服务（XMS Wearable SDK），手表/手环端是同一份独立快应用（手环自动切紧凑布局）；手表不持有 token、不直接连小鹏云，车控仍复用手机端现有路由。
+
+- **实验性 / 开发者自建**：XMS Wearable SDK AAR 不入库，官方 Release APK 不包含手表通信能力；普通用户下载官方包不能直接使用，需自行拉取 SDK 并用同一签名编译手机 APK 与手表 rpk；
+- 需要与手机 App **同包名、同签名**的 rpk，且在 App 设置里手动开启；
+- 当前只支持 `lock` / `unlock` / `acOn` / `acOff` / `flash` / `windowVent` 与只读判断，BLE-only 功能（尾门、召唤、私桩）不可用；
+- 构建、安装、签名与限制见 [watch/README.md](watch/README.md)。
+
 ---
 
 ## 项目结构与技术栈
@@ -44,9 +53,10 @@
 .
 ├── apps/mobile/             # Android 客户端「小鹏友」（React Native + Kotlin 原生模块与桌面组件）
 │   ├── App.tsx              # 登录路由与三屏外壳
-│   ├── src/core/            # 会话、MQTT/BLE 链路、靠近判距、私桩、召唤、应用内更新、组件桥接
+│   ├── src/core/            # 会话、MQTT/BLE 链路、靠近判距、私桩、召唤、应用内更新、组件/手表桥接
 │   ├── src/ui/              # 页面、控制面板、滑块弹层、RTMP 播放器组件
 │   └── android/             # Gradle 工程、原生网络/MQTT/BLE/RTMP 模块与三档 AppWidget
+├── watch/vela/              # 小米 Vela 手表端快应用（Watch Gateway，实验）
 ├── packages/protocol/       # 纯 TypeScript 协议库（@xpeng/protocol，无外部运行时依赖）
 ├── scripts/                 # Node 单测（*.test.mts）、协议验证脚本及 Python 命令行调试工具
 ├── docs/
@@ -174,6 +184,7 @@ pixi run -e rev python scripts/renew.py auto
 - [`docs/research/xpeng-ble-charging-pile.md`](docs/research/xpeng-ble-charging-pile.md) —— 小鹏蓝牙私桩协议调研（GATT 布局、握手与启停充电）
 - [`docs/research/xpeng-mqtt-command-candidates.md`](docs/research/xpeng-mqtt-command-candidates.md) —— 云端 MQTT 指令候选清单与跨来源核对
 - [`docs/research/mijia-integration.md`](docs/research/mijia-integration.md) —— 自研车控接入米家的可行路径评估
+- [`watch/README.md`](watch/README.md) —— 小米手表 Watch Gateway（Vela 快应用 + XMS Wearable SDK 手机桥）的构建、签名与限制说明
 
 ---
 

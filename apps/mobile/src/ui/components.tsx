@@ -306,6 +306,9 @@ export function Keycap({
   style,
   accessibilityLabel,
   radius = 4,
+  borderColor,
+  borderBottomWidth,
+  testID,
 }: {
   children: ReactNode;
   onPress?: () => void;
@@ -316,11 +319,22 @@ export function Keycap({
   style?: ViewStyle;
   accessibilityLabel?: string;
   radius?: number;
+  /** 覆盖键帽四边边框色；不传时保持既有明暗边框行为。 */
+  borderColor?: string;
+  /** 覆盖键帽底边宽度（物理硬底边）；不传时保持既有 3px。 */
+  borderBottomWidth?: number;
+  testID?: string;
 }) {
   const scheme = useScheme();
   const [pressed, setPressed] = useState(false);
+  const overlayStyle: ViewStyle = {
+    borderRadius: radius,
+    ...(borderColor ? { borderColor } : null),
+    ...(borderBottomWidth !== undefined ? { borderBottomWidth } : null),
+  };
   return (
     <Pressable
+      testID={testID}
       onPress={onPress}
       onPressIn={() => {
         setPressed(true);
@@ -346,26 +360,26 @@ export function Keycap({
           <View
             pointerEvents="none"
             className="absolute inset-0 border border-dashed border-[#45433D]"
-            style={{ borderRadius: radius }}
+            style={overlayStyle}
           />
         ) : (
           <View
             pointerEvents="none"
             className="absolute inset-0 border border-dashed border-outline"
-            style={{ borderRadius: radius }}
+            style={overlayStyle}
           />
         )
       ) : scheme === 'dark' ? (
         <View
           pointerEvents="none"
           className="absolute inset-0 border border-[#45433D] border-b-[3px] border-b-[#0A0A08]"
-          style={{ borderRadius: radius }}
+          style={overlayStyle}
         />
       ) : (
         <View
           pointerEvents="none"
           className="absolute inset-0 border border-outline border-b-[3px]"
-          style={{ borderRadius: radius }}
+          style={overlayStyle}
         />
       )}
     </Pressable>
@@ -409,9 +423,11 @@ export function HardwareSwitch({
 export function FeedbackBar({
   kind,
   text,
+  testID,
 }: {
   kind: 'success' | 'failed' | 'unconfirmed' | 'idle';
   text: string;
+  testID?: string;
 }) {
   const palette = usePalette();
   const dotColor =
@@ -423,11 +439,13 @@ export function FeedbackBar({
           ? palette.accent
           : palette.outline;
   return (
-    <View className="w-full flex-row items-center justify-center gap-2 border-t border-hairline py-2.5">
-      <View className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor }} />
+    <View
+      testID={testID ?? 'feedback-bar'}
+      className="w-full flex-row items-center justify-center gap-2 border-t border-hairline py-2.5">
+      <View className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
       <Text
-        className="text-[11px] font-label text-on-surface-variant"
-        numberOfLines={1}
+        className="flex-1 text-[11px] font-label text-on-surface-variant text-center"
+        numberOfLines={2}
         ellipsizeMode="tail">
         {text}
       </Text>

@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>车身控制与安全 - XPeng 小鹏友</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary-fixed-dim": "#79db8d",
+            "on-tertiary-fixed-variant": "#0039b5",
+            "error-container": "#ffdad6",
+            "on-error": "#ffffff",
+            "error": "#ba1a1a",
+            "tertiary-container": "#4069f2",
+            "surface-container-high": "#eae7eb",
+            "tertiary": "#1d4ed8",
+            "primary-fixed-dim": "#ffb599",
+            "inverse-surface": "#303033",
+            "surface-bright": "#fbf8fc",
+            "secondary-fixed": "#95f8a7",
+            "surface": "#fbf8fc",
+            "outline": "#8e7166",
+            "on-surface-variant": "#5a4138",
+            "on-primary": "#ffffff",
+            "surface-variant": "#e4e1e6",
+            "surface-container-low": "#f6f2f7",
+            "tertiary-fixed-dim": "#b7c4ff",
+            "on-secondary-fixed-variant": "#005323",
+            "primary": "#a33900",
+            "secondary": "#006d30",
+            "on-error-container": "#93000a",
+            "secondary-container": "#92f5a4",
+            "surface-dim": "#dcd9dd",
+            "primary-container": "#cc4900",
+            "on-secondary-fixed": "#00210a",
+            "on-primary-fixed-variant": "#7f2b00",
+            "on-primary-fixed": "#370e00",
+            "on-tertiary-container": "#fffbff",
+            "on-tertiary": "#ffffff",
+            "on-primary-container": "#fffbff",
+            "surface-tint": "#a73a00",
+            "on-tertiary-fixed": "#001551",
+            "surface-container-lowest": "#ffffff",
+            "inverse-on-surface": "#f3f0f4",
+            "tertiary-fixed": "#dce1ff",
+            "background": "#fbf8fc",
+            "on-secondary": "#ffffff",
+            "on-secondary-container": "#007233",
+            "on-surface": "#1b1b1e",
+            "inverse-primary": "#ffb599",
+            "surface-container-highest": "#e4e1e6",
+            "on-background": "#1b1b1e",
+            "surface-container": "#f0edf1",
+            "primary-fixed": "#ffdbce",
+            "outline-variant": "#e2bfb2"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1.5rem",
+            "space-xl": "2rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "space-md": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "1rem"
+          },
+          "fontFamily": {
+            "label-lg": ["JetBrains Mono"],
+            "display-md-mobile": ["JetBrains Mono"],
+            "headline-sm": ["Space Grotesk"],
+            "body-lg": ["Inter"],
+            "headline-lg": ["Space Grotesk"],
+            "headline-md": ["Space Grotesk"],
+            "display-md": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "display-lg": ["JetBrains Mono"],
+            "display-lg-mobile": ["JetBrains Mono"],
+            "label-sm": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "label-lg": ["13px", { "lineHeight": "18px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "display-md-mobile": ["32px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "headline-sm": ["18px", { "lineHeight": "24px", "letterSpacing": "0em", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["32px", { "lineHeight": "38px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["24px", { "lineHeight": "30px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "display-md": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "body-md": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "display-lg": ["56px", { "lineHeight": "60px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
+            "display-lg-mobile": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.06em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #E7E4DD;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 24;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="min-h-screen flex items-end justify-center bg-[rgba(23,23,23,0.45)]">
+<div class="w-full max-w-[420px] bg-[#F2F0EA] rounded-t-[12px] border-t border-x border-[#C4C0B8] flex flex-col overflow-hidden">
+<div class="w-full flex justify-center pt-2.5 pb-1">
+<div class="w-9 h-1 rounded-full bg-[#C4C0B8]"></div>
+</div>
+<header class="px-4 pt-1.5 pb-3 flex items-center justify-between border-b border-[#C4C0B8]">
+<div class="flex items-center gap-2.5">
+<span class="w-1 h-5 rounded-sm bg-[#D63D00] inline-block"></span>
+<h1 class="font-headline-sm text-headline-sm font-bold text-[#171717] tracking-tight">车身控制与安全</h1>
+</div>
+<button aria-label="关闭" class="w-[44px] h-[44px] -mr-1.5 flex items-center justify-center rounded-[6px] border border-[#C4C0B8] bg-[#ECE9E2] text-[#171717] active:scale-95 transition-transform duration-100" type="button">
+<span class="material-symbols-outlined text-[20px]">close</span>
+</button>
+</header>
+<main class="px-4 py-3.5 space-y-4">
+<section>
+<div class="flex items-center justify-between mb-2.5">
+<div class="flex items-center gap-1.5">
+<span class="font-label-sm text-label-sm text-[#55524C]">01</span>
+<h2 class="font-body-md text-body-md font-bold text-[#171717]">门锁与车门</h2>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#B8291E] inline-block" id="lock-status-dot"></span>
+<span class="font-label-sm text-label-sm text-[#55524C]" id="lock-status-text">已解锁 · 四门已关 · 尾门已关</span>
+</div>
+</div>
+<div class="grid grid-cols-2 gap-2.5">
+<button class="min-h-[72px] p-3 rounded-[6px] bg-[#B8291E] border border-[#7A1811] border-b-2 border-b-[#7A1811] flex flex-col justify-between items-start text-left active:scale-[0.98] transition-transform duration-100" id="btn-central-lock" type="button">
+<span class="material-symbols-outlined text-[20px] text-[#FFFFFF]" id="icon-central-lock">lock_open</span>
+<div class="mt-2">
+<div class="font-body-md text-body-md font-semibold text-[#FFFFFF] leading-tight">中控锁</div>
+<div class="font-label-sm text-label-sm text-[#FFFFFF]/90 mt-0.5" id="sub-central-lock">已解锁 · 点按锁止</div>
+</div>
+</button>
+<button class="min-h-[72px] p-3 rounded-[6px] bg-[#DDDAD3] border border-dashed flex flex-col justify-between items-start text-left cursor-not-allowed border-[#8C8981]" disabled="" type="button">
+<span class="material-symbols-outlined text-[20px] text-[#3D3B37]">luggage</span>
+<div class="mt-2">
+<div class="font-body-md text-body-md font-semibold leading-tight text-[#3D3B37]">电动尾门</div>
+<div class="font-label-sm text-label-sm mt-0.5 text-[#4A4741]">需蓝牙连接</div>
+</div>
+</button>
+<button class="min-h-[72px] p-3 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex flex-col justify-between items-start text-left active:scale-[0.98] transition-transform duration-100" onclick="sendFeedback('已开启临时停靠模式')" type="button">
+<span class="material-symbols-outlined text-[20px] text-[#171717]">local_parking</span>
+<div class="mt-2">
+<div class="font-body-md text-body-md font-semibold text-[#171717] leading-tight">开启临停</div>
+<div class="font-label-sm text-label-sm text-[#55524C] mt-0.5">临时停靠</div>
+</div>
+</button>
+<button class="min-h-[72px] p-3 rounded-[6px] bg-[#D63D00] border border-[#942900] border-b-2 border-b-[#942900] flex flex-col justify-between items-start text-left active:scale-[0.98] transition-transform duration-100" id="btn-remote-start" type="button">
+<span class="material-symbols-outlined text-[20px] text-[#FFFFFF]">power_settings_new</span>
+<div class="mt-2">
+<div class="font-body-md text-body-md font-semibold text-[#FFFFFF] leading-tight">远程启动</div>
+<div class="font-label-sm text-label-sm text-[#FFFFFF] mt-0.5" id="sub-remote-start">生效中 · 01:48</div>
+</div>
+</button>
+</div>
+</section>
+<section>
+<div class="flex items-center justify-between mb-2.5">
+<div class="flex items-center gap-1.5">
+<span class="font-label-sm text-label-sm text-[#55524C]">02</span>
+<h2 class="font-body-md text-body-md font-bold text-[#171717]">车窗与天幕</h2>
+</div>
+<span class="font-label-sm text-label-sm text-[#55524C]">四窗 0% · 遮阳帘 30% · 太阳能采光</span>
+</div>
+<div class="grid grid-cols-2 gap-2.5">
+<button class="h-[54px] px-3 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-between active:scale-[0.98] transition-transform duration-100" onclick="sendFeedback('车窗已开启通风缝隙（10%）')" type="button">
+<span class="font-body-md text-body-md font-semibold text-[#171717]">车窗通风</span>
+<span class="material-symbols-outlined text-[18px] text-[#55524C]">air</span>
+</button>
+<button class="h-[54px] px-3 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-between active:scale-[0.98] transition-transform duration-100" onclick="sendFeedback('四门车窗已全部关闭')" type="button">
+<span class="font-body-md text-body-md font-semibold text-[#171717]">关闭车窗</span>
+<span class="material-symbols-outlined text-[18px] text-[#55524C]">window</span>
+</button>
+<button class="h-[54px] px-3 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-between active:scale-[0.98] transition-transform duration-100" onclick="sendFeedback('天幕遮阳帘已打开至 100%')" type="button">
+<span class="font-body-md text-body-md font-semibold text-[#171717]">打开遮阳帘</span>
+<span class="material-symbols-outlined text-[18px] text-[#55524C]">wb_sunny</span>
+</button>
+<button class="h-[54px] px-3 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-between active:scale-[0.98] transition-transform duration-100" onclick="sendFeedback('天幕遮阳帘已完全关闭')" type="button">
+<span class="font-body-md text-body-md font-semibold text-[#171717]">关闭遮阳帘</span>
+<span class="material-symbols-outlined text-[18px] text-[#55524C]">blinds_closed</span>
+</button>
+</div>
+</section>
+<section>
+<div class="flex items-center justify-between mb-2.5">
+<div class="flex items-center gap-1.5">
+<span class="font-label-sm text-label-sm text-[#55524C]">03</span>
+<h2 class="font-body-md text-body-md font-bold text-[#171717]">寻车与哨兵</h2>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#55524C]/50 inline-block" id="sentry-dot"></span>
+<span class="font-label-sm text-label-sm text-[#55524C]" id="sentry-status">哨兵未开启</span>
+</div>
+</div>
+<div class="grid grid-cols-3 gap-2">
+<button class="h-[54px] px-2 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform duration-100 flex-col" onclick="sendFeedback('寻车闪灯指令已发送')" type="button">
+<span class="material-symbols-outlined text-[18px] text-[#171717]">bolt</span>
+<span class="font-body-md text-body-md font-semibold text-[#171717]">闪灯</span>
+</button>
+<button class="h-[54px] px-2 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform duration-100 flex-col" onclick="sendFeedback('寻车鸣笛指令已发送')" type="button">
+<span class="material-symbols-outlined text-[18px] text-[#171717]">campaign</span>
+<span class="font-body-md text-body-md font-semibold text-[#171717]">鸣笛</span>
+</button>
+<button class="h-[54px] px-2 rounded-[6px] bg-[#ECE9E2] border border-[#C4C0B8] border-b-2 border-b-[#171717] flex items-center justify-center active:scale-[0.98] transition-transform duration-100 flex-col gap-1.5" id="btn-sentry" type="button">
+<span class="material-symbols-outlined text-[18px] text-[#171717]">shield</span>
+<span class="font-body-md text-body-md font-semibold text-[#171717]" id="label-sentry">开启哨兵模式</span>
+</button>
+</div>
+</section>
+</main>
+<footer class="bg-[#DCD8D0] border-t border-[#C4C0B8] px-4 py-2.5 flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#D63D00] shrink-0"></span>
+<p class="font-label-sm text-label-sm text-[#171717] truncate" id="feedback-text">指令反馈：远程启动已生效（01:48）</p>
+</footer>
+</div>
+<script>
+    function sendFeedback(msg) {
+      document.getElementById('feedback-text').textContent = '指令反馈：' + msg;
+    }
+
+    let isLocked = false;
+    const btnLock = document.getElementById('btn-central-lock');
+    const iconLock = document.getElementById('icon-central-lock');
+    const subLock = document.getElementById('sub-central-lock');
+    const lockDot = document.getElementById('lock-status-dot');
+    const lockText = document.getElementById('lock-status-text');
+
+    btnLock.addEventListener('click', () => {
+      isLocked = !isLocked;
+      if (isLocked) {
+        btnLock.className = 'min-h-[72px] p-3 rounded-[6px] bg-[#4E5828] border border-[#353C1B] border-b-2 border-b-[#353C1B] flex flex-col justify-between items-start text-left active:scale-[0.98] transition-transform duration-100';
+        iconLock.textContent = 'lock';
+        subLock.textContent = '已锁止 · 点按解锁';
+        lockDot.className = 'w-2 h-2 rounded-full bg-[#4E5828] inline-block';
+        lockText.textContent = '已锁止 · 四门已关 · 尾门已关';
+        sendFeedback('中控锁已安全锁止');
+      } else {
+        btnLock.className = 'min-h-[72px] p-3 rounded-[6px] bg-[#B8291E] border border-[#7A1811] border-b-2 border-b-[#7A1811] flex flex-col justify-between items-start text-left active:scale-[0.98] transition-transform duration-100';
+        iconLock.textContent = 'lock_open';
+        subLock.textContent = '已解锁 · 点按锁止';
+        lockDot.className = 'w-2 h-2 rounded-full bg-[#B8291E] inline-block';
+        lockText.textContent = '已解锁 · 四门已关 · 尾门已关';
+        sendFeedback('中控锁已解锁');
+      }
+    });
+
+    let sentryOn = false;
+    const btnSentry = document.getElementById('btn-sentry');
+    const labelSentry = document.getElementById('label-sentry');
+    const sentryDot = document.getElementById('sentry-dot');
+    const sentryStatus = document.getElementById('sentry-status');
+
+    btnSentry.addEventListener('click', () => {
+      sentryOn = !sentryOn;
+      if (sentryOn) {
+        sentryDot.className = 'w-2 h-2 rounded-full bg-[#4E5828] inline-block';
+        sentryStatus.textContent = '哨兵守护中';
+        labelSentry.textContent = '关闭哨兵模式';
+        sendFeedback('哨兵模式已开启');
+      } else {
+        sentryDot.className = 'w-2 h-2 rounded-full bg-[#55524C]/50 inline-block';
+        sentryStatus.textContent = '哨兵未开启';
+        labelSentry.textContent = '开启哨兵模式';
+        sendFeedback('哨兵模式已关闭');
+      }
+    });
+  </script>
+</body></html>

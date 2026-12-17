@@ -6,6 +6,8 @@
  * send it over MQTT.
  */
 
+import { buildRemoteStartContent } from './remote-start.ts';
+
 export interface CommandDef {
   /** 稳定 id，同时是持久化与日志里的键。 */
   id: string;
@@ -185,6 +187,31 @@ export const COMMANDS: CommandDef[] = [
 
 /** 临停：`st=9 / ct=3`，车门区「开启临停」与桌面组件共用同一条真实指令。 */
 export const TEMP_PARK_COMMAND: CommandDef = COMMANDS.find((command) => command.id === 'temp.park')!;
+
+/** 远程启动定义：`st=9 / ct=6`，msg_content 必须携带服务端动态签发的 token，不进静态 COMMANDS 池。 */
+export type RemoteStartCommandDef = Omit<CommandDef, 'msgContent'> & {
+  cmdType: 6;
+  msgContent: { cmd_type: 6; token?: string };
+};
+
+export const REMOTE_START_COMMAND: RemoteStartCommandDef = {
+  id: 'remote.start',
+  label: '远程启动',
+  group: 'door',
+  serviceType: 9,
+  cmdType: 6,
+  msgContent: { cmd_type: 6 },
+};
+
+/** 带动态 token 的远程启动指令；token 为空时 `buildRemoteStartContent` 会抛错。 */
+export function remoteStartCommand(token: string): RemoteStartCommandDef {
+  return { ...REMOTE_START_COMMAND, msgContent: buildRemoteStartContent(token) };
+}
+
+/** `remoteStartCommand` 的别名，供调用方按 build* 约定引用。 */
+export function buildRemoteStartCommand(token: string): RemoteStartCommandDef {
+  return remoteStartCommand(token);
+}
 
 /** 设温度：`cmd_value` 是整数摄氏度。会顺带开机，需要时补一条关闭。 */
 export function setTemperature(celsius: number): { serviceType: number; msgContent: Record<string, unknown> } {

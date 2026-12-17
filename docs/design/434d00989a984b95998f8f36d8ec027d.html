@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>小鹏友 · P5 车控</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed": "#001d36",
+            "surface-container": "#20201e",
+            "on-tertiary-container": "#002b4d",
+            "surface-container-high": "#2a2a28",
+            "primary-fixed-dim": "#ffb59f",
+            "primary-fixed": "#ffdbd1",
+            "on-primary": "#5f1600",
+            "surface-tint": "#ffb59f",
+            "on-secondary": "#2b3400",
+            "surface": "#131311",
+            "primary-container": "#ff571f",
+            "on-primary-container": "#531200",
+            "secondary-fixed": "#dcea98",
+            "tertiary-fixed": "#d1e4ff",
+            "surface-container-low": "#1c1c1a",
+            "on-tertiary": "#003258",
+            "on-primary-fixed-variant": "#862300",
+            "on-background": "#e5e2de",
+            "on-primary-fixed": "#3a0a00",
+            "surface-container-lowest": "#0e0e0c",
+            "on-secondary-container": "#aebc6f",
+            "on-secondary-fixed-variant": "#414c0a",
+            "primary": "#ffb59f",
+            "inverse-on-surface": "#31302e",
+            "surface-dim": "#131311",
+            "secondary": "#c0ce7f",
+            "outline": "#ad887e",
+            "tertiary": "#9ecaff",
+            "on-surface": "#e5e2de",
+            "on-tertiary-fixed-variant": "#00497c",
+            "on-error": "#690005",
+            "inverse-surface": "#e5e2de",
+            "secondary-fixed-dim": "#c0ce7f",
+            "surface-container-highest": "#353532",
+            "inverse-primary": "#af3000",
+            "background": "#131311",
+            "on-surface-variant": "#e6bdb2",
+            "surface-variant": "#353532",
+            "surface-bright": "#3a3937",
+            "tertiary-container": "#5694d5",
+            "error-container": "#93000a",
+            "on-secondary-fixed": "#181e00",
+            "outline-variant": "#5d4038",
+            "tertiary-fixed-dim": "#9ecaff",
+            "error": "#ffb4ab",
+            "on-error-container": "#ffdad6",
+            "secondary-container": "#414c0a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-lg": "1.5rem",
+            "space-xl": "2rem",
+            "space-md": "1rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "display-lg-mobile": ["Space Grotesk"],
+            "body-sm": ["Inter"],
+            "display-lg": ["Space Grotesk"],
+            "label-sm": ["JetBrains Mono"],
+            "headline-md": ["Space Grotesk"],
+            "title-md": ["Inter"],
+            "headline-sm": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "headline-lg": ["Space Grotesk"],
+            "body-md": ["Inter"],
+            "label-lg": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "display-lg": ["40px", { "lineHeight": "48px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "label-sm": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "headline-md": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "headline-sm": ["20px", { "lineHeight": "28px", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "headline-lg": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.04em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      background-color: #161614;
+      color: #F2F0EA;
+      -webkit-tap-highlight-color: transparent;
+      font-variant-numeric: tabular-nums;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .tactile-keycap {
+      background-color: #282724;
+      border-top: 1px solid #45433D;
+      border-left: 1px solid #45433D;
+      border-right: 1px solid #45433D;
+      border-bottom: 2px solid #0C0C0A;
+      box-shadow: 0 2px 0 #0C0C0A;
+      transition: transform 80ms ease, box-shadow 80ms ease;
+    }
+    .tactile-keycap:active {
+      transform: translateY(2px);
+      box-shadow: 0 0 0 #0C0C0A;
+    }
+    .tactile-keycap-danger {
+      background-color: #FF6B5E;
+      color: #161614;
+      border-top: 1px solid #FF8F85;
+      border-left: 1px solid #FF8F85;
+      border-right: 1px solid #FF8F85;
+      border-bottom: 2px solid #0C0C0A;
+      box-shadow: 0 2px 0 #0C0C0A;
+      transition: transform 80ms ease, box-shadow 80ms ease;
+    }
+    .tactile-keycap-danger:active {
+      transform: translateY(2px);
+      box-shadow: 0 0 0 #0C0C0A;
+    }
+    .tactile-keycap-amber {
+      background-color: #3B2809;
+      border: 1px solid #F59E0B;
+      border-bottom: 2px solid #0C0C0A;
+      box-shadow: 0 2px 0 #0C0C0A;
+      transition: transform 80ms ease, box-shadow 80ms ease;
+    }
+    .tactile-keycap-amber:active {
+      transform: translateY(2px);
+      box-shadow: 0 0 0 #0C0C0A;
+    }
+    .recessed-groove {
+      background-color: #1F1E1B;
+      border: 1px solid #34322D;
+    }
+    .amber-warning-banner {
+      background-color: #3B2809;
+      border: 1px solid #F59E0B;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-[#161614] text-[#F2F0EA] flex flex-col items-center">
+<div class="w-full max-w-[420px] min-h-screen flex flex-col pb-24 relative">
+<!-- 1. TopAppBar -->
+<header class="sticky top-0 z-40 w-full bg-[#161614] flex justify-between items-center px-4 py-2.5">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[#F2F0EA] text-[22px]" data-icon="directions_car">directions_car</span>
+<h1 class="font-headline-sm text-headline-sm font-bold tracking-tight text-[#F2F0EA] truncate">P5 · 粤B·D55A8</h1>
+</div>
+<div class="flex items-center gap-2.5 shrink-0">
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-[#1F1E1B] border border-[#34322D]">
+<span class="w-1.5 h-1.5 rounded-full bg-[#8E9B52]"></span>
+<span class="font-label-sm text-label-sm text-[#A8A49B]">在线</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-[#1F1E1B] border border-[#34322D]">
+<span class="w-1.5 h-1.5 rounded-full bg-[#8E9B52]"></span>
+<span class="font-label-sm text-label-sm text-[#A8A49B]">蓝牙</span>
+</div>
+<button aria-label="刷新车辆状态" class="w-[44px] h-[44px] -mr-2 flex items-center justify-center rounded-lg text-[#A8A49B] hover:text-[#F2F0EA] active:translate-y-0.5 transition-transform duration-100" id="refresh-btn">
+<span class="material-symbols-outlined text-[20px]" data-icon="refresh">refresh</span>
+</button>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 px-4 flex flex-col gap-4">
+<!-- 2. 暗铝车图展台与续航刻度区 -->
+<section class="flex flex-col">
+<div class="w-full relative overflow-hidden pt-1 pb-2">
+<img alt="小鹏 P5 黑色车身" class="w-full object-contain block select-none pointer-events-none h-[156px]" src="https://lh3.googleusercontent.com/aida-public/AB6AXuDPz6KiQcPx7_-2yKVqVVSiwj2U3j4h2KJ_wUT93pHokiBhRysS30S6PdFHDsLW6YPvQMGuneSSj3yXvhUHtlyjx8zjD_RxKWH77ZaWyqfne6Nk3T3VzrlB5ka29f0lSoc9cYAhUigTCJEkqxFFpfHt1DPt4hO8GL6QT5RS9v6k1fogMxkf_qW_wBVuy0TzYRLVEotJ21LGEObzbLzEUlZvXg_kJWN-lHpL27Tqvn28FyPPffMaLUQTGCE5UzXz-A"/>
+</div>
+<div class="w-full h-[1px] bg-[#34322D] mb-3.5"></div>
+<!-- Range & Status Summary -->
+<div class="flex items-end justify-between gap-2 mb-3">
+<div class="flex items-baseline gap-1.5">
+<span class="font-display-lg-mobile text-display-lg-mobile font-bold text-[#F2F0EA] tabular-nums tracking-tight">412</span>
+<span class="font-label-md text-label-md text-[#A8A49B]">km</span>
+</div>
+<div class="flex flex-col items-end text-right gap-0.5">
+<div class="font-body-sm text-body-sm text-[#A8A49B]">
+<span class="text-[#FF6B5E] font-medium">已解锁</span>
+<span class="mx-1 text-[#7A766E]">·</span>
+<span>全关</span>
+<span class="mx-1 text-[#7A766E]">·</span>
+<span>尾门已关闭</span>
+</div>
+<div class="font-body-sm text-body-sm text-[#A8A49B]">
+              窗 0% · 帘 30% · 太阳能采光
+            </div>
+</div>
+</div>
+<!-- 40-segment Precision Battery Gauge -->
+<div aria-label="电量刻度尺 78%" class="flex items-center justify-between gap-[3px] w-full mb-2">
+<!-- 31 lit segments + 9 dark segments = 40 -->
+<script>
+            (function() {
+              const container = document.currentScript.parentElement;
+              for (let i = 0; i < 40; i++) {
+                const bar = document.createElement('div');
+                bar.className = i < 31
+                  ? 'h-3.5 flex-1 rounded-[1px] bg-[#F2F0EA]'
+                  : 'h-3.5 flex-1 rounded-[1px] bg-[#34322D]';
+                container.appendChild(bar);
+              }
+            })();
+          </script>
+</div>
+<div class="flex items-center justify-between font-label-md text-label-md text-[#A8A49B] tabular-nums">
+<span>SOC 78% · 未充电</span>
+<span>78 / 100</span>
+</div>
+</section>
+<!-- 3. 【核心新增】远程启动 2 分钟动态倒计时横幅（临期警示态 ≤30s，纯提示无辅助按钮形态） -->
+<section class="amber-warning-banner p-3.5 flex flex-col gap-3">
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-start gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[#F59E0B] text-[22px] shrink-0 mt-0.5" data-icon="power_settings_new">power_settings_new</span>
+<div class="flex flex-col min-w-0">
+<span class="font-body-md text-body-md font-bold text-[#FDE68A] leading-tight">远程启动即将结束</span>
+<span class="font-body-sm text-body-sm text-[#FDE68A]/80 mt-0.5">请在倒计时内踩刹车挂挡</span>
+</div>
+</div>
+<div class="font-headline-md text-headline-md font-bold text-[#F59E0B] tabular-nums shrink-0 tracking-tight" id="banner-countdown">
+            00:24
+          </div>
+</div>
+<!-- 24-segment Decaying Progress Bar (5 lit, 19 dark) -->
+<div aria-label="远程启动倒计时进度" class="flex items-center justify-between gap-[3px] w-full" id="decay-bar">
+<script>
+            (function() {
+              const barContainer = document.currentScript.parentElement;
+              for (let i = 0; i < 24; i++) {
+                const seg = document.createElement('div');
+                seg.className = i < 5
+                  ? 'h-1.5 flex-1 rounded-[1px] bg-[#F59E0B]'
+                  : 'h-1.5 flex-1 rounded-[1px] bg-[#261A06]';
+                barContainer.appendChild(seg);
+              }
+            })();
+          </script>
+</div>
+</section>
+<!-- 4. 快捷控制区 -->
+<section class="flex flex-col gap-2.5">
+<div class="flex items-center justify-between">
+<h2 class="font-title-md text-title-md font-semibold text-[#F2F0EA]">快捷控制</h2>
+<button class="font-body-sm text-body-sm text-[#A8A49B] hover:text-[#F2F0EA] px-1.5 py-0.5 rounded transition-colors min-h-[44px] min-w-[44px] flex items-center justify-end">自定义</button>
+</div>
+<div class="grid grid-cols-4 gap-2">
+<!-- 1) 中控锁 (已解锁警示红) -->
+<button class="tactile-keycap-danger rounded-lg py-3 px-1 flex flex-col items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[22px] text-[#161614]" data-icon="lock_open">lock_open</span>
+<span class="font-label-md text-label-md font-semibold text-[#161614]">中控锁</span>
+</button>
+<!-- 2) 远程启动 (琥珀警示点亮态 + 等宽倒计时) -->
+<button class="tactile-keycap-amber rounded-lg py-3 px-1 flex flex-col items-center justify-center gap-1">
+<span class="material-symbols-outlined text-[20px] text-[#F59E0B]" data-icon="power_settings_new">power_settings_new</span>
+<span class="font-label-sm font-medium text-[#FDE68A] text-[11px]">远程启动</span>
+<span class="font-label-sm font-bold text-[#F59E0B] tabular-nums leading-none text-[11px]" id="keycap-countdown">00:24</span>
+</button>
+<!-- 3) 空调 -->
+<button class="tactile-keycap rounded-lg py-3 px-1 flex flex-col items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[22px] text-[#F2F0EA]" data-icon="ac_unit">ac_unit</span>
+<span class="font-label-md text-label-md text-[#F2F0EA]">空调</span>
+</button>
+<!-- 4) 闪灯 -->
+<button class="tactile-keycap rounded-lg py-3 px-1 flex flex-col items-center justify-center gap-1.5">
+<span class="material-symbols-outlined text-[22px] text-[#F2F0EA]" data-icon="highlight">highlight</span>
+<span class="font-label-md text-label-md text-[#F2F0EA]">闪灯</span>
+</button>
+</div>
+</section>
+<!-- 5. 空调与温控凹槽条 -->
+<section class="recessed-groove rounded-lg px-3.5 py-3 flex items-center justify-between gap-2">
+<button class="flex flex-col items-start text-left group min-h-[44px] justify-center">
+<div class="flex items-center gap-1">
+<span class="font-body-md text-body-md font-semibold text-[#F2F0EA]">空调与温控</span>
+<span class="material-symbols-outlined text-[16px] text-[#A8A49B] group-hover:text-[#F2F0EA]" data-icon="chevron_right">chevron_right</span>
+</div>
+<span class="font-body-sm text-body-sm text-[#A8A49B] tabular-nums">车内 24°C</span>
+</button>
+<div class="flex items-center gap-2">
+<button aria-label="降低温度" class="rounded-full bg-[#F2F0EA] text-[#161614] border border-[#F2F0EA] flex items-center justify-center font-label-lg text-label-lg active:translate-y-0.5 transition-transform duration-100 w-11 h-11" id="temp-down">−</button>
+<span class="font-label-lg text-label-lg font-semibold text-[#F2F0EA] tabular-nums w-12 text-center" id="temp-display">22°C</span>
+<button aria-label="升高温度" class="rounded-full bg-[#F2F0EA] text-[#161614] border border-[#F2F0EA] flex items-center justify-center font-label-lg text-label-lg active:translate-y-0.5 transition-transform duration-100 w-11 h-11" id="temp-up">+</button>
+</div>
+</section>
+</main>
+<!-- 6. BottomNavBar -->
+<nav class="fixed bottom-0 left-0 w-full z-50 bg-surface-container-low dark:bg-surface-container-low flex justify-around items-center px-4 py-2">
+<a class="flex flex-col items-center justify-center bg-primary-container dark:bg-primary-container text-on-primary-container dark:text-on-primary-container rounded-lg px-3 py-1.5 active:translate-y-0.5 transition-transform duration-100" href="#car-control">
+<span class="material-symbols-outlined text-[22px]" data-icon="directions_car" data-weight="fill" style="font-variation-settings: 'FILL' 1;">directions_car</span>
+<span class="font-label-sm mt-0.5 text-[11px]">车控</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant px-3 py-1.5 hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface rounded-lg active:translate-y-0.5 transition-transform duration-100" href="#charging">
+<span class="material-symbols-outlined text-[22px]" data-icon="ev_station">ev_station</span>
+<span class="font-label-sm mt-0.5 text-[11px]">充电</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant px-3 py-1.5 hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface rounded-lg active:translate-y-0.5 transition-transform duration-100" href="#trips">
+<span class="material-symbols-outlined text-[22px]" data-icon="route">route</span>
+<span class="font-label-sm mt-0.5 text-[11px]">行程</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-on-surface-variant px-3 py-1.5 hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface rounded-lg active:translate-y-0.5 transition-transform duration-100" href="#profile">
+<span class="material-symbols-outlined text-[22px]" data-icon="person">person</span>
+<span class="font-label-sm mt-0.5 text-[11px]">我的</span>
+</a>
+</nav>
+</div>
+<script>
+    // Temperature control interaction
+    (function() {
+      let temp = 22;
+      const display = document.getElementById('temp-display');
+      document.getElementById('temp-down').addEventListener('click', () => {
+        if (temp > 16) {
+          temp--;
+          display.textContent = temp + '°C';
+        }
+      });
+      document.getElementById('temp-up').addEventListener('click', () => {
+        if (temp < 32) {
+          temp++;
+          display.textContent = temp + '°C';
+        }
+      });
+    })();
+
+    // Refresh button micro-interaction
+    document.getElementById('refresh-btn').addEventListener('click', function() {
+      const icon = this.querySelector('.material-symbols-outlined');
+      icon.style.transition = 'transform 400ms ease';
+      icon.style.transform = 'rotate(360deg)';
+      setTimeout(() => {
+        icon.style.transition = 'none';
+        icon.style.transform = 'rotate(0deg)';
+      }, 420);
+    });
+
+    // Dynamic countdown simulation (24s -> 0s)
+    (function() {
+      let seconds = 24;
+      const bannerEl = document.getElementById('banner-countdown');
+      const keycapEl = document.getElementById('keycap-countdown');
+      const decaySegments = document.getElementById('decay-bar').children;
+
+      setInterval(() => {
+        if (seconds > 0) {
+          seconds--;
+        } else {
+          seconds = 24;
+        }
+        const formatted = '00:' + String(seconds).padStart(2, '0');
+        bannerEl.textContent = formatted;
+        keycapEl.textContent = formatted;
+
+        const litCount = Math.max(1, Math.round((seconds / 120) * 24));
+        for (let i = 0; i < decaySegments.length; i++) {
+          decaySegments[i].className = i < litCount
+            ? 'h-1.5 flex-1 rounded-[1px] bg-[#F59E0B]'
+            : 'h-1.5 flex-1 rounded-[1px] bg-[#261A06]';
+        }
+      }, 1000);
+    })();
+  </script>
+</body></html>

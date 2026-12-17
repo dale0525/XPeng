@@ -60,6 +60,12 @@
         android:name=".bridge.BleKeepAliveService"
         android:exported="false"
         android:foregroundServiceType="connectedDevice|location" />
+      <!-- 手表遥控：把进程抬到前台，让 XMS Wearable SDK 的消息回调与 JS 侧车控逻辑在后台存活。
+           连接/重连在 XmsWatchTransport，车控仍在 JS；没有 SDK 的构建不会启动它。 -->
+      <service
+        android:name=".bridge.XpengWatchService"
+        android:exported="false"
+        android:foregroundServiceType="connectedDevice" />
       <!-- 三档桌面组件：各自的 provider 与 appwidget-provider 元数据一一对应 -->
       <receiver
         android:name=".widgets.WidgetQuick2x2Provider"

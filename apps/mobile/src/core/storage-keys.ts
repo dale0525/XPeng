@@ -31,6 +31,16 @@ export const StorageKey = {
   widgetSnapshot: 'widget.snapshot',
   /** 按账号保存的当前活跃车 vin 的前缀；完整键见 `selectedVinKey`。 */
   selectedVin: 'vehicle.selectedVin',
+  /** 远程启动授权窗口的到期时刻（ms），按车分桶；完整键见 `remoteStartExpiresAtKey`。 */
+  remoteStartExpiresAt: 'vehicle.remoteStartExpiresAt',
+  /** 调试接缝总开关（设置页读写）。 */
+  debugSeams: 'debug.seams',
+  /** 调试注入的模拟远程启动窗口标记（'1' = 窗口由调试接缝注入）。 */
+  debugRemoteStartMock: 'debug.remoteStartMock',
+  /** 调试接缝的在线门禁覆盖：'1' 强制在线 / '0' 强制离线 / 未设置 = 按真实链路。 */
+  debugRemoteStartOnline: 'debug.remoteStartOnline',
+  /** 小米手表 Watch Gateway 的开关；缺省视为关闭，显式开启后才拉起前台服务。 */
+  watchGateway: 'ui.watchGateway',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */
@@ -57,6 +67,18 @@ export function selectedVinKey(uid: string | number): string {
  */
 export function proximityPrefKey(kind: ProximityPrefKind, vin: string | null | undefined): string {
   const base = PROXIMITY_LEGACY_KEY[kind];
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 远程启动窗口到期时刻的存储键，按车分桶。
+ *
+ * vin 为空时退回基础键（与 `proximityPrefKey` 同风格）：冷启动早于车辆列表时
+ * 只能读写这个“不知道哪辆车”的桶，避免凭空给某个 vin 建桶。
+ */
+export function remoteStartExpiresAtKey(vin: string | null | undefined): string {
+  const base = StorageKey.remoteStartExpiresAt;
   const id = typeof vin === 'string' ? vin.trim() : '';
   return id ? `${base}.${id}` : base;
 }

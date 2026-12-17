@@ -211,3 +211,52 @@ export function onNetworkChange(cb: (e: NetworkChangeEvent) => void): () => void
 
 /** 会话与偏好都存这里；键名集中在 `storage-keys.ts` 定义，避免拼错。 */
 export type { ProximityPrefKind } from './storage-keys';
+
+/**
+ * 小米手表 Watch Gateway（`XpengWatch` 原生模块）的 JS 门面。
+ *
+ * 这个模块在未编译 XMS SDK 的构建里也存在：`isAvailable()` 会返回 false，`start()`
+ * 也会返回 available=false。只有 Android 侧把 `src/xms/java` 编进来时才真正工作。
+ */
+export interface WatchNativeStatus {
+  available: boolean;
+  running: boolean;
+  connected: boolean;
+  error?: string | null;
+}
+
+interface WatchNative {
+  isAvailable(): Promise<boolean>;
+  start(): Promise<WatchNativeStatus>;
+  stop(): Promise<void>;
+  getStatus(): Promise<WatchNativeStatus>;
+  send(message: string): Promise<boolean>;
+}
+
+const watchModule = NativeModules.XpengWatch as WatchNative | undefined;
+
+/** 可能为 undefined：调用方必须先判断，普通构建不应强制依赖手表 SDK。 */
+export const watchNative = watchModule;
+
+const watchEmitter = NativeModules.XpengWatch
+  ? new NativeEventEmitter(NativeModules.XpengWatch)
+  : null;
+
+/** 手表发来的原始 UTF-8 JSON 字符串。 */
+export function onWatchMessage(cb: (data: string) => void): () => void {
+  if (!watchEmitter) return () => {};
+  const sub = watchEmitter.addListener('xpeng-watch-message', (event) => {
+    const data = (event as { data?: unknown } | null)?.data;
+    if (typeof data === 'string') cb(data);
+  });
+  return () => sub.remove();
+}
+
+/** 原生通道的连接/权限/错误状态变化。 */
+export function onWatchStatus(cb: (status: WatchNativeStatus) => void): () => void {
+  if (!watchEmitter) return () => {};
+  const sub = watchEmitter.addListener('xpeng-watch-status', (event) =>
+    cb(event as unknown as WatchNativeStatus),
+  );
+  return () => sub.remove();
+}

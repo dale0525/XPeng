@@ -11,9 +11,10 @@ import org.json.JSONArray
  * SharedPreferences("xpeng")，并立刻调 `BaseWidgetProvider.refreshAll()`；这里每次
  * 拼 RemoteViews 都重新读一次，所以组件与首页永远显示同一组指令。
  *
- * 解析规则与 TS 侧 `quick-commands.ts` 的 `parseQuickCommands` 逐条对齐：
- * 只认已知 id、去重、最多 4 项、不足 4 项用默认项补齐。两边不一致会让组件显示的键位
- * 与点下去的动作错位——那是最难排查的一类 bug，所以宁可多写几行也不简化。
+ * 解析规则与 TS 侧 `quick-commands.ts` 的 `parseQuickCommands` 对齐：
+ * 只认已知 id、去重、最多 4 项、不足 4 项用默认项补齐；**组件侧额外过滤 App-only 项**
+ * （`remoteStart` 只能在主 App 内走确认抽屉，组件上不展示也不接受）。两边不一致会让
+ * 组件显示的键位与点下去的动作错位——那是最难排查的一类 bug，所以宁可多写几行也不简化。
  *
  * 图标是 `res/drawable/ic_widget_*.xml`（VectorDrawable，路径取自应用内 Material
  * Symbols 字形）：launcher 进程拿不到应用内自定义字体，字体直出会变豆腐块；矢量图
@@ -57,6 +58,9 @@ object WidgetShortcuts {
 
     /** 未配置时的默认四项，与 `quick-commands.ts` 的 `DEFAULT_CUSTOM_COMMAND_IDS` 一致。 */
     private val DEFAULT_IDS = listOf("doorLock", "acOn", "tailgateOpen", "flash")
+
+    /** 仅主 App 可用的快捷指令，与 TS 侧 `APP_ONLY_COMMAND_IDS` 对应；组件侧一律过滤。 */
+    internal val APP_ONLY_IDS = setOf("remoteStart")
 
     const val SLOT_COUNT = 4
 
@@ -144,14 +148,15 @@ object WidgetShortcuts {
     }
 
     /**
-     * 规整规则与 TS 侧 `parseQuickCommands` 逐条对齐：只认已知 id、去重、最多 4 项、
-     * 不足 4 项用默认项补齐。与 Context / JSON 无关，便于 JVM 单测直接覆盖这条契约——
+     * 规整规则与 TS 侧 `parseQuickCommands` 对齐：只认已知 id、去重、最多 4 项、
+     * 不足 4 项用默认项补齐；组件侧额外过滤 App-only 项（在补位之前过滤，保证输出恒 4 项）。
+     * 与 Context / JSON 无关，便于 JVM 单测直接覆盖这条契约——
      * 两边不一致会让组件显示的键位与点下去的动作错位。
      */
     internal fun normalize(ids: List<String>): List<String> {
         val out = mutableListOf<String>()
         for (id in ids) {
-            if (id.isEmpty() || !META.containsKey(id) || out.contains(id)) continue
+            if (id.isEmpty() || !META.containsKey(id) || id in APP_ONLY_IDS || out.contains(id)) continue
             out.add(id)
             if (out.size == SLOT_COUNT) break
         }

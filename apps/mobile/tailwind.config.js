@@ -68,6 +68,12 @@ module.exports = {
         inset: 'var(--c-inset)',
         hairline: 'var(--c-hairline)',
         accent: 'var(--c-accent)',
+        warning: 'var(--c-warning)',
+        'on-warning': 'var(--c-on-warning)',
+        'warning-container': 'var(--c-warning-container)',
+        'on-warning-container': 'var(--c-on-warning-container)',
+        'remote-start-track': 'var(--c-remote-start-track)',
+        'warning-track': 'var(--c-warning-track)',
       },
       fontFamily: {
         // C1 铝面板：标题/数值 Space Grotesk、正文 Plus Jakarta Sans、标签 Space Mono

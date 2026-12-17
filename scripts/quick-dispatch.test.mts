@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { quickCommandId, type QuickState } from '../apps/mobile/src/ui/quick-dispatch.ts';
+import {
+  REMOTE_START_COMMAND_ID,
+  quickCommandId,
+  type QuickState,
+} from '../apps/mobile/src/ui/quick-dispatch.ts';
 
 const base: QuickState = {
   locked: true,
@@ -27,4 +31,9 @@ test('temp park and static commands map to their real ids', () => {
   assert.equal(quickCommandId('tempPark', base), 'temp.park');
   assert.equal(quickCommandId('flash', base), 'light.flash');
   assert.equal(quickCommandId('horn', base), 'light.horn');
+});
+
+test('remoteStart maps to the sentinel id instead of a static command', () => {
+  assert.equal(REMOTE_START_COMMAND_ID, 'remote.start');
+  assert.equal(quickCommandId('remoteStart', base), REMOTE_START_COMMAND_ID);
 });

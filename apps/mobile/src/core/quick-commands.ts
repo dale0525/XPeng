@@ -12,14 +12,25 @@ export type CustomCommandId =
   | 'sentinelOn'
   | 'horn'
   | 'tailgateOpen'
-  | 'tempPark';
+  | 'tempPark'
+  | 'remoteStart';
 
-/** 14 项快捷指令全集：主 App 的自定义面板与桌面组件共用这一份清单。 */
+/** 15 项快捷指令全集：主 App 的自定义面板与桌面组件共用这一份清单（桌面组件额外过滤 App-only 项）。 */
 export const CUSTOM_COMMAND_IDS: readonly CustomCommandId[] = [
   'doorLock', 'acOn', 'flash', 'horn', 'windowClose', 'windowVent',
   'shadeOpen', 'shadeClose', 'quickCool', 'quickWarm', 'highTempSterilize',
-  'sentinelOn', 'tailgateOpen', 'tempPark',
+  'sentinelOn', 'tailgateOpen', 'tempPark', 'remoteStart',
 ];
+
+/** 仅主 App 可用的快捷指令：桌面组件不展示、原生白名单也不接受。 */
+export const APP_ONLY_COMMAND_IDS: readonly CustomCommandId[] = ['remoteStart'];
+
+const APP_ONLY_IDS = new Set<string>(APP_ONLY_COMMAND_IDS);
+
+/** 该指令是否只能在主 App 内触发（不得从桌面组件下发）。 */
+export function isAppOnlyCommand(id: CustomCommandId | string): boolean {
+  return APP_ONLY_IDS.has(id);
+}
 
 export const DEFAULT_CUSTOM_COMMAND_IDS: readonly CustomCommandId[] = [
   'doorLock', 'acOn', 'tailgateOpen', 'flash',

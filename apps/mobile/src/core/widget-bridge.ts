@@ -23,7 +23,7 @@ import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
 import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import { bleLink } from './ble';
-import { CUSTOM_COMMAND_IDS, type CustomCommandId } from './quick-commands';
+import { CUSTOM_COMMAND_IDS, isAppOnlyCommand, type CustomCommandId } from './quick-commands';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
 
@@ -33,6 +33,18 @@ export type WidgetCommandId = CustomCommandId | 'refresh';
 export type WidgetCommandOutcome =
   | { ok: true }
   | { ok: false; reason: 'anonymous' | 'no-vehicle' | 'unsupported' | 'failed'; detail: string };
+
+/**
+ * 显式覆盖开关类动作的方向。
+ *
+ * 默认情况下 `doorLock` / `acOn` 按手机端实时状态取反；桌面组件的键帽就是这种语义。
+ * 手表端已经根据自己显示的状态给出了「锁车/解锁」或「开/关空调」，所以传入方向可以
+ * 避免手机与手表状态差几秒时把按钮语义翻掉。普通 UI 与组件调用不传，行为不变。
+ */
+export interface WidgetCommandOptions {
+  doorDirection?: 'lock' | 'unlock';
+  acDirection?: 'on' | 'off';
+}
 
 /**
  * 读一次车辆状态的超时。
@@ -60,10 +72,13 @@ export type FeedbackTone = 'pending' | 'ok' | 'error';
  * 组件上那一格会永远停在「正在执行…」（35 秒后才自然过期）。所以任何崩溃都必须
  * 落成一条失败反馈再退出。
  */
-export async function runWidgetCommand(commandId: string): Promise<WidgetCommandOutcome> {
+export async function runWidgetCommand(
+  commandId: string,
+  options?: WidgetCommandOptions,
+): Promise<WidgetCommandOutcome> {
   const id = commandId as WidgetCommandId;
   try {
-    return await executeWidgetCommand(id);
+    return await executeWidgetCommand(id, options);
   } catch (e) {
     xpLog('widget', `command=${id} crashed: ${errText(e)}`, 'e');
     await finish(id, 'error', `失败：${shortError(errText(e))}`).catch(() => {});
@@ -71,10 +86,18 @@ export async function runWidgetCommand(commandId: string): Promise<WidgetCommand
   }
 }
 
-async function executeWidgetCommand(id: WidgetCommandId): Promise<WidgetCommandOutcome> {
+async function executeWidgetCommand(
+  id: WidgetCommandId,
+  options?: WidgetCommandOptions,
+): Promise<WidgetCommandOutcome> {
   if (id !== 'refresh' && !CUSTOM_COMMAND_IDS.includes(id as CustomCommandId)) {
     // 原生点击时已经写过「正在执行…」；这里必须把它改成失败，否则那一格要挂 35 秒
     // 才自然过期。
+    await finish(id, 'error', '失败：不支持的指令');
+    return { ok: false, reason: 'unsupported', detail: id };
+  }
+  if (id !== 'refresh' && isAppOnlyCommand(id)) {
+    // 3A 隔离第二道防线：App-only 指令即使被误传进无界面任务，也绝不触发 BLE/MQTT。
     await finish(id, 'error', '失败：不支持的指令');
     return { ok: false, reason: 'unsupported', detail: id };
   }
@@ -117,7 +140,7 @@ async function executeWidgetCommand(id: WidgetCommandId): Promise<WidgetCommandO
 
   if (id === 'refresh') return refreshSnapshot();
 
-  const resolved = await resolveCommand(id, vehicle);
+  const resolved = await resolveCommand(id, vehicle, options);
   if ('error' in resolved) {
     await finish(id, 'error', resolved.error);
     return { ok: false, reason: resolved.reason, detail: resolved.detail };
@@ -170,9 +193,16 @@ async function refreshSnapshot(): Promise<WidgetCommandOutcome> {
 async function resolveCommand(
   id: CustomCommandId,
   vehicle: Vehicle,
+  options?: WidgetCommandOptions,
 ): Promise<{ def: CommandDef } | { error: string; reason: 'unsupported' | 'failed'; detail: string }> {
   switch (id) {
     case 'doorLock': {
+      if (options?.doorDirection) {
+        const def = COMMAND_BY_ID[options.doorDirection === 'lock' ? 'door.lock' : 'door.unlock'];
+        return def
+          ? { def }
+          : { error: '失败：指令缺失', reason: 'unsupported', detail: 'door.lock' };
+      }
       const dir = await resolveLockDirection();
       if (!dir) {
         return {
@@ -185,6 +215,12 @@ async function resolveCommand(
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'door.lock' };
     }
     case 'acOn': {
+      if (options?.acDirection) {
+        const def = COMMAND_BY_ID[options.acDirection === 'on' ? 'hvac.on' : 'hvac.off'];
+        return def
+          ? { def }
+          : { error: '失败：指令缺失', reason: 'unsupported', detail: 'hvac.on' };
+      }
       const status = await statusForDirection();
       const on = status?.instant?.hvac?.hvac_on === 1;
       const def = COMMAND_BY_ID[on ? 'hvac.off' : 'hvac.on'];
@@ -205,6 +241,8 @@ async function resolveCommand(
       const def = COMMAND_BY_ID[open ? 'trunk.close' : 'trunk.open'];
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'trunk.open' };
     }
+    case 'remoteStart':
+      return { error: '失败：不支持的指令', reason: 'unsupported', detail: id };
     default: {
       const def = COMMAND_BY_ID[STATIC_COMMAND[id]];
       return def
@@ -215,7 +253,7 @@ async function resolveCommand(
 }
 
 /** 非开关类快捷指令 → 真实指令 id；与主 App `quick-dispatch.ts` 的静态映射一致。 */
-const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen'>, string> = {
+const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen' | 'remoteStart'>, string> = {
   flash: 'light.flash',
   horn: 'light.horn',
   windowClose: 'window.up',
@@ -465,6 +503,8 @@ function successText(id: WidgetCommandId, status: VehicleStatus | null): string 
       return '已开启极速升温';
     case 'highTempSterilize':
       return '已开启高温抑菌';
+    case 'remoteStart':
+      return '远程启动';
     case 'refresh':
       return '已刷新';
   }

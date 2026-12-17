@@ -3,6 +3,17 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
 /**
+ * 小米手表互联系（XMS Wearable SDK）是厂商二进制，不随仓库分发。
+ *
+ * 把 `xms-wearable-lib_1.4_release.aar` 放到 `app/libs/` 后，下面的适配层
+ * （`src/xms/java`）会自动参与编译，App 才具备手表通信能力；缺省构建完全不引用
+ * 这个 AAR，`XpengWatchModule` 仍然存在，但只会在 JS 侧报告「不可用」。
+ * 需要显式禁用时传 `-PxpWatchSdk=false`。
+ */
+def xmsWatchAar = file('libs/xms-wearable-lib_1.4_release.aar')
+def xmsWatchEnabled = xmsWatchAar.exists() && project.findProperty('xpWatchSdk')?.toString() != 'false'
+
+/**
  * This is the configuration block to customize your React Native Android app.
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */
@@ -89,6 +100,16 @@ android {
     // 打包成 Defl:N 时图标字体静默失效（所有图标渲染成方框）。
     androidResources {
         noCompress 'ttf', 'otf'
+    }
+
+    sourceSets {
+        main {
+            // 只有 SDK 存在时才把 XmsWatchTransport 编进来；否则
+            // WatchTransportFactory 找不到实现，模块报告不可用。
+            if (xmsWatchEnabled) {
+                java.srcDir 'src/xms/java'
+            }
+        }
     }
 
     defaultConfig {
@@ -182,6 +203,11 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-datasource-rtmp:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+
+    // 小米手表互联系 SDK（本地放置，不入库）；仅当 AAR 存在时编译适配层。
+    if (xmsWatchEnabled) {
+        implementation files(xmsWatchAar)
+    }
 
     // 链路占位判定（BleLinks）是不依赖 Android 的纯逻辑，放 JVM 单测里跑，
     // 不必为它拉起模拟器与虚拟 BLE 外设。
