@@ -10,6 +10,9 @@ import { Icon, type IconName } from '../icons';
 import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner, type CommandOutcome } from '../command-runner';
 import { fiveDoorText, windowPercent } from '../vehicle-summary';
 import { quickCommandId } from '../quick-dispatch';
+import { RemoteStartBanner } from '../remote-start-banner';
+import { REMOTE_START_SHOW_LOCK_NOW } from '../../core/remote-start-service';
+import { bannerVisible, formatMMSS } from '../../core/remote-start';
 
 const CAR_IMAGE = require('../../assets/car/d55a.png');
 const CAR_HALO = require('../../assets/car/car-halo-dark.png');
@@ -30,7 +33,21 @@ const QUICK_META: Record<CustomCommandId, { label: string; icon: IconName }> = {
   horn: { label: '鸣笛', icon: 'volume_up' },
   tailgateOpen: { label: '电动尾门', icon: 'luggage' },
   tempPark: { label: '开启临停', icon: 'local_parking' },
+  remoteStart: { label: '远程启动', icon: 'power_settings_new' },
 };
+
+/** 远程启动窗口视图（App 侧 `useRemoteStartWindow` 唯一订阅后透传）。 */
+export interface RemoteStartView {
+  active: boolean;
+  remainingSec: number;
+  phase: 'normal' | 'warning';
+  litSegments: number;
+}
+
+export interface RemoteFeedbackView {
+  kind: 'success' | 'failed' | 'unconfirmed' | 'idle';
+  text: string;
+}
 
 export function ControlScreen(props: {
   vehicle: Vehicle;
@@ -45,6 +62,11 @@ export function ControlScreen(props: {
   onOpenClimate: () => void;
   onOpenBodySecurity: (section: 'doors' | 'security') => void;
   isOwner: boolean;
+  remoteStart: RemoteStartView;
+  remoteStartAvailable: boolean;
+  remoteStartReason: string | null;
+  onRemoteStartPress: () => void;
+  remoteFeedback?: RemoteFeedbackView | null;
 }): React.JSX.Element {
   const {
     vehicle,
@@ -59,6 +81,11 @@ export function ControlScreen(props: {
     onOpenClimate,
     onOpenBodySecurity,
     isOwner,
+    remoteStart,
+    remoteStartAvailable,
+    remoteStartReason,
+    onRemoteStartPress,
+    remoteFeedback,
   } = props;
 
   const palette = usePalette();
@@ -188,6 +215,14 @@ export function ControlScreen(props: {
     return QUICK_META[id].icon;
   };
 
+  // 横幅的「立即锁车」只在联调开关打开时出现；默认 null 不渲染按钮。
+  const lockNow = REMOTE_START_SHOW_LOCK_NOW ? () => void runner.runId('door.lock') : null;
+  const feedback =
+    remoteFeedback ??
+    (runner.feedback
+      ? { kind: runner.feedback.kind, text: `指令反馈：${runner.feedback.text}` }
+      : null);
+
   return (
     <ScreenScroll bottomInset={bottomInset}>
       {/* 车图展台 */}
@@ -247,6 +282,18 @@ export function ControlScreen(props: {
         </View>
       </View>
 
+      {/* 远程启动倒计时横幅：未生效不渲染、不占高 */}
+      {remoteStart.active && bannerVisible(remoteStart.remainingSec) ? (
+        <View className="mt-3">
+          <RemoteStartBanner
+            remainingSec={remoteStart.remainingSec}
+            tone={remoteStart.phase}
+            onLockNow={lockNow}
+            lockNowBusy={runner.stateOf('door.lock') === 'pending'}
+          />
+        </View>
+      ) : null}
+
       {/* 快捷控制 */}
       <View className="mt-4">
         <View className="flex-row items-center justify-between mb-1.5">
@@ -260,6 +307,17 @@ export function ControlScreen(props: {
         </View>
         <View className="flex-row gap-2">
           {quickCommands.slice(0, 4).map((id) => {
+            if (id === 'remoteStart') {
+              return (
+                <RemoteStartKeycap
+                  key={id}
+                  remoteStart={remoteStart}
+                  available={remoteStartAvailable}
+                  reason={remoteStartReason}
+                  onPress={onRemoteStartPress}
+                />
+              );
+            }
             const pending = stateFor(id) === 'pending';
             const active = activeFor(id);
             const disabled = disabledFor(id);
@@ -277,17 +335,48 @@ export function ControlScreen(props: {
               : highlight
                 ? palette['on-primary']
                 : palette['on-surface'];
+            // 禁用态（尾门无蓝牙/非 DF）不再整卡压 opacity：实色底 + 虚线边框 + 高对比
+            // 文案，低亮度屏幕上也能看清是什么键。点击仍走 runQuick 给出原因提示。
+            if (disabled) {
+              return (
+                <Pressable
+                  key={id}
+                  onPress={() => runQuick(id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={QUICK_META[id].label}
+                  testID={`quick-keycap-${id}`}
+                  className="flex-1 items-center justify-center gap-1.5 py-2.5 px-1 rounded-lg"
+                  style={{
+                    backgroundColor: palette['surface-variant'],
+                    borderWidth: 1,
+                    borderStyle: 'dashed',
+                    borderColor: palette.outline,
+                  }}>
+                  <Text
+                    className="text-[20px] font-icon"
+                    style={{ color: palette['on-surface-variant'] }}>
+                    {Icon[iconFor(id)]}
+                  </Text>
+                  <Text
+                    className="text-[12px] font-body font-medium"
+                    style={{ color: palette['on-surface'] }}
+                    numberOfLines={1}>
+                    {QUICK_META[id].label}
+                  </Text>
+                </Pressable>
+              );
+            }
             return (
               <Keycap
                 key={id}
+                testID={`quick-keycap-${id}`}
                 onPress={() => runQuick(id)}
-                disabled={pending || disabled}
+                disabled={pending}
                 accessibilityLabel={QUICK_META[id].label}
                 className="flex-1 items-center justify-center gap-1.5 py-2.5 px-1 rounded-lg"
                 radius={8}
                 style={{
                   backgroundColor: background,
-                  opacity: disabled ? 0.45 : 1,
                 }}>
                 {/* 已锁止的安全常态用一颗 6dp 绿点指示，与桌面组件的键帽角标同一套语义；
                     未同步态不画点，避免把「不知道」装成「已锁好」。 */}
@@ -416,12 +505,112 @@ export function ControlScreen(props: {
         </Pressable>
       </View>
 
-      {runner.feedback ? (
+      {feedback ? (
         <View className="mt-2">
-          <FeedbackBar kind={runner.feedback.kind} text={`指令反馈：${runner.feedback.text}`} />
+          <FeedbackBar kind={feedback.kind} text={feedback.text} testID="feedback-bar" />
         </View>
       ) : null}
     </ScreenScroll>
+  );
+}
+
+/**
+ * 远程启动键帽：四种态都画在同一个 Pressable 上（不用 Keycap 的 disabled，避免整卡
+ * opacity 把对比度压到 4.5:1 以下）。未生效且门禁不可用时仍可点击——点击会走 App 的
+ * `onRemoteStartPress` 给出具体原因提示。
+ */
+function RemoteStartKeycap({
+  remoteStart,
+  available,
+  reason,
+  onPress,
+}: {
+  remoteStart: RemoteStartView;
+  available: boolean;
+  reason: string | null;
+  onPress: () => void;
+}) {
+  const palette = usePalette();
+  const active = remoteStart.active;
+  const warning = active && remoteStart.phase === 'warning';
+  const degraded = !active && !available;
+
+  const background = active
+    ? warning
+      ? palette['warning-container']
+      : palette.primary
+    : degraded
+      ? palette['surface-variant']
+      : palette.surface;
+  const borderColor = active
+    ? warning
+      ? palette.warning
+      : palette.primary
+    : degraded
+      ? palette.outline
+      : palette.outline;
+  const iconColor = active
+    ? warning
+      ? palette.warning
+      : palette['on-primary']
+    : degraded
+      ? palette['on-surface-variant']
+      : palette['on-surface'];
+  const countdownColor = active
+    ? warning
+      ? palette.warning
+      : palette['on-primary']
+    : palette['on-surface'];
+  const labelColor = active
+    ? warning
+      ? palette['on-warning-container']
+      : palette['on-primary']
+    : degraded
+      ? palette['on-surface']
+      : palette['on-surface'];
+
+  return (
+    <Pressable
+      testID="quick-keycap-remoteStart"
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel="远程启动"
+      accessibilityState={degraded ? { disabled: true } : undefined}
+      accessibilityHint={!active && reason ? reason : undefined}
+      className="flex-1 items-center justify-center gap-1.5 py-2.5 px-1 rounded-lg"
+      style={{
+        backgroundColor: background,
+        borderWidth: 1,
+        borderStyle: degraded ? 'dashed' : 'solid',
+        borderColor,
+      }}>
+      <Text className="text-[20px] font-icon" style={{ color: iconColor }}>
+        {Icon[QUICK_META.remoteStart.icon]}
+      </Text>
+      {active ? (
+        <>
+          <Text
+            className="text-[12px] font-body font-medium tabular-nums"
+            style={{ color: countdownColor }}
+            numberOfLines={1}>
+            {formatMMSS(remoteStart.remainingSec)}
+          </Text>
+          <Text
+            className="text-[10px] font-label"
+            style={{ color: labelColor }}
+            numberOfLines={1}>
+            {QUICK_META.remoteStart.label}
+          </Text>
+        </>
+      ) : (
+        <Text
+          className="text-[12px] font-body font-medium"
+          style={{ color: countdownColor }}
+          numberOfLines={1}>
+          {QUICK_META.remoteStart.label}
+        </Text>
+      )}
+    </Pressable>
   );
 }
 

@@ -13,7 +13,13 @@ export interface QuickState {
   hvacOn: boolean;
 }
 
-const STATIC_COMMAND: Partial<Record<CustomCommandId, string>> = {
+/** 远程启动哨兵 id：不是 `COMMANDS` 里的真实指令，UI 必须走确认抽屉后再下发。 */
+export const REMOTE_START_COMMAND_ID = 'remote.start';
+
+const STATIC_COMMAND: Record<
+  Exclude<CustomCommandId, 'doorLock' | 'tailgateOpen' | 'acOn' | 'sentinelOn' | 'tempPark' | 'remoteStart'>,
+  string
+> = {
   flash: 'light.flash',
   windowClose: 'window.up',
   windowVent: 'window.down',
@@ -37,6 +43,8 @@ export function quickCommandId(id: CustomCommandId, state: QuickState): string |
       return state.sentinelOn ? 'sentinel.off' : 'sentinel.on';
     case 'tempPark':
       return 'temp.park';
+    case 'remoteStart':
+      return REMOTE_START_COMMAND_ID;
     default:
       return STATIC_COMMAND[id] ?? null;
   }

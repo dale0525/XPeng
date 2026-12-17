@@ -67,6 +67,31 @@ import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibration
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
+import {
+  availabilityMessage,
+  formatMMSS,
+  remoteStartAvailability,
+  type RemoteStartEffect,
+} from './src/core/remote-start';
+import {
+  remoteStartStore,
+  type DebugInjectKind,
+  type DebugOnlineMode,
+} from './src/core/remote-start-store';
+import {
+  REMOTE_START_DISABLED_FEEDBACK,
+  REMOTE_START_ENDED_FEEDBACK,
+  REMOTE_START_EXPIRED_FEEDBACK,
+  sendRemoteStart,
+} from './src/core/remote-start-service';
+import { useRemoteStartWindow } from './src/ui/use-remote-start-window';
+import { ConfirmSheet } from './src/ui/confirm-sheet';
+
+/** 远程启动确认抽屉的两条事实行（固定文案，提到模块级避免每次渲染重建）。 */
+const REMOTE_START_FACTS = [
+  { icon: 'lock_clock', label: '2 分钟有效窗口' },
+  { icon: 'directions_car', label: '上车踩刹车挂挡' },
+] as const;
 
 export default function App() {
   return (
@@ -141,6 +166,18 @@ function Shell() {
   const [logBusy, setLogBusy] = useState(false);
   /** 一次性提示（导出位置、清空结果）；与 `unsupported` 分开，措辞才不会被套上「暂不可用」。 */
   const [notice, setNotice] = useState<string | null>(null);
+  /** 远程启动窗口视图（App 是唯一订阅点，向车控页与车身控制 Sheet 透传同一份数据）。 */
+  const remoteStart = useRemoteStartWindow();
+  /** 远程启动的 App 级反馈（窗口结束/到期、下发失败/协议未开通）。 */
+  const [remoteFeedback, setRemoteFeedback] = useState<{
+    kind: 'success' | 'failed' | 'unconfirmed' | 'idle';
+    text: string;
+  } | null>(null);
+  const [remoteStartConfirmVisible, setRemoteStartConfirmVisible] = useState(false);
+  const [remoteStartConfirmBusy, setRemoteStartConfirmBusy] = useState(false);
+  const remoteStartConfirmBusyRef = useRef(false);
+  /** 调试接缝总开关：默认关，release 下不渲染调试分区。 */
+  const [debugSeams, setDebugSeams] = useState(false);
   /**
    * 站位对照采样的当前状态（临时取证用，非功能路径）。
    *
@@ -148,6 +185,21 @@ function Shell() {
    * 连接时不广播，两条测量路径物理互斥，`measureStation` 会先后跑完再恢复原状。
    */
   const updater = useUpdater();
+
+  /** 把 store 返回的一次性 effect 映射为用户可见反馈：结束/到期额外走全局 notice（任意 tab 可见），其余静默。 */
+  const applyRemoteStartEffect = useCallback((effect: RemoteStartEffect) => {
+    if (effect === 'ended-telemetry') {
+      // 车控页的 FeedbackBar 保留，同时用顶部 notice 保证非车控页也能看到。
+      setRemoteFeedback({ kind: 'idle', text: REMOTE_START_ENDED_FEEDBACK });
+      setNotice(REMOTE_START_ENDED_FEEDBACK);
+    } else if (effect === 'ended-expired') {
+      setRemoteFeedback({ kind: 'idle', text: REMOTE_START_EXPIRED_FEEDBACK });
+      setNotice(REMOTE_START_EXPIRED_FEEDBACK);
+    } else if (effect === 'started') {
+      // 窗口开启也要有反馈，保证任意 tab 都能确认「已生效」；3 秒清除沿用 remoteFeedback 机制。
+      setRemoteFeedback({ kind: 'success', text: '远程启动已生效' });
+    }
+  }, []);
 
   useEffect(() => {
     const unsub = sessionStore.subscribe(setSession);
@@ -209,6 +261,10 @@ function Shell() {
       setVerboseLog(on);
       bleLink.setVerboseLog(on);
     }).catch(() => {});
+    // 调试接缝总开关：冷启动读一次，默认隐藏（release 下未打开过就永不显示）。
+    native.storageGet(StorageKey.debugSeams)
+      .then((saved) => setDebugSeams(saved === '1'))
+      .catch(() => {});
     return bleLink.subscribe((state) => {
       setBluetoothPhase(state.phase);
       // `connected` 才是 GATT 链路真实状态（ble.ts 的 uiState 只在
@@ -232,6 +288,13 @@ function Shell() {
     return () => clearTimeout(timer);
   }, [unsupported]);
 
+  // 远程启动反馈 3 秒自动清除；新反馈替换旧反馈时重置计时。
+  useEffect(() => {
+    if (!remoteFeedback) return undefined;
+    const timer = setTimeout(() => setRemoteFeedback(null), 3000);
+    return () => clearTimeout(timer);
+  }, [remoteFeedback]);
+
   const vehicleRef = useRef<Vehicle | null>(null);
   const vehicleOwnerUid = useRef<number | null>(null);
   const vehicleLoadUid = useRef<number | null>(null);
@@ -248,6 +311,11 @@ function Shell() {
   /** 直线召唤/远程查看是否正在使用：切车时只停真正开着的会话（避免白发退出帧）。 */
   const summonOpenRef = useRef(false);
   const remoteViewOpenRef = useRef(false);
+  /**
+   * 已完成 `remoteStartStore.hydrate` 的 vin：只有等于当前车 vin 时才允许遥测喂给
+   * `syncTelemetry`，避免首帧遥测在 hydrate 之前误清/误触发窗口。切车时先清空再置位。
+   */
+  const hydratedVinRef = useRef<string | null>(null);
 
   /** 按账号写「当前选中车 vin」，键名带上 uid，切号不串数据。 */
   const persistSelectedVin = useCallback(async (uid: number, vin: string): Promise<void> => {
@@ -304,6 +372,15 @@ function Shell() {
     setVehicle(next);
     vehicleRef.current = next;
     vehicleOwnerUid.current = uid;
+    // 切车：读回该车自己的远程启动窗口与调试接缝（陈旧持久化由 store 静默清掉）。
+    // 先清 hydrated 标记，hydrate 完成且车未再切走时才置位，避免首帧遥测提前喂给 syncTelemetry。
+    hydratedVinRef.current = null;
+    void remoteStartStore
+      .hydrate(next.vin)
+      .catch(() => {})
+      .finally(() => {
+        if (vehicleRef.current?.vin === next.vin) hydratedVinRef.current = next.vin;
+      });
     if (list) {
       vehiclesRef.current = list;
       setVehicles(list);
@@ -424,6 +501,9 @@ function Shell() {
       setVehicle(null);
       setVehicles([]);
       setVehiclePickerVisible(false);
+      // 登出：把内存里的远程启动窗口/模拟覆盖清掉（按车持久化保留，重登后由 hydrate 恢复）。
+      hydratedVinRef.current = null;
+      void remoteStartStore.hydrate(null).catch(() => {});
       void carLink.disconnect();
       // 登出/重登也走同一条「断开旧车」清理：否则上一账号的扫描、判距标定与常驻
       // 连接会留在进程里，下一个账号一登录就带着别人的车况与阈值。
@@ -457,6 +537,18 @@ function Shell() {
     const unsubStatus = carLink.subscribeStatus((s) => {
       setStatus(s);
       setLatency(carLink.latencyMs);
+      // 远程启动授权窗口：车端遥测 remote_start_status 驱动开启/提前结束。
+      // 仅当该车 hydrate 已完成（hydratedVinRef === 当前 vin）才喂给 syncTelemetry，
+      // 避免 hydrate 之前到来的首帧遥测把持久化里尚未恢复的窗口误清/误触发。
+      const telemetryVin = vehicleRef.current?.vin ?? null;
+      if (telemetryVin !== null && hydratedVinRef.current === telemetryVin) {
+        applyRemoteStartEffect(
+          remoteStartStore.syncTelemetry(
+            s?.instant?.power?.remote_start_status,
+            telemetryVin,
+          ),
+        );
+      }
       // 车速与挡位等车辆状态从这里取；车坐标不再参与判距或扫描决策。
       const drive = s?.interval?.drive;
       // 行驶状态：只看 speed 是否大于 0，不解读单位（任何单位下 0 都是静止）。
@@ -500,7 +592,7 @@ function Shell() {
   // MQTT 建连/心跳/订阅用的是 createMqttAccount 返回的 username/password 与 uid，
   // 不依赖 accessToken。若把 accessToken 放进依赖，每次续期都会断开已在线 MQTT
   // 再重连一次；这里只在登录账号（uid）变化时重建订阅。
-  }, [session.kind === 'active' ? session.session.uid : null, loadVehicleAndConnect]);
+  }, [session.kind === 'active' ? session.session.uid : null, loadVehicleAndConnect, applyRemoteStartEffect]);
 
   // 同一账号续期不重建 MQTT，但首次 myVehicles 失败时要在新 token 下补拉车辆，
   // 否则出地库后仍会永久停在“正在读取车辆信息…”。
@@ -543,13 +635,15 @@ function Shell() {
       // 必须补一次，否则用户看到的是「连接断开」而所有云端车控都发不出去。
       if (next === 'active') {
         void carLink.resume();
+        // 回到前台可能跨过了窗口到期：tick 一次清陈旧窗口并给出「已结束」反馈。
+        applyRemoteStartEffect(remoteStartStore.tick());
         retryVehicleLoad();
         // 回到前台补一次组件重画：后台期间组件上的「执行中…」可能已经过期。
         void native.refreshWidgets().catch(() => 0);
       }
     });
     return () => sub.remove();
-  }, [retryVehicleLoad]);
+  }, [retryVehicleLoad, applyRemoteStartEffect]);
 
   const toggleProximity = (enabled: boolean) => {
     // 手动操作必须落盘：排查「功能为什么会关着」时，只有记录能证明是谁在什么时候关的。
@@ -682,6 +776,106 @@ function Shell() {
     }
   }, [logBusy, refreshLogSize]);
 
+  // 窗口自然到期：1Hz 视图刷新到 0 秒时让 store 清窗口并给出「已结束」反馈。
+  useEffect(() => {
+    if (!remoteStart.active || remoteStart.remainingSec > 0) return;
+    applyRemoteStartEffect(remoteStartStore.tick());
+  }, [remoteStart.active, remoteStart.remainingSec, applyRemoteStartEffect]);
+
+  // 可用性门禁：三道门禁（链路 / 状态同步 / 远程控制权限）+ 调试接缝的在线覆盖。
+  const isOwner = profile !== null && profile.type === 1;
+  const remoteControlPermission = vehicle?.permissions?.remoteControl;
+  const permissionsRemoteControl =
+    remoteControlPermission === undefined
+      ? undefined
+      : remoteControlPermission.isPermanent === true ||
+        (typeof remoteControlPermission.expireTime === 'number' &&
+          remoteControlPermission.expireTime > Date.now());
+  const availability = remoteStartAvailability({
+    link,
+    statusSynced: status !== null,
+    permissionsRemoteControl,
+  });
+  const mockOnline = remoteStart.mockOnline;
+  const remoteStartAvailable =
+    mockOnline === true ? true : mockOnline === false ? false : availability.available;
+  const remoteStartReason = remoteStartAvailable
+    ? null
+    : availabilityMessage(mockOnline === false ? 'offline' : availability.reason);
+
+  /** 远程启动唯一入口：生效中/不可用走顶部 notice，可用则弹 App 级确认抽屉。 */
+  const onRemoteStartPress = useCallback(() => {
+    if (remoteStart.active) {
+      setNotice(`远程启动生效中，剩余 ${formatMMSS(remoteStart.remainingSec)}`);
+      return;
+    }
+    if (!remoteStartAvailable) {
+      setNotice(remoteStartReason ?? '远程启动暂不可用');
+      return;
+    }
+    remoteStartConfirmBusyRef.current = false;
+    setRemoteStartConfirmBusy(false);
+    setRemoteStartConfirmVisible(true);
+  }, [remoteStart.active, remoteStart.remainingSec, remoteStartAvailable, remoteStartReason]);
+
+  const closeRemoteStartConfirm = useCallback(() => {
+    if (remoteStartConfirmBusyRef.current) return;
+    setRemoteStartConfirmVisible(false);
+  }, []);
+
+  const confirmRemoteStart = useCallback(async (): Promise<void> => {
+    if (remoteStartConfirmBusyRef.current) return;
+    const vin = vehicleRef.current?.vin ?? null;
+    if (!vin) {
+      setRemoteStartConfirmVisible(false);
+      return;
+    }
+    remoteStartConfirmBusyRef.current = true;
+    setRemoteStartConfirmBusy(true);
+    try {
+      const result = await sendRemoteStart({ vin });
+      setRemoteStartConfirmVisible(false);
+      if (result.ok) return;
+      if (result.reason === 'disabled') {
+        setRemoteFeedback({ kind: 'unconfirmed', text: REMOTE_START_DISABLED_FEEDBACK });
+      } else {
+        setRemoteFeedback({ kind: 'failed', text: result.message ?? '远程启动下发失败' });
+      }
+    } catch (e) {
+      setRemoteStartConfirmVisible(false);
+      setRemoteFeedback({
+        kind: 'failed',
+        text: e instanceof Error ? e.message : '远程启动下发失败',
+      });
+    } finally {
+      remoteStartConfirmBusyRef.current = false;
+      setRemoteStartConfirmBusy(false);
+    }
+  }, []);
+
+  const toggleDebugSeams = useCallback(() => {
+    const next = !debugSeams;
+    setDebugSeams(next);
+    if (next) {
+      native.storageSet(StorageKey.debugSeams, '1').catch(() => {});
+    } else {
+      native.storageRemove(StorageKey.debugSeams).catch(() => {});
+      // 关闭调试模式：清掉模拟窗口与在线覆盖，回到真实链路。
+      remoteStartStore.clearMock();
+    }
+  }, [debugSeams]);
+
+  const debugRemoteStart = useCallback(
+    (kind: DebugInjectKind) => {
+      applyRemoteStartEffect(remoteStartStore.debugInject(kind));
+    },
+    [applyRemoteStartEffect],
+  );
+
+  const debugOnline = useCallback((mode: DebugOnlineMode) => {
+    remoteStartStore.setDebugOnline(mode);
+  }, []);
+
   const themed = themeVars(scheme);
   if (session.kind === 'loading') {
     return (
@@ -776,7 +970,12 @@ function Shell() {
             // 车主判定不能依赖 myVehicles 的 ownerInfo：真机实测该账号
             // ownerInfo 恒为 null（子账号反而有值），拿它比对会把车主本人判成非车主。
             // 用 userinfoMask 的账号类型：车主本人 type=1，被分享子账号 type=4（均实测）。
-            isOwner={profile !== null && profile.type === 1}
+            isOwner={isOwner}
+            remoteStart={remoteStart}
+            remoteStartAvailable={remoteStartAvailable}
+            remoteStartReason={remoteStartReason}
+            onRemoteStartPress={onRemoteStartPress}
+            remoteFeedback={remoteFeedback}
           />
         ) : tab === 'status' ? (
           <StatusScreen status={status} bottomInset={52 + insets.bottom + 12} />
@@ -817,6 +1016,11 @@ function Shell() {
             onShareLog={shareDiagnostics}
             onSaveLog={saveDiagnostics}
             onClearLog={clearDiagnostics}
+            debugSeams={debugSeams}
+            onToggleDebugSeams={toggleDebugSeams}
+            onDebugRemoteStart={debugRemoteStart}
+            onDebugOnline={debugOnline}
+            mockOnline={mockOnline}
           />
         )}
       </View>
@@ -857,6 +1061,11 @@ function Shell() {
             vehicle={vehicle}
             status={status}
             initialSection={bodySection}
+            remoteStart={remoteStart}
+            remoteStartAvailable={remoteStartAvailable}
+            remoteStartReason={remoteStartReason}
+            onRemoteStartPress={onRemoteStartPress}
+            remoteFeedback={remoteFeedback}
           />
         </>
       ) : null}
@@ -888,6 +1097,19 @@ function Shell() {
           setSuppressionVisible(false);
         }}
         onSave={saveProximity}
+      />
+      <ConfirmSheet
+        visible={remoteStartConfirmVisible}
+        onClose={closeRemoteStartConfirm}
+        busy={remoteStartConfirmBusy}
+        icon="power_settings_new"
+        title="确认远程启动"
+        body="将解锁车门并开启 2 分钟无钥匙启动窗口，请确认车辆周边环境安全"
+        facts={REMOTE_START_FACTS}
+        confirmLabel="确认启动"
+        busyLabel="启动中…"
+        cancelLabel="取消"
+        onConfirm={confirmRemoteStart}
       />
     </View>
   );

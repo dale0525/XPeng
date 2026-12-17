@@ -23,7 +23,7 @@ import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
 import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import { bleLink } from './ble';
-import { CUSTOM_COMMAND_IDS, type CustomCommandId } from './quick-commands';
+import { CUSTOM_COMMAND_IDS, isAppOnlyCommand, type CustomCommandId } from './quick-commands';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
 
@@ -75,6 +75,11 @@ async function executeWidgetCommand(id: WidgetCommandId): Promise<WidgetCommandO
   if (id !== 'refresh' && !CUSTOM_COMMAND_IDS.includes(id as CustomCommandId)) {
     // 原生点击时已经写过「正在执行…」；这里必须把它改成失败，否则那一格要挂 35 秒
     // 才自然过期。
+    await finish(id, 'error', '失败：不支持的指令');
+    return { ok: false, reason: 'unsupported', detail: id };
+  }
+  if (id !== 'refresh' && isAppOnlyCommand(id)) {
+    // 3A 隔离第二道防线：App-only 指令即使被误传进无界面任务，也绝不触发 BLE/MQTT。
     await finish(id, 'error', '失败：不支持的指令');
     return { ok: false, reason: 'unsupported', detail: id };
   }
@@ -205,6 +210,8 @@ async function resolveCommand(
       const def = COMMAND_BY_ID[open ? 'trunk.close' : 'trunk.open'];
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'trunk.open' };
     }
+    case 'remoteStart':
+      return { error: '失败：不支持的指令', reason: 'unsupported', detail: id };
     default: {
       const def = COMMAND_BY_ID[STATIC_COMMAND[id]];
       return def
@@ -215,7 +222,7 @@ async function resolveCommand(
 }
 
 /** 非开关类快捷指令 → 真实指令 id；与主 App `quick-dispatch.ts` 的静态映射一致。 */
-const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen'>, string> = {
+const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen' | 'remoteStart'>, string> = {
   flash: 'light.flash',
   horn: 'light.horn',
   windowClose: 'window.up',
@@ -465,6 +472,8 @@ function successText(id: WidgetCommandId, status: VehicleStatus | null): string 
       return '已开启极速升温';
     case 'highTempSterilize':
       return '已开启高温抑菌';
+    case 'remoteStart':
+      return '远程启动';
     case 'refresh':
       return '已刷新';
   }

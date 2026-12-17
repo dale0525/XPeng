@@ -1,7 +1,7 @@
 /**
  * C1 铝面板（Aluminum Panel）语义色板。
  *
- * 53 个 `--c-*` 键与 `docs/design/5beb7254c9f4458e899af941e19a78e0.html`
+ * 59 个 `--c-*` 键与 `docs/design/5beb7254c9f4458e899af941e19a78e0.html`
  * 的暗色 Token 基准页一一对应：明色是暖铝，暗色是深阳极氧化铝。
  * 组件只写 `bg-surface` 这类语义类，取值由根节点注入的 `--c-*` 变量决定。
  */
@@ -59,6 +59,13 @@ export const LIGHT_COLORS: Record<string, string> = {
   'surface-container-highest': '#DCD8D0',
   'inverse-surface': '#171717',
   'inverse-on-surface': '#F2F0EA',
+  // 远程启动授权窗口：警示语义 + 进度轨（暖琥珀，在 warning-container 上仍可辨）。
+  'warning': '#B45309',
+  'on-warning': '#FFFFFF',
+  'warning-container': '#FEF3C7',
+  'on-warning-container': '#78350F',
+  'remote-start-track': '#DCD8D0',
+  'warning-track': '#EED39A',
 };
 
 /**
@@ -118,6 +125,12 @@ export const DARK_COLORS: Record<string, string> = {
   'surface-container-highest': '#32302C',
   'inverse-surface': '#F2F0EA',
   'inverse-on-surface': '#171717',
+  'warning': '#F59E0B',
+  'on-warning': '#161614',
+  'warning-container': '#3B2809',
+  'on-warning-container': '#FDE68A',
+  'remote-start-track': '#4A4842',
+  'warning-track': '#5C4314',
 };
 
 /** 转成 NativeWind `vars()` 需要的 `--c-*` 键名。 */

@@ -1,5 +1,6 @@
 import type * as React from 'react';
 import type { ReactNode } from 'react';
+import { useRef } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
@@ -55,6 +56,13 @@ export function SettingsScreen(props: {
   onShareLog: () => void | Promise<void>;
   onSaveLog: () => void | Promise<void>;
   onClearLog: () => void | Promise<void>;
+  /** 调试接缝总开关（默认 false，release 下不可见也不渲染调试分区）。 */
+  debugSeams: boolean;
+  onToggleDebugSeams: () => void;
+  onDebugRemoteStart: (kind: 'start-120' | 'start-25' | 'end' | 'clear') => void;
+  onDebugOnline: (mode: 'online' | 'offline' | 'auto') => void;
+  /** 调试接缝的在线门禁覆盖：null = 按真实链路。 */
+  mockOnline: boolean | null;
 }): React.JSX.Element {
   const {
     bottomInset,
@@ -91,8 +99,30 @@ export function SettingsScreen(props: {
     onShareLog,
     onSaveLog,
     onClearLog,
+    debugSeams,
+    onToggleDebugSeams,
+    onDebugRemoteStart,
+    onDebugOnline,
+    mockOnline,
   } = props;
   const palette = usePalette();
+  // 版本行连续点击计数：3 秒内 5 次才切换调试接缝，避免误触（不改变该行显示内容）。
+  const versionTapRef = useRef<{ count: number; firstAt: number }>({ count: 0, firstAt: 0 });
+  const handleVersionTap = () => {
+    const now = Date.now();
+    const state = versionTapRef.current;
+    if (state.count === 0 || now - state.firstAt > 3000) {
+      versionTapRef.current = { count: 1, firstAt: now };
+      return;
+    }
+    const count = state.count + 1;
+    if (count >= 5) {
+      versionTapRef.current = { count: 0, firstAt: 0 };
+      onToggleDebugSeams();
+      return;
+    }
+    versionTapRef.current = { count, firstAt: state.firstAt };
+  };
 
   const linkText =
     linkState === 'online'
@@ -334,14 +364,16 @@ export function SettingsScreen(props: {
 
       <Section title="07 // 关于客户端">
         <Card>
-          <HairlineRow
-            label="当前版本"
-            value={
-              versionName === '—'
-                ? '—'
-                : `v${versionName}${versionCode ? ` (Build ${versionCode})` : ''}`
-            }
-          />
+          <Pressable onPress={handleVersionTap}>
+            <HairlineRow
+              label="当前版本"
+              value={
+                versionName === '—'
+                  ? '—'
+                  : `v${versionName}${versionCode ? ` (Build ${versionCode})` : ''}`
+              }
+            />
+          </Pressable>
           <View className="flex-row items-center justify-between gap-3 px-3 py-2.5">
             <View className="flex-1">
               <Text className="text-[12px] font-body text-on-surface-variant">
@@ -369,6 +401,71 @@ export function SettingsScreen(props: {
           </View>
         </Card>
       </Section>
+
+      {debugSeams ? (
+        <View testID="debug-remote-start-section">
+          <Section title="08 // 远程启动调试">
+            <Card>
+              <View className="px-3 py-2.5 border-b border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  仅本地模拟，零网络 / 零蓝牙；关闭调试模式时自动清空。
+                </Text>
+              </View>
+              <View className="flex-row flex-wrap gap-2 px-3 py-2.5 border-b border-outline-variant">
+                <DebugButton
+                  testID="debug-rs-start-120"
+                  label="模拟生效 120s"
+                  onPress={() => onDebugRemoteStart('start-120')}
+                />
+                <DebugButton
+                  testID="debug-rs-start-25"
+                  label="模拟临期 25s"
+                  onPress={() => onDebugRemoteStart('start-25')}
+                />
+                <DebugButton
+                  testID="debug-rs-end"
+                  label="模拟车端结束"
+                  onPress={() => onDebugRemoteStart('end')}
+                />
+                <DebugButton
+                  testID="debug-rs-clear"
+                  label="清空模拟"
+                  onPress={() => onDebugRemoteStart('clear')}
+                />
+              </View>
+              <View className="px-3 py-2.5">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  {mockOnline === true
+                    ? '在线门禁：放行在线已同步'
+                    : mockOnline === false
+                      ? '在线门禁：模拟离线不可用'
+                      : '在线门禁：按真实链路'}
+                </Text>
+                <View className="flex-row flex-wrap gap-2 mt-2">
+                  <DebugButton
+                    testID="debug-rs-online-on"
+                    label="放行在线已同步"
+                    active={mockOnline === true}
+                    onPress={() => onDebugOnline('online')}
+                  />
+                  <DebugButton
+                    testID="debug-rs-online-off"
+                    label="模拟离线不可用"
+                    active={mockOnline === false}
+                    onPress={() => onDebugOnline('offline')}
+                  />
+                  <DebugButton
+                    testID="debug-rs-online-auto"
+                    label="恢复正常门禁"
+                    active={mockOnline === null}
+                    onPress={() => onDebugOnline('auto')}
+                  />
+                </View>
+              </View>
+            </Card>
+          </Section>
+        </View>
+      ) : null}
     </ScreenScroll>
   );
 }
@@ -385,6 +482,39 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 function Card({ children }: { children: ReactNode }) {
   return (
     <View className="bg-surface-container-high border border-outline-variant">{children}</View>
+  );
+}
+
+function DebugButton({
+  testID,
+  label,
+  active = false,
+  onPress,
+}: {
+  testID: string;
+  label: string;
+  active?: boolean;
+  onPress: () => void;
+}) {
+  const palette = usePalette();
+  return (
+    <Pressable
+      testID={testID}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: active }}
+      className="min-h-[44px] px-3 py-2 items-center justify-center border active:translate-y-[1px]"
+      style={{
+        backgroundColor: active ? palette.primary : palette['surface-container-low'],
+        borderColor: active ? palette.primary : palette.outline,
+      }}>
+      <Text
+        className="text-[11px] font-label"
+        style={{ color: active ? palette['on-primary'] : palette['on-surface'] }}>
+        {label}
+      </Text>
+    </Pressable>
   );
 }
 

@@ -8,8 +8,23 @@ import { Icon, type IconName } from '../icons';
 import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner } from '../command-runner';
 import { fiveDoorText, windowPercent } from '../vehicle-summary';
 import { usePalette } from '../../core/theme';
+import { formatMMSS } from '../../core/remote-start';
 
 const DASH = '—';
+
+export type RemoteStartSummary = {
+  active: boolean;
+  remainingSec: number;
+  phase: 'normal' | 'warning';
+  litSegments: number;
+};
+
+const IDLE_REMOTE_START: RemoteStartSummary = {
+  active: false,
+  remainingSec: 0,
+  phase: 'normal',
+  litSegments: 0,
+};
 
 export function BodySecuritySheet({
   visible,
@@ -17,12 +32,22 @@ export function BodySecuritySheet({
   vehicle,
   status,
   initialSection = 'doors',
+  remoteStart = IDLE_REMOTE_START,
+  remoteStartAvailable = true,
+  remoteStartReason = null,
+  onRemoteStartPress,
+  remoteFeedback = null,
 }: {
   visible: boolean;
   onClose: () => void;
   vehicle: Vehicle;
   status: VehicleStatus | null;
   initialSection?: 'doors' | 'security';
+  remoteStart?: RemoteStartSummary;
+  remoteStartAvailable?: boolean;
+  remoteStartReason?: string | null;
+  onRemoteStartPress?: () => void;
+  remoteFeedback?: { kind: 'success' | 'failed' | 'unconfirmed' | 'idle'; text: string } | null;
 }): React.JSX.Element {
   const runner = useCommandRunner(vehicle);
   const bleConnected = useBleConnected();
@@ -70,12 +95,14 @@ export function BodySecuritySheet({
 
   const stateOf = (id: string) => runner.stateOf(id);
 
-  const feedback = runner.feedback
+  const localFeedback = runner.feedback
     ? { kind: runner.feedback.kind, text: `指令反馈：${runner.feedback.text}` }
     : {
         kind: 'idle' as const,
         text: `指令反馈：${locked ? '车辆已锁止' : unlocked ? '车辆已解锁' : '车辆锁状态未知'}`,
       };
+  const feedback =
+    remoteFeedback && remoteFeedback.text.length > 0 ? remoteFeedback : localFeedback;
 
   return (
     <SheetShell
@@ -84,7 +111,7 @@ export function BodySecuritySheet({
       title="车身控制与安全"
       titleAccent
       height="90%"
-      footer={<FeedbackBar kind={feedback.kind} text={feedback.text} />}>
+      footer={<FeedbackBar testID="feedback-bar" kind={feedback.kind} text={feedback.text} />}>
       <ScrollView
         ref={scrollRef}
         className="flex-1"
@@ -107,7 +134,7 @@ export function BodySecuritySheet({
               </Text>
             </View>
           </View>
-          <View className="flex-row gap-2">
+          <View className="flex-row flex-wrap gap-2.5">
             <DoorKeycap
               icon={unlocked ? 'lock_open' : 'lock'}
               title="中控锁"
@@ -119,13 +146,13 @@ export function BodySecuritySheet({
               onPress={() => void runner.runId(locked ? 'door.unlock' : 'door.lock')}
             />
             {!bleConnected || !bleV2 ? (
-              <View className="flex-1 min-h-[72px] bg-surface-dim border border-dashed border-tertiary-fixed-dim rounded px-2 py-2.5 justify-between opacity-70">
-                <Text className="text-[20px] font-icon text-on-surface-variant">{Icon.luggage}</Text>
+              <View className="basis-[48%] flex-grow min-h-[72px] bg-surface-dim border border-dashed border-tertiary-fixed rounded px-3 py-3 justify-between items-start">
+                <Text className="text-[20px] font-icon text-tertiary">{Icon.luggage}</Text>
                 <View>
-                  <Text className="text-[14px] font-body font-medium text-on-surface-variant leading-tight">
+                  <Text className="text-[14px] font-body font-semibold text-tertiary leading-tight">
                     电动尾门
                   </Text>
-                  <Text className="text-[10px] font-label text-on-surface-variant mt-0.5">
+                  <Text className="text-[10px] font-label text-tertiary mt-0.5" numberOfLines={1}>
                     {!bleV2 ? '仅 DF 车型' : '需蓝牙连接'}
                   </Text>
                 </View>
@@ -145,6 +172,12 @@ export function BodySecuritySheet({
               note="临时停靠"
               pending={stateOf(TEMP_PARK_COMMAND.id) === 'pending'}
               onPress={() => void runner.run(TEMP_PARK_COMMAND)}
+            />
+            <RemoteStartKeycap
+              state={remoteStart}
+              available={remoteStartAvailable}
+              reason={remoteStartReason}
+              onPress={() => onRemoteStartPress?.()}
             />
           </View>
         </View>
@@ -266,7 +299,7 @@ function DoorKeycap({
       onPress={onPress}
       disabled={pending}
       accessibilityLabel={title}
-      className="flex-1 min-h-[72px] rounded px-2 py-2.5 justify-between items-start"
+      className="basis-[48%] flex-grow min-h-[72px] rounded px-3 py-3 justify-between items-start"
       style={{ backgroundColor: background }}>
       {pending ? (
         <SpinnerIcon size={20} color={foreground} />
@@ -289,6 +322,98 @@ function DoorKeycap({
           }}
           numberOfLines={1}>
           {note}
+        </Text>
+      </View>
+    </Keycap>
+  );
+}
+
+function RemoteStartKeycap({
+  state,
+  available,
+  reason,
+  onPress,
+}: {
+  state: RemoteStartSummary;
+  available: boolean;
+  reason: string | null;
+  onPress: () => void;
+}) {
+  const palette = usePalette();
+
+  // 不可用（离线 / 未同步 / 无权限）：实色底 + 虚线边框降级态，不加整卡 opacity，
+  // 仍可点击，由 App 弹出不可用原因提示。
+  if (!available && !state.active) {
+    return (
+      <Pressable
+        testID="body-remote-start-keycap"
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel="远程启动"
+        className="basis-[48%] flex-grow min-h-[72px] rounded bg-surface-dim border border-dashed border-tertiary-fixed px-3 py-3 justify-between items-start">
+        <Text className="text-[20px] font-icon text-tertiary">{Icon.power_settings_new}</Text>
+        <View>
+          <Text className="text-[14px] font-body font-semibold leading-tight text-tertiary">
+            远程启动
+          </Text>
+          <Text className="text-[10px] font-label mt-0.5 text-tertiary" numberOfLines={1}>
+            {reason ?? '暂不可用'}
+          </Text>
+        </View>
+      </Pressable>
+    );
+  }
+
+  // 生效中：常规态 primary 点亮，临期（≤30s）切 warning 警示语义。
+  if (state.active) {
+    const warning = state.phase === 'warning';
+    const background = warning ? palette['warning-container'] : palette.primary;
+    const foreground = warning ? palette['on-warning-container'] : palette['on-primary'];
+    const noteColor = warning ? palette.warning : palette['on-primary'];
+    const borderColor = warning ? palette.warning : palette['primary-fixed-dim'];
+    return (
+      <Keycap
+        testID="body-remote-start-keycap"
+        onPress={onPress}
+        accessibilityLabel="远程启动"
+        borderColor={borderColor}
+        borderBottomWidth={2}
+        className="basis-[48%] flex-grow min-h-[72px] rounded px-3 py-3 justify-between items-start"
+        style={{ backgroundColor: background }}>
+        <Text className="text-[20px] font-icon" style={{ color: foreground }}>
+          {Icon.power_settings_new}
+        </Text>
+        <View>
+          <Text
+            className="text-[14px] font-body font-semibold leading-tight"
+            style={{ color: foreground }}>
+            远程启动
+          </Text>
+          <Text
+            className="text-[10px] font-label mt-0.5 tabular-nums"
+            style={{ color: noteColor }}
+            numberOfLines={1}>
+            {`生效中 · ${formatMMSS(state.remainingSec)}`}
+          </Text>
+        </View>
+      </Keycap>
+    );
+  }
+
+  return (
+    <Keycap
+      testID="body-remote-start-keycap"
+      onPress={onPress}
+      accessibilityLabel="远程启动"
+      className="basis-[48%] flex-grow min-h-[72px] rounded px-3 py-3 justify-between items-start"
+      style={{ backgroundColor: palette['surface-container-low'] }}>
+      <Text className="text-[20px] font-icon text-on-surface">{Icon.power_settings_new}</Text>
+      <View>
+        <Text className="text-[14px] font-body font-semibold leading-tight text-on-surface">
+          远程启动
+        </Text>
+        <Text className="text-[10px] font-label mt-0.5 text-on-surface-variant" numberOfLines={1}>
+          2 分钟启动窗口
         </Text>
       </View>
     </Keycap>

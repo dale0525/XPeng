@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>自定义快捷指令 - XPeng 小鹏友</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#fffbff",
+            "on-error-container": "#93000a",
+            "on-secondary-fixed-variant": "#005323",
+            "on-primary-fixed": "#370e00",
+            "on-tertiary": "#ffffff",
+            "outline-variant": "#e2bfb2",
+            "secondary-container": "#92f5a4",
+            "on-primary-container": "#fffbff",
+            "on-tertiary-fixed": "#001551",
+            "tertiary-fixed-dim": "#b7c4ff",
+            "error-container": "#ffdad6",
+            "on-secondary": "#ffffff",
+            "outline": "#8e7166",
+            "surface-dim": "#dcd9dd",
+            "primary-container": "#cc4900",
+            "on-surface": "#1b1b1e",
+            "inverse-primary": "#ffb599",
+            "inverse-on-surface": "#f3f0f4",
+            "inverse-surface": "#303033",
+            "primary-fixed": "#ffdbce",
+            "on-secondary-fixed": "#00210a",
+            "on-error": "#ffffff",
+            "surface-tint": "#a73a00",
+            "surface-container-highest": "#e4e1e6",
+            "surface-container": "#f0edf1",
+            "tertiary-container": "#4069f2",
+            "primary-fixed-dim": "#ffb599",
+            "background": "#fbf8fc",
+            "surface-container-high": "#eae7eb",
+            "tertiary": "#1d4ed8",
+            "secondary": "#006d30",
+            "surface-bright": "#fbf8fc",
+            "primary": "#a33900",
+            "on-tertiary-fixed-variant": "#0039b5",
+            "surface": "#fbf8fc",
+            "on-primary": "#ffffff",
+            "tertiary-fixed": "#dce1ff",
+            "surface-container-lowest": "#ffffff",
+            "on-background": "#1b1b1e",
+            "surface-container-low": "#f6f2f7",
+            "secondary-fixed-dim": "#79db8d",
+            "on-surface-variant": "#5a4138",
+            "error": "#ba1a1a",
+            "secondary-fixed": "#95f8a7",
+            "on-secondary-container": "#007233",
+            "on-primary-fixed-variant": "#7f2b00",
+            "surface-variant": "#e4e1e6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1.5rem",
+            "gutter": "1rem",
+            "space-md": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem"
+          },
+          "fontFamily": {
+            "display-lg-mobile": [
+              "JetBrains Mono"
+            ],
+            "display-md-mobile": [
+              "JetBrains Mono"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "headline-md": [
+              "Space Grotesk"
+            ],
+            "display-md": [
+              "JetBrains Mono"
+            ],
+            "headline-lg": [
+              "Space Grotesk"
+            ],
+            "label-sm": [
+              "JetBrains Mono"
+            ],
+            "display-lg": [
+              "JetBrains Mono"
+            ],
+            "label-lg": [
+              "JetBrains Mono"
+            ],
+            "body-lg": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Space Grotesk"
+            ]
+          },
+          "fontSize": {
+            "display-lg-mobile": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.03em",
+                "fontWeight": "700"
+              }
+            ],
+            "display-md-mobile": [
+              "32px",
+              {
+                "lineHeight": "36px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "700"
+              }
+            ],
+            "body-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-md": [
+              "24px",
+              {
+                "lineHeight": "30px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "display-md": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "700"
+              }
+            ],
+            "headline-lg": [
+              "32px",
+              {
+                "lineHeight": "38px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.06em",
+                "fontWeight": "500"
+              }
+            ],
+            "display-lg": [
+              "56px",
+              {
+                "lineHeight": "60px",
+                "letterSpacing": "-0.03em",
+                "fontWeight": "700"
+              }
+            ],
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0.04em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-lg": [
+              "16px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "0em",
+                "fontWeight": "600"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      user-select: none;
+    }
+    .keycap-btn {
+      border-bottom-width: 2px;
+    }
+    .keycap-btn:active {
+      transform: translateY(1px);
+      border-bottom-width: 1px;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-high text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col justify-end relative overflow-x-hidden">
+<div class="fixed inset-0 bg-on-surface/45 z-10 pointer-events-none"></div>
+<div class="relative z-20 w-full max-w-[420px] mx-auto bg-surface-container-low border-t border-x border-on-surface rounded-t-lg flex flex-col max-h-[813px]">
+<div class="pt-space-sm pb-space-xs flex justify-center">
+<div class="w-9 h-1 bg-outline-variant rounded-full"></div>
+</div>
+<header class="px-space-md pb-space-sm flex items-center justify-between border-b border-outline-variant">
+<h1 class="font-headline-sm text-headline-sm text-on-surface font-bold tracking-tight">自定义快捷指令</h1>
+<div class="flex items-center gap-space-xs">
+<span class="font-label-sm text-label-sm text-primary font-semibold" id="selected-counter">已选 4 / 4</span>
+<button aria-label="关闭" class="w-11 h-11 flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-highest active:scale-95 transition-transform" type="button">
+<span class="material-symbols-outlined" style="font-size: 22px;">close</span>
+</button>
+</div>
+</header>
+<section class="bg-surface-container-highest px-space-md py-space-sm border-b border-outline-variant">
+<div class="flex items-center justify-between mb-space-xs">
+<span class="font-label-sm text-label-sm text-on-surface-variant">当前键位顺序（01–04）</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">最多 4 个键位</span>
+</div>
+<div class="grid grid-cols-4 gap-1.5 mb-space-xs" id="slot-preview-grid">
+<div class="bg-surface-container-lowest border border-primary border-b-2 rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0">
+<span class="font-label-sm text-label-sm text-primary font-bold leading-none mb-0.5">01</span>
+<span class="font-body-md text-body-md text-on-surface font-medium truncate w-full" style="font-size: 12px; line-height: 16px;">中控锁</span>
+</div>
+<div class="bg-surface-container-lowest border border-primary border-b-2 rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0"><div class="flex items-center justify-between w-full mb-0.5"><span class="font-label-sm text-label-sm text-primary font-bold leading-none">02</span><span class="px-1 py-px bg-primary-fixed/45 border border-primary/40 rounded text-primary font-label-sm leading-none" style="font-size: 9px;">仅 App</span></div><span class="font-body-md text-body-md text-on-surface font-medium truncate w-full" style="font-size: 12px; line-height: 16px;">远程启动</span></div>
+<div class="bg-surface-container-lowest border border-primary border-b-2 rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0">
+<span class="font-label-sm text-label-sm text-primary font-bold leading-none mb-0.5">03</span>
+<span class="font-body-md text-body-md text-on-surface font-medium truncate w-full" style="font-size: 12px; line-height: 16px;">空调</span>
+</div>
+<div class="bg-surface-container-lowest border border-primary border-b-2 rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0">
+<span class="font-label-sm text-label-sm text-primary font-bold leading-none mb-0.5">04</span>
+<span class="font-body-md text-body-md text-on-surface font-medium truncate w-full" style="font-size: 12px; line-height: 16px;">闪灯</span>
+</div>
+</div>
+<p class="font-label-sm text-label-sm text-on-surface-variant leading-tight">同步应用于首页快捷控制与桌面组件（「仅 App 内」指令不同步至桌面）</p>
+</section>
+<main class="flex-1 overflow-y-auto px-space-md py-space-sm">
+<div class="flex items-center justify-between mb-space-sm">
+<span class="font-label-lg text-label-lg text-on-surface font-semibold">可用车辆指令（15）</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant" id="pool-hint">已选满 4 项 · 取消某项后可替换</span>
+</div>
+<div class="grid grid-cols-2 gap-space-sm pb-space-sm" id="command-grid"><button class="cmd-card keycap-btn min-h-[52px] text-left bg-primary-fixed/45 border border-primary rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="lock" data-label="中控锁" data-selected="true" data-short="中控锁" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-primary shrink-0">lock</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">中控锁</span></div><span class="checkbox-box w-4 h-4 rounded border border-primary bg-primary text-on-primary flex items-center justify-center shrink-0"><span class="material-symbols-outlined" style="font-size: 13px;">check</span></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-primary-fixed/45 border border-primary rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="remote_start" data-label="远程启动" data-selected="true" data-short="远程启动" type="button"><div class="flex items-start gap-1.5 min-w-0"><span class="material-symbols-outlined text-primary shrink-0 mt-0.5">power_settings_new</span><div class="flex flex-col min-w-0"><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">远程启动</span><span class="inline-block w-fit mt-0.5 px-1 py-px bg-surface-container-lowest border border-primary/40 rounded text-primary font-label-sm text-label-sm leading-none" style="font-size: 10px;">仅 App 内</span></div></div><span class="checkbox-box w-4 h-4 rounded border border-primary bg-primary text-on-primary flex items-center justify-center shrink-0"><span class="material-symbols-outlined" style="font-size: 13px;">check</span></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-primary-fixed/45 border border-primary rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="ac" data-label="空调开关" data-selected="true" data-short="空调" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-primary shrink-0">ac_unit</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">空调开关</span></div><span class="checkbox-box w-4 h-4 rounded border border-primary bg-primary text-on-primary flex items-center justify-center shrink-0"><span class="material-symbols-outlined" style="font-size: 13px;">check</span></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="trunk" data-label="电动尾门" data-selected="false" data-short="尾门" type="button"><div class="flex items-start gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0 mt-0.5">directions_car</span><div class="flex flex-col min-w-0"><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">电动尾门</span><span class="inline-block w-fit mt-0.5 px-1 py-px bg-surface-container border border-outline-variant rounded text-on-surface-variant font-label-sm text-label-sm leading-none" style="font-size: 10px;">需蓝牙</span></div></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-primary-fixed/45 border border-primary rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="flash" data-label="闪灯" data-selected="true" data-short="闪灯" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-primary shrink-0">highlight</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">闪灯</span></div><span class="checkbox-box w-4 h-4 rounded border border-primary bg-primary text-on-primary flex items-center justify-center shrink-0"><span class="material-symbols-outlined" style="font-size: 13px;">check</span></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="sentry" data-label="开启临停" data-selected="false" data-short="临停" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">local_parking</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">开启临停</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="vent" data-label="车窗通风" data-selected="false" data-short="通风" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">air</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">车窗通风</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="close_win" data-label="关闭车窗" data-selected="false" data-short="关窗" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">window</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">关闭车窗</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="open_sunshade" data-label="打开遮阳帘" data-selected="false" data-short="开遮阳帘" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">wb_sunny</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">打开遮阳帘</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="close_sunshade" data-label="关闭遮阳帘" data-selected="false" data-short="关遮阳帘" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">blinds_closed</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">关闭遮阳帘</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="horn" data-label="鸣笛" data-selected="false" data-short="鸣笛" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">volume_up</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">鸣笛</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="rapid_cool" data-label="极速降温 18°C" data-selected="false" data-short="极速降温" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">severe_cold</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">极速降温 18°C</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="rapid_heat" data-label="极速升温 32°C" data-selected="false" data-short="极速升温" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">thermostat</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">极速升温 32°C</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="sterilize" data-label="高温抑菌 32°C" data-selected="false" data-short="高温抑菌" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">cleaning_services</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">高温抑菌 32°C</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button><button class="cmd-card keycap-btn min-h-[52px] text-left bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm flex items-center justify-between gap-1.5 transition-colors" data-id="sentry_mode" data-label="哨兵模式" data-selected="false" data-short="哨兵模式" type="button"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-on-surface-variant shrink-0">security</span><span class="font-body-md text-body-md text-on-surface font-medium leading-tight">哨兵模式</span></div><span class="checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span></button></div>
+</main>
+<footer class="px-space-md py-space-sm bg-surface-container-low border-t border-outline-variant flex items-center gap-space-sm">
+<button class="keycap-btn flex-1 h-11 bg-surface-container-lowest border border-on-surface rounded-lg font-body-md text-body-md font-semibold text-on-surface hover:bg-surface-container-high transition-colors" type="button">
+        取消
+      </button>
+<button class="keycap-btn flex-1 h-11 bg-primary border border-on-primary-fixed rounded-lg font-body-md text-body-md font-semibold text-on-primary hover:bg-primary-container transition-colors" type="button">
+        保存配置
+      </button>
+</footer>
+</div>
+<script>
+    const cards = document.querySelectorAll('.cmd-card');
+    const counterEl = document.getElementById('selected-counter');
+    const hintEl = document.getElementById('pool-hint');
+    const slotGrid = document.getElementById('slot-preview-grid');
+
+    function updateUI() {
+      const selected = Array.from(cards).filter(c => c.dataset.selected === 'true');
+      counterEl.textContent = `已选 ${selected.length} / 4`;
+      hintEl.textContent = selected.length >= 4
+        ? '已选满 4 项 · 取消某项后可替换'
+        : `还可选择 ${4 - selected.length} 项`;
+
+      slotGrid.innerHTML = '';
+      for (let i = 0; i < 4; i++) {
+        const num = `0${i + 1}`;
+        const item = selected[i];
+        const div = document.createElement('div');
+        if (item) {
+          div.className = 'bg-surface-container-lowest border border-primary border-b-2 rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0';
+          div.innerHTML = `
+            <span class="font-label-sm text-label-sm text-primary font-bold leading-none mb-0.5">${num}</span>
+            <span class="font-body-md text-body-md text-on-surface font-medium truncate w-full" style="font-size: 12px; line-height: 16px;">${item.dataset.short}</span>
+          `;
+        } else {
+          div.className = 'bg-surface-container border border-outline-variant rounded-lg px-1.5 py-1.5 flex flex-col items-start min-w-0 opacity-60';
+          div.innerHTML = `
+            <span class="font-label-sm text-label-sm text-on-surface-variant font-bold leading-none mb-0.5">${num}</span>
+            <span class="font-body-md text-body-md text-on-surface-variant truncate w-full" style="font-size: 12px; line-height: 16px;">空槽位</span>
+          `;
+        }
+        slotGrid.appendChild(div);
+      }
+    }
+
+    cards.forEach(card => {
+      card.addEventListener('click', () => {
+        const isSelected = card.dataset.selected === 'true';
+        const selectedCount = Array.from(cards).filter(c => c.dataset.selected === 'true').length;
+
+        if (!isSelected && selectedCount >= 4) {
+          return;
+        }
+
+        card.dataset.selected = isSelected ? 'false' : 'true';
+        const icon = card.querySelector('.material-symbols-outlined');
+        const box = card.querySelector('.checkbox-box');
+
+        if (card.dataset.selected === 'true') {
+          card.classList.remove('bg-surface-container-lowest', 'border-outline-variant');
+          card.classList.add('bg-primary-fixed/45', 'border-primary');
+          icon.classList.remove('text-on-surface-variant');
+          icon.classList.add('text-primary');
+          box.className = 'checkbox-box w-4 h-4 rounded border border-primary bg-primary text-on-primary flex items-center justify-center shrink-0';
+          box.innerHTML = '<span class="material-symbols-outlined" style="font-size: 13px;">check</span>';
+        } else {
+          card.classList.remove('bg-primary-fixed/45', 'border-primary');
+          card.classList.add('bg-surface-container-lowest', 'border-outline-variant');
+          icon.classList.remove('text-primary');
+          icon.classList.add('text-on-surface-variant');
+          box.className = 'checkbox-box w-4 h-4 rounded border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0';
+          box.innerHTML = '';
+        }
+
+        updateUI();
+      });
+    });
+  </script>
+</body></html>

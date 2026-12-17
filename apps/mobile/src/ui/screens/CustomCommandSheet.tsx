@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type * as React from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Keycap, SheetShell } from '../components';
+import { AppOnlyTag } from '../app-only-tag';
 import { Icon } from '../icons';
 import {
   canSaveQuickCommands,
@@ -17,10 +18,12 @@ export const CUSTOM_COMMAND_OPTIONS: ReadonlyArray<{
   label: string;
   short: string;
   icon: keyof typeof Icon;
+  appOnly?: boolean;
+  badge?: string;
 }> = [
   { id: 'doorLock', label: '中控锁', short: '中控锁', icon: 'lock' },
   { id: 'acOn', label: '空调开关', short: '空调', icon: 'ac_unit' },
-  { id: 'tailgateOpen', label: '电动尾门 · 蓝牙', short: '电动尾门', icon: 'bluetooth' },
+  { id: 'tailgateOpen', label: '电动尾门', short: '电动尾门', icon: 'bluetooth', badge: '需蓝牙' },
   { id: 'flash', label: '闪灯', short: '闪灯', icon: 'flashlight_on' },
   { id: 'tempPark', label: '开启临停', short: '开启临停', icon: 'local_parking' },
   { id: 'windowVent', label: '车窗通风', short: '车窗通风', icon: 'air' },
@@ -32,6 +35,7 @@ export const CUSTOM_COMMAND_OPTIONS: ReadonlyArray<{
   { id: 'quickWarm', label: '极速升温 32°C', short: '极速升温', icon: 'local_fire_department' },
   { id: 'highTempSterilize', label: '高温抑菌 32°C', short: '高温抑菌', icon: 'sanitizer' },
   { id: 'sentinelOn', label: '哨兵模式', short: '哨兵模式', icon: 'visibility' },
+  { id: 'remoteStart', label: '远程启动', short: '远程启动', icon: 'power_settings_new', appOnly: true },
 ];
 
 const MAX_COMMANDS = 4;
@@ -98,26 +102,37 @@ export function CustomCommandSheet(props: {
       <View className="px-4 py-3 bg-surface-dim border-b border-outline-variant">
         <View className="flex-row items-center justify-between mb-2">
           <Text className="text-[10px] font-label text-on-surface-variant">当前键位顺序（01–04）</Text>
-          <Text className="text-[10px] font-label text-on-surface-variant">MAX 4 SLOTS</Text>
+          <Text className="text-[10px] font-label text-on-surface-variant">最多 4 个键位</Text>
         </View>
         <View className="flex-row gap-2">
           {Array.from({ length: 4 }).map((_, index) => {
             const id = draft[index];
             const option = CUSTOM_COMMAND_OPTIONS.find((item) => item.id === id);
             const filled = option !== undefined;
+            const appOnly = option?.appOnly === true;
+            const indexText = (
+              <Text
+                className="text-[10px] font-label tabular-nums font-bold"
+                style={{ color: filled ? palette['primary-fixed-dim'] : palette['on-surface-variant'] }}>
+                {`0${index + 1}`}
+              </Text>
+            );
             return (
               <View
                 key={index}
-                className="flex-1 h-[52px] p-1.5 justify-between border"
+                className="flex-1 h-[52px] px-1 py-1.5 justify-between border"
                 style={{
                   backgroundColor: filled ? palette['surface-container-low'] : palette['surface-container'],
                   borderColor: filled ? palette.primary : palette['outline-variant'],
                 }}>
-                <Text
-                  className="text-[10px] font-label tabular-nums font-bold"
-                  style={{ color: filled ? palette['primary-fixed-dim'] : palette['on-surface-variant'] }}>
-                  {`0${index + 1}`}
-                </Text>
+                {appOnly ? (
+                  <View className="flex-row items-center justify-between">
+                    {indexText}
+                    <AppOnlyTag testID="custom-slot-remoteStart-badge" />
+                  </View>
+                ) : (
+                  indexText
+                )}
                 <Text
                   className="text-[11px] font-body font-medium"
                   style={{ color: filled ? palette['on-surface'] : palette['on-surface-variant'] }}
@@ -129,13 +144,13 @@ export function CustomCommandSheet(props: {
           })}
         </View>
         <Text className="text-[10px] font-label text-on-surface-variant mt-2">
-          同步应用于首页快捷控制与桌面组件
+          同步应用于首页快捷控制与桌面组件（「仅 App 内」指令不同步至桌面）
         </Text>
       </View>
 
       <View className="px-4 py-3">
         <View className="flex-row items-center justify-between mb-1">
-          <Text className="text-[10px] font-label text-on-surface-variant">可用车辆指令（14）</Text>
+          <Text className="text-[10px] font-label text-on-surface-variant">可用车辆指令（15）</Text>
           <Text className="text-[10px] font-label text-on-surface-variant">
             {draft.length >= MAX_COMMANDS ? '已选满 4 项 · 取消某项后可替换' : `已选 ${draft.length} 项`}
           </Text>
@@ -157,33 +172,51 @@ export function CustomCommandSheet(props: {
           return (
             <Pressable
               key={option.id}
+              testID={option.id === 'remoteStart' ? 'custom-command-remoteStart' : undefined}
               onPress={() => toggle(option.id)}
               accessibilityRole="checkbox"
               accessibilityState={{ checked: selectedOption }}
-              className="basis-[47.5%] flex-grow min-h-[44px] px-2.5 py-2.5 flex-row items-center justify-between gap-2 border active:translate-y-[1px]"
+              className="basis-[47.5%] flex-grow min-h-[52px] px-2.5 py-2.5 flex-row items-center justify-between gap-2 border active:translate-y-[1px]"
               style={{
-                backgroundColor: palette['surface-container-low'],
+                // 选中卡 = primary-fixed/45（45% ≈ 0x73）底 + primary 边；未选卡 = surface-container-lowest + outline-variant。
+                backgroundColor: selectedOption
+                  ? `${palette['primary-fixed']}73`
+                  : palette['surface-container-lowest'],
                 borderColor: selectedOption ? palette.primary : palette['outline-variant'],
               }}>
-              <View className="flex-row items-center gap-1.5 flex-shrink">
+              <View className="flex-row items-center gap-1.5 flex-1 min-w-0">
                 <Text
-                  className="text-[16px] font-icon"
-                  style={{ color: selectedOption ? palette['on-surface'] : palette['on-surface-variant'] }}>
+                  className="text-[16px] font-icon shrink-0"
+                  style={{ color: selectedOption ? palette.primary : palette['on-surface-variant'] }}>
                   {Icon[option.icon]}
                 </Text>
-                <Text
-                  className="text-[12px] font-body"
-                  style={{ color: palette['on-surface'] }}
-                  numberOfLines={1}
-                  ellipsizeMode="tail">
-                  {option.label}
-                </Text>
+                <View className="flex-shrink min-w-0">
+                  <Text
+                    className="text-[12px] font-body"
+                    style={{ color: palette['on-surface'] }}
+                    numberOfLines={1}
+                    ellipsizeMode="tail">
+                    {option.label}
+                  </Text>
+                  {option.appOnly ? (
+                    <View className="mt-0.5">
+                      <AppOnlyTag />
+                    </View>
+                  ) : null}
+                  {option.badge ? (
+                    <View className="mt-0.5">
+                      <AppOnlyTag label={option.badge} tone="neutral" />
+                    </View>
+                  ) : null}
+                </View>
               </View>
               <View
-                className="w-4 h-4 items-center justify-center border"
+                className="w-4 h-4 shrink-0 items-center justify-center border"
                 style={{
-                  backgroundColor: selectedOption ? palette.accent : palette['surface-dim'],
-                  borderColor: selectedOption ? palette.primary : palette['outline-variant'],
+                  backgroundColor: selectedOption
+                    ? palette.primary
+                    : palette['surface-container-lowest'],
+                  borderColor: selectedOption ? palette.primary : palette['outline'],
                 }}>
                 {selectedOption ? (
                   <Text className="text-[12px] font-icon text-on-primary">{Icon.check}</Text>

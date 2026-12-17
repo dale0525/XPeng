@@ -2,14 +2,16 @@ package com.logiconsole.xpcarinfo.widgets
 
 import com.logiconsole.xpcarinfo.R
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 组件键位规整规则必须与 TS 侧 `parseQuickCommands` 一致。
+ * 组件键位规整规则必须与 TS 侧 `parseQuickCommands` 一致，并额外过滤 App-only 项。
  *
  * 不一致的后果不是崩溃，而是组件上显示的键位与点下去的动作错位——用户在组件上点
  * 「闪灯」，实际发出去的是别的指令。所以这些用例与 `scripts/quick-commands.test.mts`
- * 逐条对应。
+ * 逐条对应；`remoteStart` 只能在主 App 走确认抽屉，组件侧不展示也不接受。
  */
 class WidgetShortcutsTest {
     private val defaults = listOf("doorLock", "acOn", "tailgateOpen", "flash")
@@ -59,6 +61,27 @@ class WidgetShortcutsTest {
     }
 
     @Test
+    fun filtersAppOnlyRemoteStartAndFillsTheSlotWithADefault() {
+        val saved = listOf("doorLock", "remoteStart", "acOn", "flash")
+        assertEquals(
+            listOf("doorLock", "acOn", "flash", "tailgateOpen"),
+            WidgetShortcuts.normalize(saved),
+        )
+    }
+
+    @Test
+    fun remoteStartOnlyConfigFallsBackToTheFourDefaults() {
+        assertEquals(defaults, WidgetShortcuts.normalize(listOf("remoteStart")))
+        assertEquals(defaults, WidgetShortcuts.normalize(listOf("remoteStart", "remoteStart")))
+    }
+
+    @Test
+    fun historicalConfigWithoutRemoteStartIsUnchanged() {
+        val saved = listOf("flash", "acOn", "doorLock", "tailgateOpen")
+        assertEquals(saved, WidgetShortcuts.normalize(saved))
+    }
+
+    @Test
     fun supportsAllFourteenQuickCommands() {
         val all = listOf(
             "doorLock", "acOn", "tailgateOpen", "flash", "tempPark", "windowVent", "windowClose",
@@ -68,7 +91,10 @@ class WidgetShortcutsTest {
         assertEquals(14, all.size)
         for (id in all) {
             // 每一项都必须被认作已知 id（未知 id 会被替换成默认项，那样这个断言会失败）。
+            assertTrue(id, WidgetShortcuts.isKnown(id))
             assertEquals(listOf(id), WidgetShortcuts.normalize(listOf(id)).take(1))
         }
+        assertFalse(WidgetShortcuts.isKnown("remoteStart"))
+        assertTrue(WidgetShortcuts.APP_ONLY_IDS.contains("remoteStart"))
     }
 }

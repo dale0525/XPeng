@@ -1,0 +1,24 @@
+{
+  "name": "xpeng-issue8-remote-start-countdown",
+  "description": "XPeng 小鹏友 Issue #8 远程启动临期警示横幅取证（Android 原生，截图型剧本）。前置：设置→07 版本行 5 连击已开启『08 远程启动调试』。注入临期 25s→回车控→截图核对琥珀警示『远程启动即将结束』与等宽倒计时。注意：本剧本注入后横幅进入逐秒刷新态，Android uiautomator 在持续动画期间 dump 会超时，故注入后仅截图取证、不做可访问性断言；运行本剧本后需等待 ~26s 让窗口自然归零再执行其它需 dump 的步骤。（常规态与自然归零另行截图取证。）零网络/零蓝牙。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 就绪", "action": "wait", "ms": 600 },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待车控渲染", "action": "wait", "ms": 400 },
+    { "name": "进入设置", "action": "click", "target": "设置" },
+    { "name": "等待设置渲染", "action": "wait", "ms": 700 },
+    { "name": "上滑到调试区1", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
+    { "name": "上滑到调试区2", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
+    { "name": "等待调试区", "action": "wait", "ms": 400 },
+    { "name": "清空模拟(初始复位)", "action": "click", "target": "debug-rs-clear" },
+    { "name": "等待", "action": "wait", "ms": 300 },
+    { "name": "注入临期25s", "action": "click", "target": "debug-rs-start-25" },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待横幅渲染", "action": "wait", "ms": 600 },
+    { "name": "截图临期警示横幅", "action": "wait", "ms": 250, "screenshot": "viewport" }
+  ]
+}
