@@ -19,7 +19,7 @@ import {
   NETWORK_SWITCH_DEBOUNCE_MS,
   nextMqttReconnectDelay,
 } from '@xpeng/protocol/src/mqtt-reconnect';
-import { onMqttDisconnect, onMqttMessage, onMqttReconnectDue, onNetworkChange, native, xpLog } from './native';
+import { nativeTimeoutScheduler, onMqttDisconnect, onMqttMessage, onMqttReconnectDue, onNetworkChange, native, xpLog } from './native';
 import {
   beginGeneration,
   createVehicleRuntime,
@@ -57,6 +57,14 @@ class CarLink {
    * `work/live/p2-probe.jsonl:1-2`）。若第一段就到点删条目，第二段永远配不上。
    */
   private pending = new Map<string, (r: CommandResult) => boolean>();
+  /**
+   * 每条在途请求的超时计时取消函数。
+   *
+   * 超时改由原生 Handler 计时（RN setTimeout 在后台/息屏会暂停，会让按钮永远停在
+   * 「下发中」）。计时成功/回执/发布失败后必须取消，否则原生侧会攒下一堆已无用的
+   * 计时器，还会在旧 id 上误触发。
+   */
+  private pendingTimers = new Map<string, () => void>();
   private unsubs: Array<() => void> = [];
   private account: MqttAccount | null = null;
   private statusListeners = new Set<(s: VehicleStatus) => void>();
@@ -130,6 +138,13 @@ class CarLink {
     // 取消原生退避计时器（没有在跑时是空操作）。RN 的 setTimeout 后台被冻结，
     // 见 scheduleReconnect：计时全部放原生 Handler。
     void native.cancelMqttReconnect(CONNECTION_ID).catch(() => {});
+  }
+
+  private clearPendingTimer(msgId: string): void {
+    const cancel = this.pendingTimers.get(msgId);
+    if (!cancel) return;
+    this.pendingTimers.delete(msgId);
+    cancel();
   }
 
   private ensureNetworkListener() {
@@ -385,16 +400,18 @@ class CarLink {
         resolve(gen === this.runtime.generation ? r : { msgId, ok: false, error: '车辆已切换' });
         return true;
       });
-      setTimeout(() => {
+      this.pendingTimers.set(msgId, nativeTimeoutScheduler.schedule(timeoutMs, () => {
         if (this.pending.delete(msgId)) {
+          this.pendingTimers.delete(msgId);
           resolve({ msgId, ok: false, error: '车辆未回执（超时）' });
         }
-      }, timeoutMs);
+      }));
     });
     try {
       await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.runtime.uid), payload);
     } catch (e) {
       this.pending.delete(msgId);
+      this.clearPendingTimer(msgId);
       return { msgId, ok: false, error: e instanceof Error ? e.message : String(e) };
     }
     return waiter;
@@ -431,9 +448,12 @@ class CarLink {
         resolve(r.echo as VehicleStatus);
         return true;
       });
-      setTimeout(() => {
-        if (this.pending.delete(msgId)) resolve(null);
-      }, timeoutMs);
+      this.pendingTimers.set(msgId, nativeTimeoutScheduler.schedule(timeoutMs, () => {
+        if (this.pending.delete(msgId)) {
+          this.pendingTimers.delete(msgId);
+          resolve(null);
+        }
+      }));
     });
     const t0 = Date.now();
     this.runtime.statusQueryAt = t0;
@@ -444,6 +464,7 @@ class CarLink {
       // 回调的删除（timer 仍会跑，但 `pending.delete` 返回 false 时 resolve 永远不会发生），
       // 而 Map 条目会一直留到进程退出。
       this.pending.delete(msgId);
+      this.clearPendingTimer(msgId);
       xpLog(
         'mqtt',
         `readStatus publish failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -539,11 +560,15 @@ class CarLink {
       echo: content,
       error: code !== 200 && code !== undefined ? `车辆返回 ${code}` : undefined,
     });
-    if (done) this.pending.delete(msg.msg_ref);
+    if (done) {
+      this.pending.delete(msg.msg_ref);
+      this.clearPendingTimer(msg.msg_ref);
+    }
   }
 
   private failAllPending(reason: string) {
-    for (const resolve of Array.from(this.pending.values())) {
+    for (const [msgId, resolve] of Array.from(this.pending.entries())) {
+      this.clearPendingTimer(msgId);
       resolve({ msgId: '', ok: false, error: reason });
     }
     this.pending.clear();

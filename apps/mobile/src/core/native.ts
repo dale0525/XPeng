@@ -10,6 +10,7 @@
  * XPSession 作 TAG，一条 `adb logcat -s XPSession` 就能收全续期链路。
  */
 import { NativeEventEmitter, NativeModules } from 'react-native';
+import { NativeTimerScheduler } from '@xpeng/protocol/src/timers';
 import { StorageKey, selectedVinKey } from './storage-keys';
 
 /** 存储键名在 `storage-keys.ts` 里唯一定义（零依赖，可被 Node 单测直接 import）。 */
@@ -38,6 +39,9 @@ const Native = NativeModules.XpengNet as {
   /** 断线退避重连：用原生 Handler 计时（RN setTimeout 后台被冻结），到点发 xpeng-mqtt-reconnect-due。 */
   scheduleMqttReconnect(id: string, delayMs: number): Promise<null>;
   cancelMqttReconnect(id: string): Promise<null>;
+  /** 通用一次性原生计时器：到点发 xpeng-timer-due（key 由 JS 生成且唯一）。 */
+  scheduleTimer(key: string, delayMs: number): Promise<null>;
+  cancelTimer(key: string): Promise<null>;
   storageGet(key: string): Promise<string | null>;
   storageSet(key: string, value: string): Promise<void>;
   storageRemove(key: string): Promise<void>;
@@ -113,6 +117,28 @@ export async function clearLog(): Promise<void> {
   await requireLogBridge().clearLog();
 }
 
+interface SystemSettingsNative {
+  openBatteryOptimizationSettings(): Promise<null>;
+  openAppDetailsSettings(): Promise<null>;
+}
+
+const settingsBridge = NativeModules.XpengBle as SystemSettingsNative | undefined;
+
+function requireSettingsBridge(): SystemSettingsNative {
+  if (!settingsBridge) throw new Error('XpengBle 原生模块未注册：无法打开系统设置');
+  return settingsBridge;
+}
+
+/** 打开系统电池优化设置（优先弹「允许忽略电池优化」对话框，ROM 不支持时退回应用详情）。 */
+export async function openBatteryOptimizationSettings(): Promise<void> {
+  await requireSettingsBridge().openBatteryOptimizationSettings();
+}
+
+/** 打开本应用的应用详情页（厂商自启动/后台运行开关通常在这里）。 */
+export async function openAppDetailsSettings(): Promise<void> {
+  await requireSettingsBridge().openAppDetailsSettings();
+}
+
 /**
  * 按账号读「当前选中车 vin」。键名带 uid（`vehicle.selectedVin.<uid>`），切号不串数据。
  *
@@ -129,6 +155,20 @@ export async function writeSelectedVin(uid: string | number, vin: string): Promi
 }
 
 const emitter = new NativeEventEmitter(NativeModules.XpengNet);
+
+/**
+ * 关键超时的原生计时入口。
+ *
+ * BLE 握手/指令回执、靠近动作重试等待、MQTT 命令回执都挂在这一个调度器上：RN 的
+ * setTimeout 在后台/息屏会停，原生 Handler 在前台服务持唤醒锁时照常执行。
+ */
+export const nativeTimeoutScheduler = new NativeTimerScheduler({
+  schedule: (key, delayMs) => Native.scheduleTimer(key, delayMs),
+  cancel: (key) => Native.cancelTimer(key),
+}, 'timer');
+emitter.addListener('xpeng-timer-due', (e) => {
+  nativeTimeoutScheduler.handleDue((e as unknown as { key: string }).key);
+});
 
 export interface MqttEvent {
   id: string;

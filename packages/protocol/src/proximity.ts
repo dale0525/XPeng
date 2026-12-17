@@ -57,6 +57,13 @@ export interface ProximityConfig {
    * 那 8 s 永远凑不满，车就一直不锁。设 0 关闭该判据。
    */
   missingLockMs?: number;
+  /**
+   * 一次动作最终失败后，同一方向动作的冷却时间（ms）。
+   *
+   * 防止车不可达/认证持续失败时「失败 → 回滚 → 完整重试链 + 云端兜底 → 再失败」
+   * 的无休止循环。冷却期内同向动作不再触发；真实信号仍参与校准。默认 30 s。
+   */
+  actionRetryCooldownMs?: number;
 }
 
 export const DEFAULT_PROXIMITY_CONFIG: ProximityConfig = {
@@ -88,6 +95,9 @@ export const DEFAULT_PROXIMITY_CONFIG: ProximityConfig = {
   // 取 9 s 比 leaveMs 的 8 s 稍长：正常走远应先由阈值在 8 s 触发，这条只在
   // "阈值还没来得及凑满就断链"时接管，不应比阈值路径更早误判。
   missingLockMs: 9000,
+  // 动作最终失败后的同向冷却：避免一次失败回滚后立刻再次触发同一动作，
+  // 尤其是在地下车库/手机离线时 BLE 与云端都不可达的场景。
+  actionRetryCooldownMs: 30_000,
 };
 
 /**
@@ -157,6 +167,10 @@ export class ProximityTracker {
   private recentMisses: boolean[] = [];
   /** 连续收不到读数的起点时刻；null 表示最近一轮有读数。 */
   private missingSince: number | null = null;
+  /** 最近一次最终失败的动作与时刻；同向动作在冷却期内不触发。 */
+  private failedAction: { action: ProximityAction; at: number } | null = null;
+  /** lock 因连续 null 放弃后暂停 missingLockMs，直到出现真实非 null RSSI。 */
+  private missingLockSuspended = false;
 
   constructor(config: ProximityConfig = DEFAULT_PROXIMITY_CONFIG) {
     this.config = config;
@@ -187,6 +201,10 @@ export class ProximityTracker {
     this.unlocked = next;
     this.nearTimes = [];
     this.farTimes = [];
+    // 真实状态发生翻转 = 新证据，失败冷却与失联暂停都应以真值为准解除；
+    // 状态未变时不解除，避免每次采样都把冷却刷新掉。
+    this.failedAction = null;
+    this.missingLockSuspended = false;
     // 判据真正的来源是车辆锁状态时，漏扫率不再是"环境刚切换"的证据，清掉。
     this.recentMisses = [];
   }
@@ -196,6 +214,8 @@ export class ProximityTracker {
     this.unlocked = rssi >= this.config.nearRssi;
     this.nearTimes = [];
     this.farTimes = [];
+    this.failedAction = null;
+    this.missingLockSuspended = false;
     // 播种代表"判距环境刚切换"（新起扫描/新进连接态），上一段环境的漏扫历史对新环境
     // 不成立，必须一并清掉，否则新环境开头几轮都会被旧漏扫率挡掉。
     this.recentMisses = [];
@@ -225,6 +245,42 @@ export class ProximityTracker {
     this.nearTimes = [];
   }
 
+  /**
+   * 一次解/闭锁动作最终失败后，把判距器状态回滚到「动作发生前」。
+   *
+   * `push` 在返回 'unlock'/'lock' 前就已经翻转了 `unlocked`，而动作是异步执行的：
+   * 失败时若不回滚，状态会停在「已经解锁/已经闭锁」的反面，后续再靠近/再走远都
+   * 不再触发。原先靠下一轮 `calibrate(effectiveLocked)` 拿真实车锁状态纠正，但后台
+   * MQTT 断开/Doze 断网时车锁缓存超过 90 s 就返回 null，`calibrate` 只能维持原值，
+   * 于是功能从此静默失效。
+   *
+   * 回滚方向与动作相反：解锁失败 → 回到未解锁（下一次靠近可重新触发解锁）；
+   * 闭锁失败 → 回到已解锁（下一次走远可重新触发闭锁）。
+   */
+  markActionFailed(action: ProximityAction, at: number = Date.now()): void {
+    this.unlocked = action === 'lock';
+    this.nearTimes = [];
+    this.farTimes = [];
+    this.missingSince = null;
+    // 同向冷却：否则车不可达时 rollback 会立刻再触发同一动作，形成
+    // 「4 次 BLE + 4 次云端兜底」的无限循环。
+    this.failedAction = { action, at };
+    // 连续 null 场景下 lock 失败后不重新武装 missingLockMs：地下车库/离线时
+    // 没有任何新证据表明「人离开了」，只能等真实 RSSI 或真值锁状态。
+    // unlock 失败则解除这个暂停：方向已经变了，旧的 lock 失联证据不再适用。
+    this.missingLockSuspended = action === 'lock';
+  }
+
+  /** 同向动作是否仍在失败冷却期。 */
+  private actionCooling(action: ProximityAction, t: number): boolean {
+    const failed = this.failedAction;
+    if (!failed || failed.action !== action) return false;
+    const cooldown = this.config.actionRetryCooldownMs
+      ?? DEFAULT_PROXIMITY_CONFIG.actionRetryCooldownMs
+      ?? 30_000;
+    return t - failed.at < cooldown;
+  }
+
   /** 喂一条样本；返回本条触发的动作，没有则 undefined。 */
   push(t: number, rssi: number | null): ProximityAction | undefined {
     // 漏扫一轮不代表远近变化：既不算"靠近"，也**不**算"离开"。原实现把 null 当
@@ -237,11 +293,14 @@ export class ProximityTracker {
       // 失联兜底：解锁状态下连续收不到读数够久，判人已离开并闭锁。
       // 只对"已解锁"生效——没解锁时收不到信号本来就该什么都不做。
       const limit = this.config.missingLockMs ?? 0;
-      if (this.unlocked && limit > 0) {
+      if (this.unlocked && limit > 0 && !this.missingLockSuspended) {
         if (this.missingSince === null) this.missingSince = t;
         if (t - this.missingSince >= limit) {
+          // 同向冷却期内不因连续 null 再次发锁；保留 unlocked=true 等真实信号。
+          if (this.actionCooling('lock', t)) return undefined;
           this.unlocked = false;
           this.missingSince = null;
+          this.missingLockSuspended = false;
           this.farTimes = [];
           this.nearTimes = [];
           return 'lock';
@@ -249,8 +308,9 @@ export class ProximityTracker {
       }
       return undefined;
     }
-    // 重新收到读数：失联计时清零。
+    // 重新收到读数：失联计时清零；连续 null 的暂停也随之解除（已获得真实证据）。
     this.missingSince = null;
+    this.missingLockSuspended = false;
 
     // 漏扫太多时**只挡解锁，不挡闭锁**。
     //
@@ -269,7 +329,9 @@ export class ProximityTracker {
       if (this.nearTimes.length > SAMPLE_WINDOW) this.nearTimes.shift();
       if (this.nearTimes.length < this.config.enterSamples) return undefined;
       if (t - this.nearTimes[0] < this.config.enterMs) return undefined;
+      if (this.actionCooling('unlock', t)) return undefined;
       this.unlocked = true;
+      this.missingLockSuspended = false;
       this.nearTimes = [];
       this.farTimes = [];
       return 'unlock';
@@ -282,7 +344,9 @@ export class ProximityTracker {
     if (this.farTimes.length > SAMPLE_WINDOW) this.farTimes.shift();
     if (this.farTimes.length < this.config.leaveSamples) return undefined;
     if (t - this.farTimes[0] < this.config.leaveMs) return undefined;
+    if (this.actionCooling('lock', t)) return undefined;
     this.unlocked = false;
+    this.missingLockSuspended = false;
     this.farTimes = [];
     this.nearTimes = [];
     return 'lock';

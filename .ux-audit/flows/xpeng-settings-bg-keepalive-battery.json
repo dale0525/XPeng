@@ -1,0 +1,27 @@
+{
+  "name": "xpeng-settings-bg-keepalive-battery",
+  "description": "XPeng 设置页「后台保活设置 → 电池优化」按钮的可复跑冒烟（已豁免分支）：进入设置 → 滚到设置列表底部这一确定位置 → 点「电池优化」→ 应打开系统「电池优化（未优化）」列表而不是再弹「允许忽略电池优化」对话框（已豁免时重新请求会被系统静默关闭，像按钮失灵）→ 返回 App 后模块完整。前置条件：本机已把 com.logiconsole.xpcarinfo 加入 Doze 白名单（adb shell dumpsys deviceidle whitelist | grep logiconsole 应命中），未豁免分支（弹「要允许应用始终在后台运行吗？」）的实测证据见验收报告。ux-audit android 驱动的 expect 只覆盖被测 App 自己的窗口，系统 Settings 列表页由流程自动截图与 adb dumpsys 焦点证据核验。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 冷启动就绪", "action": "wait", "ms": 2600 },
+    { "name": "进入设置页", "action": "click", "x": 900, "y": 2225 },
+    { "name": "等待设置页渲染", "action": "wait", "ms": 900 },
+    { "name": "上滑到设置列表底部 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "上滑到设置列表底部 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "上滑到设置列表底部 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "上滑到设置列表底部 4", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "上滑到设置列表底部 5", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "上滑到设置列表底部 6", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1000 },
+    { "name": "等待触底落定", "action": "wait", "ms": 600 },
+    { "name": "断言后台保活设置模块标题", "action": "assert", "expect": { "text": "后台保活设置" } },
+    { "name": "点电池优化按钮(用触底位按钮中心坐标：文本「电池优化」在说明文案里也出现，文本目标会命中不可点的说明节点)", "action": "click", "x": 304, "y": 610 },
+    { "name": "等待系统电池优化列表打开(截图固证:本步自动截图应显示「未优化」列表页)", "action": "wait", "ms": 1800 },
+    { "name": "从电池优化列表返回 App", "action": "press", "key": "Back" },
+    { "name": "等待 App 回到前台", "action": "wait", "ms": 1500 },
+    { "name": "断言返回后后台保活模块仍在", "action": "assert", "expect": { "text": "后台保活设置" } },
+    { "name": "断言返回后电池优化按钮仍可见", "action": "assert", "expect": { "visible": "电池优化" } }
+  ]
+}

@@ -65,6 +65,55 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
         }
     }
 
+    /**
+     * 通用的一次性原生计时器。
+     *
+     * BLE 三段握手/指令回执超时、靠近动作失败后的重试等待、MQTT 命令回执超时都需要
+     * 「到点做事」。它们与 MQTT 重连是同一个坑：RN 的 setTimeout 在 Activity 后台 /
+     * 息屏后被暂停，会让 Promise 永久挂起。这里统一放在原生主线程 Handler 上计时，
+     * 到点发 `xpeng-timer-due`，JS 侧按 key 路由到对应回调。
+     *
+     * 同一个 key 重复 schedule 会替换旧计时；cancel 会移除。key 由 JS 侧生成且进程内
+     * 唯一，原生不做语义解释。
+     */
+    private val namedTimers = ConcurrentHashMap<String, Runnable>()
+    /** invalidate 后 scheduleTimer 的在途 post 与到期事件都不得再碰 React 上下文。 */
+    @Volatile private var invalidated = false
+
+    @ReactMethod
+    fun scheduleTimer(key: String, delayMs: Double, promise: Promise) {
+        mainHandler.post {
+            if (invalidated) { promise.resolve(null); return@post }
+            if (!delayMs.isFinite()) {
+                promise.reject("E_TIMER", "Invalid timer delay")
+                return@post
+            }
+            namedTimers.remove(key)?.let { mainHandler.removeCallbacks(it) }
+            // 自引用用局部 val 捕获：到期时按 (key, runnable) 精确移除，
+            // 不会误删同 key 之后重新排上的新计时。
+            var self: Runnable? = null
+            self = Runnable {
+                val run = self
+                if (run != null) namedTimers.remove(key, run)
+                if (!invalidated && ctx.hasActiveReactInstance()) {
+                    ctx.emitDeviceEvent("xpeng-timer-due", Arguments.createMap().apply { putString("key", key) })
+                }
+            }
+            val runnable = self!!
+            namedTimers[key] = runnable
+            mainHandler.postDelayed(runnable, delayMs.toLong().coerceAtLeast(0L))
+            promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
+    fun cancelTimer(key: String, promise: Promise) {
+        mainHandler.post {
+            namedTimers.remove(key)?.let { mainHandler.removeCallbacks(it) }
+            promise.resolve(null)
+        }
+    }
+
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentNetworkHandle: Long? = null
@@ -78,7 +127,13 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
     }
 
     override fun invalidate() {
+        invalidated = true
         unregisterNetworkCallback()
+        // 计时器清理必须串行在 mainHandler 上，避免与 scheduleTimer 的 post 交叉。
+        mainHandler.post {
+            namedTimers.values.toList().forEach { mainHandler.removeCallbacks(it) }
+            namedTimers.clear()
+        }
         clients.values.toList().forEach { runCatching { it.disconnect() } }
         clients.clear()
         super.invalidate()

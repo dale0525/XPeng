@@ -46,6 +46,10 @@ export function SettingsScreen(props: {
   onUnsupported: (label: string) => void;
   suppressionSummary: string;
   onEditSuppression: () => void;
+  /** 引导用户关闭电池优化（息屏后台扫描/原生计时的前提）。 */
+  onOpenBatterySettings: () => void;
+  /** 打开应用详情页（厂商自启动/后台运行白名单通常在这里）。 */
+  onOpenAppDetails: () => void;
   /** 账号下全部车辆；长度 > 1 时才出现「切换车辆」入口。 */
   vehicles: readonly Vehicle[];
   onOpenVehicleSwitch: () => void;
@@ -84,6 +88,8 @@ export function SettingsScreen(props: {
     onUnsupported,
     suppressionSummary,
     onEditSuppression,
+    onOpenBatterySettings,
+    onOpenAppDetails,
     vehicles,
     onOpenVehicleSwitch,
     logBytes,
@@ -257,7 +263,7 @@ export function SettingsScreen(props: {
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
             </Pressable>
           </View>
-          <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
             <View className="flex-1 pr-3">
               <Text className="text-[14px] font-body text-on-surface-variant">例外规则</Text>
               <Text className="text-[11px] font-label text-on-surface mt-0.5">
@@ -272,6 +278,26 @@ export function SettingsScreen(props: {
               <Text className="text-[11px] font-label text-on-surface">设置例外</Text>
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
             </Pressable>
+          </View>
+          <View className="px-3 py-2.5">
+            <Text className="text-[14px] font-body text-on-surface-variant">后台保活设置</Text>
+            <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+              息屏自动解闭锁需要持续后台扫描；请关闭本应用的电池优化限制，并在应用详情中允许自启动/后台运行。
+            </Text>
+            <View className="flex-row gap-2 mt-2">
+              <Keycap
+                onPress={onOpenBatterySettings}
+                accessibilityLabel="打开电池优化设置"
+                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
+                <Text className="text-[11px] font-label text-on-surface">电池优化</Text>
+              </Keycap>
+              <Keycap
+                onPress={onOpenAppDetails}
+                accessibilityLabel="打开应用详情与自启动设置"
+                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
+                <Text className="text-[11px] font-label text-on-surface">应用详情 / 自启动</Text>
+              </Keycap>
+            </View>
           </View>
         </Card>
       </Section>

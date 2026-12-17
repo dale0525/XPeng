@@ -11,11 +11,14 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.*
@@ -351,15 +354,15 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         // 但"重启换窗口"那一瞬的失败是预期内的（停旧启新之间的竞态），此时只能记一行，
         // 否则一次刷新抖动就会把整个判距扫描拆掉，反而更糟。
         override fun onScanFailed(code: Int) { handler.post {
+            // 已停止的扫描迟到的失败回调直接丢掉：否则一次失败会重复上报（事件风暴）。
+            if (proximityMac == null) return@post
             if (refreshingProximity) {
-                XpengLog.log("ble", "scan refresh reported failed: code=$code (kept)")
+                // 停旧启新之间的瞬时失败属预期（部分栈对即时重启会报注册失败）。
+                // 此时新扫描还没开始，不能据此拆掉整个判距。
+                XpengLog.log("ble", "scan refresh transient failure: code=$code (kept)")
                 return@post
             }
-            XpengLog.log("ble", "scan failed: code=$code")
-            proximityMac = null
-            proximityTick?.let { handler.removeCallbacks(it) }; proximityTick = null
-            scanner2?.stopScan(this); scanner2 = null
-            emit("xpeng-ble-proximity-failed", Arguments.createMap().apply { putInt("code", code) })
+            reportProximityFailure(code, "scan")
         } }
     }
     private var scanner2: BluetoothLeScanner? = null
@@ -368,6 +371,13 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private var proximityRefresh: Runnable? = null
     /** 正在做"重启扫描换活跃窗口"的瞬间：此时 onScanFailed 属预期抖动，不能拆扫描。 */
     private var refreshingProximity = false
+    /**
+     * 扫描会话序号：每次 stop/start 自增。150 ms 重启间隙里的 Runnable 必须记住自己
+     * 属于哪一轮；期间扫描被停/换 MAC/重新启动时，旧 Runnable 绝不能再次 startScan。
+     */
+    private var proximityScanSession = 0
+    /** 150 ms 重启间隙的待执行 Runnable，供 stopProximityLoop/invalidate 取消。 */
+    private var refreshGapRunnable: Runnable? = null
 
     private fun permissions() = if (Build.VERSION.SDK_INT >= 31)
         arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
@@ -638,6 +648,70 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         BleKeepAliveService.stop(ctx); p.resolve(null)
     } }
 
+    /** 打开系统设置 Intent：优先当前 Activity，其次 ApplicationContext + NEW_TASK。 */
+    private fun openSettingsIntent(intent: Intent): Boolean = try {
+        val activity = ctx.currentActivity
+        if (activity != null) {
+            activity.startActivity(intent)
+        } else {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+        }
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * 打开系统「忽略电池优化」设置（息屏自动解闭锁的后台前提）。
+     *
+     * 判距扫描与原生计时器都靠前台服务持唤醒锁活着；厂商省电/Doze 会把它们挂起，
+     * 表现就是「息屏后不解锁、亮屏才触发」。已经豁免时不再弹「请求忽略」对话框——
+     * 那会静默关闭 Activity 像按钮失灵；改为打开电池优化列表让用户自行确认。
+     */
+    @ReactMethod fun openBatteryOptimizationSettings(p: Promise) { handler.post {
+        val packageUri = Uri.parse("package:${ctx.packageName}")
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val alreadyIgnoring = try {
+            pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+        } catch (_: Exception) {
+            false
+        }
+        val candidates = if (alreadyIgnoring) {
+            listOf(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri),
+            )
+        } else {
+            listOf(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri),
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri),
+            )
+        }
+        for (intent in candidates) {
+            if (openSettingsIntent(intent)) {
+                p.resolve(null)
+                return@post
+            }
+        }
+        p.reject("E_SETTINGS", "无法打开电池优化设置")
+    } }
+
+    /**
+     * 打开本应用的应用详情页。厂商的自启动/后台运行白名单没有标准 Intent，
+     * 应用详情页是各 ROM 都能到达的入口，用户可在其中放行。
+     */
+    @ReactMethod fun openAppDetailsSettings(p: Promise) { handler.post {
+        if (openSettingsIntent(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")),
+            )) {
+            p.resolve(null)
+        } else {
+            p.reject("E_SETTINGS", "无法打开应用详情设置")
+        }
+    } }
+
     /**
      * 发一条一次性动作通知（如「已自动锁车」）。
      *
@@ -740,6 +814,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         if (!ready(p)) return@post
         if (adapter?.bluetoothLeScanner == null) { p.reject("E_UNSUPPORTED", "BLE scanning unavailable"); return@post }
         stopProximityLoop("restart")
+        proximityScanSession += 1
         registerScreenReceiver()
         proximityMac = mac.uppercase()
         proximityRssi = Int.MIN_VALUE
@@ -1028,6 +1103,25 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
      * 30 s 的取值：既要明显短于系统挂起前给的活跃窗口（分钟级），又不能太频繁——
      * 每次 stop/start 本身有开销，且会丢掉亚秒级的在途广播。
      */
+    /**
+     * 判距扫描失败统一上报：先拆掉 tick/refresh，再通知 JS 走 15 s 短恢复。
+     *
+     * 拆掉是防事件风暴的关键——扫描还在跑时，tick 每 1.5 s 发空轮次、refresh 每 30 s
+     * 再触发一次同样的失败；JS 会被淹没，也看不出到底哪一次是真正的启动失败。
+     */
+    private fun reportProximityFailure(code: Int, stage: String, message: String? = null) {
+        XpengLog.log(
+            "ble",
+            "scan failed: code=$code stage=$stage" + (message?.let { " message=$it" } ?: ""),
+        )
+        stopProximityLoop("scan failed ($stage)")
+        emit("xpeng-ble-proximity-failed", Arguments.createMap().apply {
+            putInt("code", code)
+            putString("stage", stage)
+            if (message != null) putString("message", message)
+        })
+    }
+
     private fun scheduleProximityRefresh() {
         proximityRefresh?.let { handler.removeCallbacks(it) }
         val tick = Runnable { restartProximityScanForFreshWindow() }
@@ -1045,11 +1139,20 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         val mac = proximityMac ?: return
         val sc = scanner2
         if (sc == null) { scheduleProximityRefresh(); return }
+        val session = proximityScanSession
         refreshingProximity = true
         try {
             sc.stopScan(proximityCallback)
         } catch (_: Exception) {}
-        handler.postDelayed({
+        val gap = Runnable {
+            refreshGapRunnable = null
+            // 停扫描 / 切 MAC / 重新启动都会让序号变化：此时这半截重启必须作废，
+            // 否则会对同一个 scanner 重复 startScan，触发 ALREADY_STARTED 把新扫描杀掉。
+            if (session != proximityScanSession) {
+                refreshingProximity = false
+                return@Runnable
+            }
+            var failed = false
             try {
                 if (proximityMac == mac && scanner2 === sc) {
                     sc.startScan(
@@ -1060,12 +1163,16 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     XpengLog.log("ble", "scan refreshed (fresh active window) mac=${LogScrubber.macHash(mac)}")
                 }
             } catch (e: Exception) {
-                XpengLog.log("ble", "scan refresh failed: ${e.message}")
+                failed = true
+                // 重启失败不再只写日志让 JS 盲等 30 s：立即走与普通扫描失败同一条短恢复。
+                reportProximityFailure(-1, "refresh", e.message)
             } finally {
                 refreshingProximity = false
-                scheduleProximityRefresh()
+                if (!failed && session == proximityScanSession) scheduleProximityRefresh()
             }
-        }, PROXIMITY_REFRESH_GAP_MS)
+        }
+        refreshGapRunnable = gap
+        handler.postDelayed(gap, PROXIMITY_REFRESH_GAP_MS)
     }
 
     private fun scheduleProximityTick() {
@@ -1101,6 +1208,11 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private fun stopProximityLoop(reason: String) {
         val wasRunning = proximityMac != null
         proximityMac = null
+        // 自增序号并取消 150 ms 重启间隙：否则 stop 之后旧 Runnable 还会 startScan
+        // （timer 泄漏 + SCAN_FAILED_ALREADY_STARTED）。
+        proximityScanSession += 1
+        refreshGapRunnable?.let { handler.removeCallbacks(it) }; refreshGapRunnable = null
+        refreshingProximity = false
         proximityTick?.let { handler.removeCallbacks(it) }; proximityTick = null
         proximityRefresh?.let { handler.removeCallbacks(it) }; proximityRefresh = null
         try { scanner2?.stopScan(proximityCallback) } catch (_: Exception) {}

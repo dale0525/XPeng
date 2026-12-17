@@ -14,6 +14,7 @@ export * from './vehicle-runtime.ts';
 export * from './diagnostic-log.ts';
 export * from './commands.ts';
 export * from './mqtt.ts';
+export * from './timers.ts';
 
 export * from './ble.ts';
 export * from './ble-session.ts';

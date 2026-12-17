@@ -12,6 +12,8 @@ class FakeTransport implements BleTransport {
   reply = true;
   mixed = false;
   ack = '007002000000c8000000';
+  /** 第 N 次 write 只记录、不回包（用于把某次 exchange 挂住）。 */
+  holdAt = 0;
   connect = async (_mac: string) => {};
   disconnect = async () => { this.closed++; };
   onData(cb: (data: Uint8Array) => void) { this.data.add(cb); return () => this.data.delete(cb); }
@@ -20,6 +22,7 @@ class FakeTransport implements BleTransport {
   async write(data: Uint8Array) {
     const hex = toHex(data);
     this.writes.push(hex);
+    if (this.holdAt > 0 && this.writes.length === this.holdAt) return;
     if (!this.reply) return;
     // Responses arrive before the write promise settles, as Android callbacks may do.
     if (hex.startsWith('ef0104')) this.emit('ffdba7e0');
@@ -115,5 +118,69 @@ test('missing key computation fails without transmitting a command', async () =>
     createAuthCipher: async () => { throw new Error('key material unavailable'); },
   }), /key material unavailable/);
   assert.equal(io.writes.length, 2);
+  assert.equal(io.closed, 1);
+});
+
+// ── 握手/指令回执超时改由注入调度器驱动（P0-2） ──
+//
+// RN 的 setTimeout 在后台/息屏会被暂停；BleSession 必须能把超时交给原生计时，
+// 且成功/失败后都要取消计时，不能把原生计时器留在那里。
+
+test('response timeout is scheduled through the injected scheduler and rejects when it fires', async () => {
+  const io = new FakeTransport(); io.reply = false;
+  let due: (() => void) | undefined;
+  let delayMs = -1;
+  let cancels = 0;
+  const scheduler = {
+    schedule(ms: number, run: () => void) { delayMs = ms; due = run; return () => { cancels += 1; }; },
+  };
+  const session = new BleSession(io, undefined, scheduler);
+  const operation = session.execute({ ...options, timeoutMs: 1234 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(delayMs, 1234, '超时必须交给注入调度器，而不是内部 setTimeout');
+  assert.ok(due, '调度器必须拿到到点回调');
+  due!();
+  await assert.rejects(operation, /timeout/i);
+  assert.equal(io.closed, 1);
+  assert.equal(io.data.size, 0);
+  assert.ok(cancels >= 1, '超时失败后必须取消计时');
+});
+
+test('successful handshake and command cancel every scheduled timeout', async () => {
+  const io = new FakeTransport();
+  let cancels = 0;
+  const scheduler = {
+    schedule(_ms: number, _run: () => void) { return () => { cancels += 1; }; },
+  };
+  const result = await new BleSession(io, undefined, scheduler).execute({ ...options, timeoutMs: 50 });
+  assert.equal(result.code, 200);
+  assert.ok(cancels >= 4, `每次 exchange 成功后都必须取消计时，实际取消 ${cancels} 次`);
+});
+
+
+// ── stale-due 回归（review 第 2 轮） ──
+//
+// 旧 exchange 的计时器即使迟到触发，也不能把当前正在等待的 exchange 打 reject。
+// 回退形态：删掉 `if (this.waiter !== pending) return;` 后，本用例会以
+// `BLE response timeout` 失败（而不是正常拿到 200）。
+
+test('stale timeout due from an earlier exchange cannot fail the next exchange', async () => {
+  const io = new FakeTransport();
+  io.holdAt = 3; // 第三次写（第三段握手）先挂住，让 execute 停在第三个 exchange
+  const dues: Array<() => void> = [];
+  const scheduler = {
+    schedule(_ms: number, run: () => void) { dues.push(run); return () => {}; },
+  };
+  const session = new BleSession(io, undefined, scheduler);
+  const operation = session.execute({ ...options, timeoutMs: 1000 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(io.writes.length, 3, '应已发出三帧并停在第三段握手');
+  assert.ok(dues.length >= 3, '三个 exchange 都应各自排过时');
+  // 模拟旧计时器迟到：这是第一个 exchange 的 due，不是当前 waiter。
+  dues[0]();
+  // 给当前（第三个）exchange 回包，操作应正常完成。
+  io.emit('0281000000000000000002fc9800000000000000');
+  const result = await operation;
+  assert.equal(result.code, 200, '旧 due 不得误伤当前 exchange');
   assert.equal(io.closed, 1);
 });

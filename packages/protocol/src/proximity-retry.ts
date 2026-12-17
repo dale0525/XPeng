@@ -54,3 +54,24 @@ export function decideRetry(input: {
   const raw = policy.baseDelayMs * Math.pow(policy.backoff, Math.max(0, input.attempt - 1));
   return { retry: true, delayMs: Math.min(raw, policy.maxDelayMs) };
 }
+
+/**
+ * 失败后的重试是否仍属于「发起它的那一轮动作」。
+ *
+ * 不能再用 `proximityBusyActive()` 判断：`runProximityAction` 一进来就把
+ * `proximityBusy=true`，重试等待 5/10/20 s 后忙锁（TTL 30 s）必然仍在，原实现因此
+ * 直接 return，重试永远不执行（死代码）。忙锁本身要继续挡别的触发，判据只能是
+ * 「轮次 token 是否还是自己」加上开关/切车这两个外部条件。
+ */
+export function shouldRetryRun(input: {
+  /** 发起重试时记录的轮次 token。 */
+  run: number;
+  /** 当前最新轮次 token（每次 runProximityAction 自增）。 */
+  activeRun: number;
+  /** 这条动作链是否已因切车/切号/目标改变而过期。 */
+  stale: boolean;
+  /** 靠近自动解闭锁开关是否仍开着。 */
+  enabled: boolean;
+}): boolean {
+  return !input.stale && input.enabled && input.run === input.activeRun;
+}
