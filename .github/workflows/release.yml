@@ -56,6 +56,21 @@ jobs:
         run: |
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
 
+      - name: Materialize client identity
+        # 客户端身份（APP_SECRET / mTLS 客户端证书与私钥）不入版本库：构建前从 GitHub
+        # Secrets 还原到 work/，再由 scripts/gen-secrets.py 写进 packages/protocol/src/generated。
+        # 这些值随 APK 分发本就不是真正保密，但不该躺在源码仓库与历史里。
+        env:
+          XP_SECRET: ${{ secrets.XP_SECRET }}
+          XP_CLIENT_CERT_PEM: ${{ secrets.XP_CLIENT_CERT_PEM }}
+          XP_CLIENT_KEY_PEM: ${{ secrets.XP_CLIENT_KEY_PEM }}
+        run: |
+          mkdir -p work/certs
+          printf '%s' "$XP_CLIENT_CERT_PEM" > work/certs/client-cert-0.pem
+          printf '%s' "$XP_CLIENT_KEY_PEM" > work/certs/client-key.pem
+          # XP_SECRET 由 gen-secrets.py 经 scripts/local_env.py 从环境变量读取，无需写 local.env。
+          python3 scripts/gen-secrets.py
+
       - name: Build release APKs
         env:
           XP_RELEASE_STORE_PASSWORD: ${{ secrets.XP_RELEASE_STORE_PASSWORD }}
