@@ -31,6 +31,8 @@ export const StorageKey = {
   widgetSnapshot: 'widget.snapshot',
   /** 按账号保存的当前活跃车 vin 的前缀；完整键见 `selectedVinKey`。 */
   selectedVin: 'vehicle.selectedVin',
+  /** 小米手表 Watch Gateway 的开关；缺省视为关闭，显式开启后才拉起前台服务。 */
+  watchGateway: 'ui.watchGateway',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */
