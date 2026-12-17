@@ -28,6 +28,8 @@ import {
   logInfo,
   native,
   onNetworkChange,
+  openAppDetailsSettings,
+  openBatteryOptimizationSettings,
   readSelectedVin,
   shareLog,
   StorageKey,
@@ -823,6 +825,22 @@ function Shell() {
     }
   }, [logBusy, refreshLogSize]);
 
+  /** 息屏自动解闭锁依赖后台常驻；设置页两个入口分别去电池优化与应用详情。 */
+  const openBatterySettings = useCallback(async (): Promise<void> => {
+    try {
+      await openBatteryOptimizationSettings();
+    } catch (e) {
+      setNotice(`打开电池优化设置失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, []);
+  const openAppDetails = useCallback(async (): Promise<void> => {
+    try {
+      await openAppDetailsSettings();
+    } catch (e) {
+      setNotice(`打开应用详情设置失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, []);
+
   // 窗口自然到期：1Hz 视图刷新到 0 秒时让 store 清窗口并给出「已结束」反馈。
   useEffect(() => {
     if (!remoteStart.active || remoteStart.remainingSec > 0) return;
@@ -1053,6 +1071,8 @@ function Shell() {
             onUnsupported={setUnsupported}
             suppressionSummary={suppressionSummary}
             onEditSuppression={() => setSuppressionVisible(true)}
+            onOpenBatterySettings={openBatterySettings}
+            onOpenAppDetails={openAppDetails}
             verboseLog={verboseLog}
             onVerboseLogChange={changeVerboseLog}
             onRecalibrate={() => setCalibrationVisible(true)}

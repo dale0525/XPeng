@@ -27,6 +27,7 @@
 import {
   BleSession, type BleCommandAck, type BleCommandOptions, type BleStage, type BleTransport,
 } from './ble-session.ts';
+import type { TimeoutScheduler } from './timers.ts';
 
 export type BleLinkState =
   | { kind: 'idle' }
@@ -68,8 +69,15 @@ export interface BleLinkOptions {
    * 保持约 120 s，与官方 App 的 ~127 s 重鉴权周期吻合，故取 120 s。
    */
   reauthIntervalMs?: number;
-  /** 计时驱动；不给则用 JS setTimeout（前台/测试场景足够）。 */
+  /** 退避/重鉴权的计时驱动；不给则用 JS setTimeout（前台/测试场景足够）。 */
   timers?: BleLinkTimers;
+  /**
+   * 会话内握手/指令回执超时的计时驱动。
+   *
+   * 与 `timers` 分开：退避/重鉴权只关心「多久后重跑」，而这里关心「多久没回包就
+   * 判超时」。两者都由原生 Handler 实现，但超时还必须能取消（成功后别再把计时留着）。
+   */
+  timeouts?: TimeoutScheduler;
   onStateChange?(state: BleLinkState): void;
   /** 操作阶段由 `BleSession` 发出，供 UI 显示「认证中/指令中」。 */
   onStage?(stage: BleStage): void;
@@ -154,7 +162,7 @@ export class BleLink {
       disconnect: () => this.disconnectThroughSession(),
       onData: (cb) => this.transport.onData(cb),
       onDisconnect: (cb) => this.transport.onDisconnect(cb),
-    }, (stage) => this.onStage?.(stage));
+    }, (stage) => this.onStage?.(stage), options.timeouts);
   }
 
   get connected(): boolean { return this.open; }

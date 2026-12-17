@@ -7,7 +7,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decideRetry, RETRY_POLICY } from '../packages/protocol/src/proximity-retry.ts';
+import { decideRetry, shouldRetryRun, RETRY_POLICY } from '../packages/protocol/src/proximity-retry.ts';
 
 test('失败的闭锁必须重试，而不是放弃', () => {
   const d = decideRetry({ action: 'lock', failed: true, attempt: 1 });
@@ -37,4 +37,23 @@ test('重试间隔递增（退避），避免连续撞同一个失败窗口', ()
 
 test('成功就不重试', () => {
   assert.equal(decideRetry({ action: 'lock', failed: false, attempt: 1 }).retry, false);
+});
+
+
+// ── 重试轮次判定（P0-1 死代码回归） ──
+//
+// 原实现失败后等 5/10/20 s 再判 `proximityBusyActive()`；可忙锁是 runProximityAction
+// 一进来就置的、TTL 30 s，等待结束时必然仍为 true，于是重试永远 return。
+
+test('失败后重试按轮次判定：本轮忙锁仍为 true 也必须继续重试', () => {
+  // 忙锁状态不在判据里：同一条链自己持有忙锁，不影响自己的重试。
+  assert.equal(shouldRetryRun({ run: 7, activeRun: 7, stale: false, enabled: true }), true);
+});
+
+test('切换/新动作开始后旧链不得再重试', () => {
+  assert.equal(shouldRetryRun({ run: 7, activeRun: 8, stale: false, enabled: true }), false,
+    '新车/新动作已开新一轮，旧车的重试不能再跑');
+  assert.equal(shouldRetryRun({ run: 7, activeRun: 7, stale: true, enabled: true }), false);
+  assert.equal(shouldRetryRun({ run: 7, activeRun: 7, stale: false, enabled: false }), false,
+    '开关已关，重试不能再唤醒蓝牙');
 });

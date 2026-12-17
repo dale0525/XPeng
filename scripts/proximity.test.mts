@@ -1017,3 +1017,128 @@ test('shouldHoldLinkAfterPrepare: 抑制态/判距开启/后台均不抢先建�
   // 未开判距 + 在前台 + 未抑制：预热常驻连接供手动车控
   assert.equal(shouldHoldLinkAfterPrepare({ proximityEnabled: false, foreground: true, suppressed: false }), true);
 });
+
+// ── 动作失败回滚判距器（P0-3） ──
+//
+// push() 在返回 unlock/lock 之前就翻转了 unlocked；动作是异步的。失败后若不回滚，
+// 后台 MQTT 车锁缓存过期（effectiveLocked=null）时 calibrate 不会纠正，功能静默失效。
+
+test('解锁动作失败后回滚为未解锁，下一次靠近仍能再次触发解锁', () => {
+  const tr = new ProximityTracker({ ...cfg, actionRetryCooldownMs: 0 });
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  assert.equal(tr.isUnlocked, true);
+  // 动作最终失败（三次重试都失败）：回滚到动作前状态。
+  tr.markActionFailed('unlock', t + 3000);
+  assert.equal(tr.isUnlocked, false, '解锁失败必须回滚，否则后续靠近再也不会触发');
+  // 人仍在车旁：下一段强信号应当重新触发一次解锁（而不是被卡在已解锁）。
+  assert.equal(tr.push(t + 4000, -50), undefined);
+  assert.equal(tr.push(t + 7000, -50), 'unlock');
+});
+
+test('闭锁动作失败后回滚为已解锁，下一次走远仍能再次触发闭锁', () => {
+  const tr = new ProximityTracker({ ...cfg, actionRetryCooldownMs: 0 });
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  // 走远触发闭锁。
+  assert.equal(tr.push(t + 4000, -90), undefined);
+  assert.equal(tr.push(t + 12000, -90), 'lock');
+  assert.equal(tr.isUnlocked, false);
+  tr.markActionFailed('lock', t + 12000);
+  assert.equal(tr.isUnlocked, true, '闭锁失败必须回滚为已解锁，否则车再也锁不上');
+  // 人仍在远处：下一段弱信号应重新触发闭锁。
+  assert.equal(tr.push(t + 13000, -90), undefined);
+  assert.equal(tr.push(t + 21000, -90), 'lock');
+});
+
+test('markActionFailed 清空进度但保留漏扫窗口，不制造新的误判', () => {
+  const tr = new ProximityTracker(cfg);
+  tr.push(0, -50);
+  tr.push(3000, -50); // unlock
+  tr.markActionFailed('unlock');
+  // 回滚后单个强样本不得立即再次解锁：仍要重新满足 enterSamples/enterMs。
+  assert.equal(tr.push(4000, -50), undefined);
+});
+
+// ── 失败冷却/连续 null 回归（review 第 1 轮） ──
+//
+// 地下车库/离线时 rssi 连续为 null：lock 失败回滚后不能立刻重新武装 missingLockMs，
+// 否则每 9 s 就再发一轮 4 次 BLE + 4 次云端兜底。
+
+test('lock 失败后连续 null 不再触发 missingLockMs，直到出现真实 RSSI', () => {
+  const retryCfg: ProximityConfig = { ...cfg, missingLockMs: 9000, actionRetryCooldownMs: 30000 };
+  const tr = new ProximityTracker(retryCfg);
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  tr.markActionFailed('lock', t + 4000);
+  // 从失败时刻 t+4000 起，到最后一个 null t+27500 仍在 30s 冷却窗内，不得返回 lock。
+  for (let i = 0; i < 16; i += 1) {
+    assert.equal(tr.push(t + 5000 + i * 1500, null), undefined,
+      `连续 null 第 ${i + 1} 轮不应再触发 lock`);
+  }
+  // 真实 RSSI（即使弱）解除 missingLockSuspended；t+30000 距失败仅 26s，
+  // 仍在 30s 冷却窗内，阈值闭锁被 actionCooldown 拦住。
+  assert.equal(tr.push(t + 30000, -90), undefined);
+});
+
+test('单删 missingLockSuspended 会失败：冷却窗内连续 null 仍重新武装 missingLockMs', () => {
+  // actionRetryCooldownMs 置 0 隔离冷却守卫，只测 missingLockSuspended：
+  // 若删掉它，下面 t+14000（失败后 10s，仍在 30s 窗内）就会返回 lock。
+  const retryCfg: ProximityConfig = { ...cfg, missingLockMs: 9000, actionRetryCooldownMs: 0 };
+  const tr = new ProximityTracker(retryCfg);
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  tr.markActionFailed('lock', t + 4000);
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(tr.push(t + 5000 + i * 1500, null), undefined,
+      `missingLockSuspended 缺失时第 ${i + 1} 轮会重新 lock`);
+  }
+});
+
+test('单删 actionRetryCooldown 会失败：真实弱样本在 30s 冷却窗内不得触发闭锁', () => {
+  const retryCfg: ProximityConfig = { ...cfg, actionRetryCooldownMs: 30000 };
+  const tr = new ProximityTracker(retryCfg);
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  tr.markActionFailed('lock', t + 4000);
+  // 真实弱值会解除 missingLockSuspended，只剩 actionCooldown 守卫。
+  // 若删掉冷却，t+13000（失败后 9s，仍在 30s 窗内）就会返回 lock。
+  assert.equal(tr.push(t + 5000, -90), undefined);
+  assert.equal(tr.push(t + 13000, -90), undefined);
+  assert.equal(tr.push(t + 25000, -90), undefined);
+});
+
+test('unlock 失败后的同向冷却阻止在持续强信号下无限重试', () => {
+  const retryCfg: ProximityConfig = { ...cfg, actionRetryCooldownMs: 30000 };
+  const tr = new ProximityTracker(retryCfg);
+  const t = 0;
+  assert.equal(tr.push(t, -50), undefined);
+  assert.equal(tr.push(t + 3000, -50), 'unlock');
+  tr.markActionFailed('unlock', t + 3000);
+  // 人仍在车旁、强信号持续：冷却期内不得再次解锁。
+  for (let i = 0; i < 15; i += 1) {
+    assert.equal(tr.push(t + 4500 + i * 1500, -50), undefined,
+      `冷却期内第 ${i + 1} 轮不应再次解锁`);
+  }
+  // 冷却到期后仍具备触发条件，才允许重新尝试。
+  assert.equal(tr.push(t + 33000, -50), 'unlock');
+});
+
+test('真实车锁状态翻转（calibrate）可清除失败冷却，不被回滚卡死', () => {
+  const retryCfg: ProximityConfig = { ...cfg, actionRetryCooldownMs: 30000 };
+  const tr = new ProximityTracker(retryCfg);
+  tr.push(0, -50);
+  tr.push(3000, -50); // unlock
+  tr.markActionFailed('lock', 3000); // 闭锁失败 → 回滚为已解锁
+  assert.equal(tr.isUnlocked, true);
+  tr.calibrate(true); // 真值：车已锁 → 状态翻转，清掉失败冷却
+  assert.equal(tr.isUnlocked, false);
+  // 真值澄清状态后，后续靠近应可正常触发（不受旧 lock 冷却影响）。
+  assert.equal(tr.push(4000, -50), undefined);
+  assert.equal(tr.push(7000, -50), 'unlock');
+});

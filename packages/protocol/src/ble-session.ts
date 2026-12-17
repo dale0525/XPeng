@@ -2,6 +2,7 @@ import { buildTbox, deriveAuth1Payload } from './ble.ts';
 import { concat } from './bytes.ts';
 import { createV2AuthCipher, verifyV2AuthReply } from './ble-v2-verify.ts';
 import { V2VerifyReplyReceiver } from './ble-v2-reply.ts';
+import { createJsTimeoutScheduler, type TimeoutScheduler } from './timers.ts';
 
 export interface BleTransport {
   /** Resolves only after CCCD subscription succeeds. */
@@ -50,7 +51,7 @@ export interface BleCommandAck { code: number; commandCode: number }
 export type BleStage = 'connecting' | 'authenticating' | 'authenticated' | 'command' | 'disconnected';
 
 type Waiter = { accept(data: Uint8Array): boolean; resolve(data: Uint8Array): void;
-  reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+  reject(error: Error): void; cancel: () => void };
 
 /** One connection per operation; no replay of third-handshake material. */
 export class BleSession {
@@ -59,10 +60,16 @@ export class BleSession {
   private waiter?: Waiter;
   private disconnected?: Error;
   private readonly onStage?: (stage: BleStage) => void;
+  private readonly timeouts: TimeoutScheduler;
 
-  constructor(transport: BleTransport, onStage?: (stage: BleStage) => void) {
+  constructor(
+    transport: BleTransport,
+    onStage?: (stage: BleStage) => void,
+    timeouts: TimeoutScheduler = createJsTimeoutScheduler(),
+  ) {
     this.transport = transport;
     this.onStage = onStage;
+    this.timeouts = timeouts;
   }
 
   private receive(data: Uint8Array) {
@@ -70,7 +77,7 @@ export class BleSession {
     if (!pending) return;
     try {
       if (!pending.accept(data)) return;
-      clearTimeout(pending.timer);
+      pending.cancel();
       this.waiter = undefined;
       pending.resolve(data);
     } catch (error) {
@@ -81,7 +88,7 @@ export class BleSession {
   private fail(error: Error) {
     const pending = this.waiter;
     if (!pending) return;
-    clearTimeout(pending.timer);
+    pending.cancel();
     this.waiter = undefined;
     pending.reject(error);
   }
@@ -91,8 +98,15 @@ export class BleSession {
     signal?.throwIfAborted();
     if (this.disconnected) throw this.disconnected;
     const response = new Promise<Uint8Array>((resolve, reject) => {
-      const timer = setTimeout(() => this.fail(new Error('BLE response timeout')), timeoutMs);
-      this.waiter = { accept, resolve, reject, timer };
+      this.waiter = { accept, resolve, reject, cancel: () => {} };
+    });
+    // 超时计时交给注入的调度器：RN 的 setTimeout 在后台/息屏会被暂停，而这里的
+    // 握手/回执超时一旦不触发，execute() 的 Promise 就永久挂起、忙锁不释放。
+    const pending = this.waiter!;
+    pending.cancel = this.timeouts.schedule(timeoutMs, () => {
+      // 旧计时器迟到时 waiter 可能已经换人：只让仍属于本条 exchange 的超时生效。
+      if (this.waiter !== pending) return;
+      this.fail(new Error('BLE response timeout'));
     });
     // Install the waiter first: a notification may precede onCharacteristicWrite.
     const sent = this.transport.write(frame).catch((error: Error) => { this.fail(error); throw error; });

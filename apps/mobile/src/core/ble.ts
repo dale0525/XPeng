@@ -4,7 +4,7 @@ import { BleLink, type BleLinkTimers } from '@xpeng/protocol/src/ble-link';
 import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protocol/src/bytes';
 import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
-import { decideRetry } from '@xpeng/protocol/src/proximity-retry';
+import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
@@ -16,6 +16,7 @@ import { sessionStore } from './session';
 import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } from './ble-connect';
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor } from './diag';
+import { nativeTimeoutScheduler } from './native';
 
 type BlePermissions = BleConnectPermissions;
 interface BleDevice { mac: string; name: string | null; rssi: number }
@@ -183,8 +184,17 @@ function syncKeepAlive(): void {
   void bridge.updateKeepAlive(text);
 }
 
+/** 保活服务拉起失败必须进诊断日志：release 包里 console.warn 看不到，功能会静默失去后台存活。 */
+function logKeepAliveFailure(stage: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn(`[ble] 前台保活服务启动失败(${stage}):`, message);
+  void bridge.logProximity(`keepalive start failed (${stage}): ${redactor.text(message)}`);
+}
+
 const link = new BleLink(new NativeBleTransport(), authMaterialFor, {
   timers: nativeTimers,
+  // 握手/指令回执超时也必须原生计时：后台 JS setTimeout 停摆会让 execute() 永久挂起。
+  timeouts: nativeTimeoutScheduler,
   // 常驻模式下一次操作收尾也会报 disconnected，但那只是会话结束、连接还在，
   // 直接透传会让状态行显示「蓝牙连接已断开」而实际仍连着。
   onStage: (stage) => setOperationStage(stage === 'disconnected' && link.connected ? 'authenticated' : stage),
@@ -457,7 +467,7 @@ async function holdLink(mac: string): Promise<void> {
     // 它与连接本身无关，拉不起来只影响「退到后台还能不能活」，不该连累连接。
     await bridge.startKeepAlive('正在连接车辆蓝牙');
   } catch (error) {
-    console.warn('[ble] 前台保活服务启动失败:', error instanceof Error ? error.message : String(error));
+    logKeepAliveFailure('hold-link', error);
   }
   // 拉起服务期间切了车：绝不能再对旧车发起 GATT。服务本身与车辆无关（只影响进程优先级），
   // 新链会自己刷新通知文案，所以这里不回滚服务，只断开这条链路。
@@ -604,8 +614,11 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   // 还是旧车」的状态，于是按掉线恢复逻辑**把旧车的扫描重新拉起来**——刚切到新车，
   // 旧车还在后台扫，判距就可能用旧车的 MAC 去解新车的锁意图。所以先清状态，后释放。
   proximityEnabled = false;
+  // 作废旧动作轮次并放醒重试等待：切车后旧链的任何迟到失败都不能写进新车。
+  proximityRun += 1;
   proximityBusy = false;
   proximityBusyAt = 0;
+  cancelProximityRetryWait();
   scanRunning = false;
   scanStarting = false;
   scanRecoverPending = false;
@@ -765,6 +778,39 @@ function proximityBusyActive(): boolean {
   proximityBusy = false;
   void bridge.logProximity('proximity busy lock expired after 30s, reset');
   return false;
+}
+
+/**
+ * 当前排着的重试等待。关闭开关/切车时必须取消并放醒它：否则旧的 5/10/20 s 重试
+ * 链会在重新开启后复活，或者忙锁一直被它顶到 TTL 过期。
+ */
+let proximityRetryWait: { cancel: () => void; finish: () => void } | null = null;
+
+function cancelProximityRetryWait(): void {
+  const wait = proximityRetryWait;
+  if (!wait) return;
+  proximityRetryWait = null;
+  wait.cancel();
+  wait.finish();
+}
+
+function waitForProximityRetry(delayMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (proximityRetryWait?.finish === finish) proximityRetryWait = null;
+      resolve();
+    };
+    const cancel = nativeTimeoutScheduler.schedule(delayMs, finish);
+    proximityRetryWait = { cancel, finish };
+  });
+}
+
+/** 永久性前置错误（权限/蓝牙关闭/设备不支持）重试与回滚都没有意义。 */
+function isPermanentProximityFailure(error: unknown): boolean {
+  return error instanceof BlePreconditionError;
 }
 /** 原生扫描是否真的在跑；与「开关是否打开」是两件事，不能互相代替。 */
 let scanRunning = false;
@@ -1010,6 +1056,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   }
   let failed = false;
   let message = '';
+  let lastError: unknown = null;
   try {
     await executeV2({ ...context, commandCode: action === 'unlock' ? 1 : 2 });
     // 认证与下发可能跨数秒：切车后这条指令已发到旧车，结果只能丢弃。
@@ -1026,6 +1073,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     markActionLockSettling(action);
   } catch (error) {
     failed = true;
+    lastError = error;
     message = error instanceof Error ? error.message : String(error);
     void bridge.logProximity(`action=${action} failed: ${message}`);
   } finally {
@@ -1051,6 +1099,11 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   // （2026-11-20 实测：`action=lock failed: BLE link is not connected`）。先走云端兜底——
   // 它不依赖距离，是这种场景下唯一能可靠把车锁上的通道。云端成功就不再空耗 BLE 重试。
   if (action === 'lock' && cloudLock) {
+    // 云端兜底可能跨十几秒（补连 + 下发 + 等回执）。先确认仍属于本轮，再恢复忙锁：
+    // TTL 可能已经过期，只更新时间戳而不恢复 proximityBusy 会让入口提前放行。
+    if (stale() || proximityRun !== run) return;
+    proximityBusy = true;
+    proximityBusyAt = Date.now();
     try {
       // 把发起时那一辆车带进去：云端兜底会跨几秒的 await（补连 + 下发 + 回执），
       // 这期间用户切了车的话，注入方会拒发，不会把「锁 A 车」落到 B 车上。
@@ -1079,12 +1132,26 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     void bridge.logProximity(
       `action=${action} give up after ${attempt} attempt(s): ${decision.abandonReason ?? 'unknown'}`,
     );
+    // 判距器在 push() 时已经翻转了 unlocked；动作最终失败必须回滚，否则后台 MQTT 车锁
+    // 缓存过期后 calibrate 拿不到真值纠正，后续再靠近/再走远都不再触发（P0-3）。
+    // 但只有「仍属于本轮的当前链」且非永久前置错误才回滚：永久错误保留原状态防止
+    // 立刻重试，旧 run 成功后也不能被迟到失败反向翻转。
+    if (!stale() && proximityRun === run && !isPermanentProximityFailure(lastError)) {
+      proximityTracker.markActionFailed(action);
+    }
     return;
   }
   void bridge.logProximity(`action=${action} retry #${attempt} in ${decision.delayMs} ms`);
-  await new Promise<void>((resolve) => setTimeout(resolve, decision.delayMs));
-  // 等待期间开关可能被关掉，或被新的动作占用，也可能已经切了车。
-  if (stale() || !proximityEnabled || proximityBusyActive()) return;
+  // 等待也必须原生计时：后台 JS setTimeout 不触发，重试链会永久挂起、busy 锁不释放。
+  // 等待期间忙锁保持 true（挡住别的触发），但 TTL 要续上——整条重试链可达 35 s+。
+  // 先确认仍属于本轮；TTL 过期时还要把 proximityBusy 重新置 true，不能只更新时间戳。
+  if (stale() || proximityRun !== run) return;
+  proximityBusy = true;
+  proximityBusyAt = Date.now();
+  await waitForProximityRetry(decision.delayMs);
+  // 重试归属判据只能按轮次：等待后 proximityBusy 必然仍为 true（本链自己持有），
+  // 用 proximityBusyActive() 会把本轮自己的重试挡死（原实现的死代码）。
+  if (!shouldRetryRun({ run, activeRun: proximityRun, stale: stale(), enabled: proximityEnabled })) return;
   proximityBusy = true;
   proximityBusyAt = Date.now();
   try {
@@ -1514,11 +1581,16 @@ async function startLinkRssiFeed(mac: string): Promise<void> {
 let scanRecoverPending = false;
 
 proximityEmitter.addListener('xpeng-ble-proximity-failed', (value) => {
-  const event = value as unknown as { code: number };
+  const event = value as unknown as { code: number; stage?: string; message?: string };
   // 原实现只打一行 warn 就结束：扫描死了、`scanRunning` 仍为 true、通知仍写「运行中」，
   // 于是功能静静地再也不工作——用户看到的就是「开着却一直不解锁」。
   // 现在把状态复位并安排恢复；失败原因留痕，事后能判断是权限、控制器还是被抢占。
-  void bridge.logProximity(`scan failed: code=${event.code}`);
+  // stage=refresh 是「每 30 s 换活跃窗口」那次 stop/start 失败：原实现只写日志，
+  // JS 会盲等到下一个 30 s 窗口；现在同走 15 s 短恢复。
+  void bridge.logProximity(
+    `scan failed: code=${event.code}${event.stage ? ` stage=${event.stage}` : ''}` +
+    `${event.message ? ` message=${redactor.text(event.message)}` : ''}`,
+  );
   scanRunning = false;
   if (scanRecoverPending) return;
   scanRecoverPending = true;
@@ -1595,7 +1667,7 @@ async function releaseLinkIfSuppressed(): Promise<void> {
     suppressed === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
       : suppressed === 'place' ? '在指定地点附近，暂不自动解闭锁'
         : '无法获取位置，暂不自动解闭锁',
-  ).catch(() => {});
+  ).catch((error) => logKeepAliveFailure('suppression-hold', error));
   if (vehicleChainStale(vehicleGen, accountGen)) return;
   await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
 }
@@ -1625,6 +1697,11 @@ async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void
   if (!enabled) {
     proximityMac = undefined;
     inCarLockState = INITIAL_IN_CAR_LOCK_STATE;
+    // 关掉功能必须结束在途动作链：否则 5/10/20 s 后旧重试会复活，或忙锁顶到 TTL。
+    proximityRun += 1;
+    proximityBusy = false;
+    proximityBusyAt = 0;
+    cancelProximityRetryWait();
     // 关闭判距后扫描恢复已无意义；不清掉会让连接态抑制复查永久短路。
     scanRecoverPending = false;
     // 关掉功能后连接态可能还留着；若不取消，原生复查定时器会一直自续。
@@ -1709,7 +1786,7 @@ async function startScanUnlessSuppressed(): Promise<void> {
         suppressed === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
           : suppressed === 'place' ? '在指定地点附近，暂不自动解闭锁'
             : '无法获取位置，暂不自动解闭锁',
-      ).catch(() => {});
+      ).catch((error) => logKeepAliveFailure('suppression-hold', error));
       await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
       return;
     }
@@ -1726,7 +1803,7 @@ async function startScanUnlessSuppressed(): Promise<void> {
     // 扫描必须挂在 connectedDevice 前台服务下：息屏进 Doze 后普通后台进程会被冻结，
     // 服务既抬进程优先级也持唤醒锁。服务只能趁 App 还在前台时拉起。
     await bridge.startKeepAlive('靠近自动解闭锁运行中').catch((error) => {
-      console.warn('[ble] 判距前台服务启动失败:', error instanceof Error ? error.message : String(error));
+      logKeepAliveFailure('proximity-scan', error);
     });
     // 起扫前先看一眼当前信号，用它播种判距器。
     // 不播种的话，判距器从"不在附近"起步，而人可能本来就在车边（手动解锁完退出 App

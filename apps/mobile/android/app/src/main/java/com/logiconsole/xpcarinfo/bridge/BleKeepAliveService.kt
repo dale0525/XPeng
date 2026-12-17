@@ -44,6 +44,7 @@ class BleKeepAliveService : Service() {
         // 才被撤销时，`startForeground` 会抛 SecurityException（Android 14 起
         // `connectedDevice` 类型校验），实测会让整个进程崩掉。
         if (!promote(intent?.getStringExtra(EXTRA_TEXT).orEmpty())) {
+            XpengLog.log("ble", "keepalive promote failed on start; stopping service")
             stopSelf()
         } else {
             // 前台服务只把进程抬到前台，不阻止 CPU 休眠；息屏进 Doze 后 JS 定时器
@@ -167,10 +168,16 @@ class BleKeepAliveService : Service() {
         fun start(context: Context, text: String) {
             if (Build.VERSION.SDK_INT >= 31 &&
                 context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) !=
-                android.content.pm.PackageManager.PERMISSION_GRANTED) return
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                XpengLog.log("ble", "keepalive start skipped: BLUETOOTH_CONNECT not granted")
+                return
+            }
             val running = instance
             if (running != null) {
-                if (!running.promote(text)) running.stopSelf()
+                if (!running.promote(text)) {
+                    XpengLog.log("ble", "keepalive promote failed while running; stopping service")
+                    running.stopSelf()
+                }
                 return
             }
             val intent = Intent(context, BleKeepAliveService::class.java).putExtra(EXTRA_TEXT, text)
@@ -181,7 +188,10 @@ class BleKeepAliveService : Service() {
         @JvmStatic
         fun update(text: String) {
             val running = instance ?: return
-            if (!running.promote(text)) running.stopSelf()
+            if (!running.promote(text)) {
+                XpengLog.log("ble", "keepalive promote failed on update; stopping service")
+                running.stopSelf()
+            }
         }
 
         @JvmStatic
