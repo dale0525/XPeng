@@ -1,0 +1,758 @@
+<template>
+  <div class="app-root">
+    <div if="{{compact}}" class="band-page">
+      <div class="band-content">
+        <div class="band-top">
+          <div class="band-dot" style="background-color: {{connColor}}"></div>
+          <text class="band-top-text" style="color: {{connColor}}">{{topText}}</text>
+        </div>
+
+        <text class="band-soc">{{socText}}</text>
+        <text class="band-range">{{rangeText}}</text>
+        <text class="band-summary">{{summaryText}}</text>
+
+        <div class="band-row">
+          <input
+            type="button"
+            class="band-btn"
+            value="{{lockButton}}"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onLock"
+          />
+          <input
+            type="button"
+            class="band-btn"
+            value="{{acButton}}"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onAc"
+          />
+        </div>
+        <div class="band-row">
+          <input
+            type="button"
+            class="band-btn"
+            value="闪灯"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onFlash"
+          />
+          <input
+            type="button"
+            class="band-btn"
+            value="通风"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onVent"
+          />
+        </div>
+        <div class="band-row">
+          <input
+            type="button"
+            class="band-btn band-btn-wide"
+            value="刷新"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onRefresh"
+          />
+        </div>
+
+        <text class="band-message" style="color: {{messageColor}}">{{messageText}}</text>
+      </div>
+    </div>
+
+    <div else class="page">
+      <div class="content">
+        <div class="top">
+          <div class="dot" style="background-color: {{connColor}}"></div>
+          <text class="top-text" style="color: {{connColor}}">{{topText}}</text>
+        </div>
+
+        <div class="battery-row">
+          <text class="soc">{{socText}}</text>
+          <text class="range">{{rangeText}}</text>
+        </div>
+        <text class="summary">{{summaryText}}</text>
+
+        <div class="row">
+          <input
+            type="button"
+            class="btn"
+            value="{{lockButton}}"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onLock"
+          />
+          <input
+            type="button"
+            class="btn"
+            value="{{acButton}}"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onAc"
+          />
+          <input
+            type="button"
+            class="btn"
+            value="闪灯"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onFlash"
+          />
+        </div>
+        <div class="row">
+          <input
+            type="button"
+            class="btn"
+            value="通风"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onVent"
+          />
+          <input
+            type="button"
+            class="btn"
+            value="刷新"
+            style="opacity: {{busy ? 0.45 : 1}}"
+            @click="onRefresh"
+          />
+        </div>
+
+        <text class="message" style="color: {{messageColor}}">{{messageText}}</text>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import interconnect from '@system.interconnect'
+import device from '@system.device'
+
+const PROTOCOL_VERSION = 1
+const GET_TIMEOUT_MS = 20000
+const COMMAND_TIMEOUT_MS = 25000
+const CONFIRM_WINDOW_MS = 4000
+const REFRESH_AGE_MS = 60000
+
+export default {
+  private: {
+    compact: false,
+    conn: null,
+    connected: false,
+    busy: false,
+    seq: 1,
+    pendingId: 0,
+    timerId: null,
+    confirmTimerId: null,
+    pendingConfirm: false,
+    state: null,
+    socText: '—',
+    rangeText: '续航 —',
+    chargeText: '—',
+    lockButton: '门锁',
+    acButton: '空调',
+    summaryText: '车门 — · 空调 —',
+    topText: '正在连接手机…',
+    connColor: '#9AA4B2',
+    messageText: '请确保手机上的小鹏友正在运行',
+    messageColor: '#9AA4B2',
+    lastSendError: '',
+  },
+
+  onReady() {
+    this.detectDevice()
+    this.setup()
+  },
+
+  detectDevice() {
+    try {
+      device.getInfo({
+        success: (info) => {
+          const type = info && info.deviceType
+          const shape = info && info.screenShape
+          const width = Number(info && info.screenWidth)
+          const height = Number(info && info.screenHeight)
+          // 手环按 deviceType/shape 识别；部分固件只报 watch，用长宽比兜底。
+          this.compact =
+            type === 'band' ||
+            shape === 'pill-shaped' ||
+            (width > 0 && height > width * 1.35)
+        },
+      })
+    } catch (e) {
+      console.log('device info unavailable', e)
+    }
+  },
+
+  onShow() {
+    // interconnect.instance() 在手表尚未接回手机/正处于 AstroBox 连接时可能抛错。
+    // 回到页面时若通道没建起来就重试一次；用户也可以点“刷新”重试。
+    if (!this.conn) {
+      this.setup()
+      return
+    }
+    if (!this.connected || this.busy) return
+    const updatedAt = this.state && typeof this.state.updatedAt === 'number' ? this.state.updatedAt : 0
+    if (!updatedAt || Date.now() - updatedAt > REFRESH_AGE_MS) {
+      this.requestState()
+    }
+  },
+
+  onDestroy() {
+    this.clearTimer()
+    this.cancelConfirm()
+  },
+
+  setup() {
+    this.conn = null
+    try {
+      this.conn = interconnect.instance()
+    } catch (e) {
+      console.log('interconnect unavailable', e)
+      this.topText = '无法连接手机'
+      this.connColor = '#FCA5A5'
+      this.messageText = '系统互联不可用'
+      this.messageColor = '#FCA5A5'
+      return
+    }
+    this.conn.onmessage = (res) => this.handleMessage(res)
+    this.conn.onopen = () => this.handleConnected()
+    this.conn.onclose = () => this.handleDisconnected()
+    this.conn.onerror = (res) => this.handleError(res)
+    this.conn.getReadyState({
+      success: (res) => {
+        if (res && res.status === 1) this.handleConnected()
+        else this.handleDisconnected()
+      },
+      fail: (res, code) => this.handleError(res, code),
+    })
+  },
+
+  handleConnected() {
+    const first = !this.connected
+    this.connected = true
+    this.topText = '手机已连接'
+    this.connColor = '#6EE7B7'
+    if (first) this.requestState()
+  },
+
+  handleDisconnected() {
+    this.connected = false
+    this.topText = '手机未连接'
+    this.connColor = '#FCA5A5'
+    this.busy = false
+    this.pendingId = 0
+    this.clearTimer()
+    this.cancelConfirm()
+    this.messageText = '请在手机上打开小鹏友'
+    this.messageColor = '#FCA5A5'
+  },
+
+  handleError(res, code) {
+    const errCode = (res && typeof res.code === 'number' ? res.code : 0) || code || 0
+    console.log('interconnect error', errCode, res && res.data)
+    this.connected = false
+    this.topText = '手机未连接'
+    this.connColor = '#FCA5A5'
+    this.busy = false
+    this.pendingId = 0
+    this.clearTimer()
+    this.cancelConfirm()
+    this.messageText = errCode === 1001 ? '请在手机上安装小鹏友' : '手机未连接，请打开小鹏友'
+    this.messageColor = '#FCA5A5'
+  },
+
+  clearTimer() {
+    if (this.timerId !== null && this.timerId !== undefined) {
+      clearTimeout(this.timerId)
+    }
+    this.timerId = null
+  },
+
+  cancelConfirm() {
+    if (this.confirmTimerId !== null && this.confirmTimerId !== undefined) {
+      clearTimeout(this.confirmTimerId)
+    }
+    this.confirmTimerId = null
+    this.pendingConfirm = false
+  },
+
+  requestState() {
+    if (this.busy) return
+    if (!this.conn) {
+      this.setup()
+      return
+    }
+    if (!this.connected) {
+      this.messageText = '手机未连接'
+      this.messageColor = '#FCA5A5'
+      return
+    }
+    const id = this.seq++
+    this.pendingId = id
+    this.busy = true
+    this.messageText = '正在读取车况…'
+    this.messageColor = '#9AA4B2'
+    this.clearTimer()
+    this.timerId = setTimeout(() => {
+      if (this.pendingId === id) {
+        this.pendingId = 0
+        this.busy = false
+        this.messageText = '手机未响应，请确认小鹏友在运行'
+        this.messageColor = '#FBBF24'
+      }
+    }, GET_TIMEOUT_MS)
+    this.send({ v: PROTOCOL_VERSION, id: id, op: 'get' })
+  },
+
+  send(message) {
+    if (!this.conn || !this.connected) {
+      this.busy = false
+      this.pendingId = 0
+      this.clearTimer()
+      this.messageText = '手机未连接'
+      this.messageColor = '#FCA5A5'
+      return
+    }
+    try {
+      this.conn.send({
+        // 官方 interconnect demo 的 data 传 Object（系统负责序列化），不是字符串；
+        // 传字符串在真机上会得到 fail 回调。手机端解析器仍兼容多包一层 JSON。
+        data: message,
+        success: () => {
+          // 回执由 onmessage 里的 ack/state 处理，这里不需要改状态。
+        },
+        fail: (res, code) => {
+          const errCode = (res && typeof res === 'object' && typeof res.code === 'number')
+            ? res.code
+            : (typeof code === 'number' ? code : 0)
+          const detail = (res && typeof res === 'object' && res.data !== undefined && res.data !== null)
+            ? String(res.data)
+            : ''
+          console.log('interconnect send fail', errCode, detail)
+          this.busy = false
+          this.pendingId = 0
+          this.clearTimer()
+          this.lastSendError = '失败' + errCode
+          this.messageText = this.lastSendError
+          this.messageColor = '#FCA5A5'
+          this.diagnoseAfterSendFailure()
+        },
+      })
+    } catch (e) {
+      console.log('interconnect send error', e)
+      this.busy = false
+      this.pendingId = 0
+      this.clearTimer()
+      this.messageText = '发送失败'
+      this.messageColor = '#FCA5A5'
+    }
+  },
+
+  diagnoseAfterSendFailure() {
+    if (!this.conn || typeof this.conn.diagnosis !== 'function') {
+      this.messageText = this.lastSendError + ' 无诊断'
+      return
+    }
+    try {
+      this.conn.diagnosis({
+        timeout: 5000,
+        success: (res) => {
+          const status = (res && typeof res === 'object' && res.status !== undefined)
+            ? res.status
+            : res
+          this.messageText = this.lastSendError + ' 诊' + status
+        },
+        fail: (res, code) => {
+          const c = (res && typeof res === 'object' && typeof res.code === 'number')
+            ? res.code
+            : (typeof code === 'number' ? code : 0)
+          this.messageText = this.lastSendError + ' 诊错' + c
+        },
+      })
+    } catch (e) {
+      console.log('interconnect diagnosis threw', e)
+      this.messageText = this.lastSendError + ' 诊异常'
+    }
+  },
+
+  sendCommand(cmd, pendingText) {
+    if (this.busy) return
+    if (!this.state || !this.state.updatedAt) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    if (!this.connected) {
+      this.messageText = '手机未连接'
+      this.messageColor = '#FCA5A5'
+      return
+    }
+    const id = this.seq++
+    this.pendingId = id
+    this.busy = true
+    this.messageText = pendingText
+    this.messageColor = '#9AA4B2'
+    this.clearTimer()
+    this.timerId = setTimeout(() => {
+      if (this.pendingId === id) {
+        this.pendingId = 0
+        this.busy = false
+        this.messageText = '等待回执超时，可点刷新确认结果'
+        this.messageColor = '#FBBF24'
+      }
+    }, COMMAND_TIMEOUT_MS)
+    this.send({ v: PROTOCOL_VERSION, id: id, op: 'cmd', cmd: cmd })
+  },
+
+  finishPending() {
+    this.clearTimer()
+    this.pendingId = 0
+    this.busy = false
+  },
+
+  handleMessage(res) {
+    let payload = res
+    if (res && typeof res === 'object' && res.data !== undefined) payload = res.data
+    let msg = payload
+    // 手机 SDK 发字节、手表侧通常收到字符串；某些版本会再包一层 JSON 字符串。
+    let guard = 0
+    while (typeof msg === 'string' && guard < 3) {
+      try {
+        msg = JSON.parse(msg)
+      } catch (e) {
+        console.log('bad watch message', e)
+        return
+      }
+      guard += 1
+    }
+    if (!msg || typeof msg !== 'object' || msg.v !== PROTOCOL_VERSION) return
+
+    if (msg.state) this.applyState(msg.state)
+
+    const id = typeof msg.id === 'number' ? msg.id : 0
+    if (id && this.pendingId && id !== this.pendingId) return
+
+    if (msg.op === 'state') {
+      if (!id) return
+      this.finishPending()
+      if (msg.error) {
+        this.messageText = msg.error
+        this.messageColor = '#FCA5A5'
+      } else if (this.state && this.state.online === false) {
+        this.messageText = '已同步（车云离线）'
+        this.messageColor = '#FBBF24'
+      } else {
+        this.messageText = '已同步'
+        this.messageColor = '#9AA4B2'
+      }
+      return
+    }
+
+    if (msg.op === 'ack') {
+      this.finishPending()
+      this.messageText = msg.ok ? '已发送' : (msg.error || '操作失败')
+      this.messageColor = msg.ok ? '#6EE7B7' : '#FCA5A5'
+      return
+    }
+
+    if (msg.op === 'error') {
+      if (id) this.finishPending()
+      this.messageText = msg.error || '操作失败'
+      this.messageColor = '#FCA5A5'
+    }
+  },
+
+  applyState(state) {
+    if (!state || typeof state !== 'object') return
+    if (this.pendingConfirm) this.cancelConfirm()
+    this.state = state
+
+    const soc = typeof state.soc === 'number' ? state.soc : null
+    const rangeKm = typeof state.rangeKm === 'number' ? state.rangeKm : null
+    const lock = state.lock === 0 || state.lock === 1 ? state.lock : -1
+    const ac = state.ac === 0 || state.ac === 1 ? state.ac : -1
+    const doorsClosed = state.doorsClosed === 0 || state.doorsClosed === 1 ? state.doorsClosed : -1
+
+    this.socText = soc === null ? '—' : soc + '%'
+    this.rangeText = rangeKm === null ? '续航 —' : '续航 ' + rangeKm + ' km'
+
+    if (state.charging === true) {
+      const remain = typeof state.chargeRemainMin === 'number' && state.chargeRemainMin > 0
+        ? ' · 约 ' + state.chargeRemainMin + ' 分钟'
+        : ''
+      this.chargeText = '充电中' + remain
+    } else {
+      this.chargeText = '未在充电'
+    }
+
+    this.lockButton = lock === 1 ? '解锁' : lock === 0 ? '锁车' : '门锁'
+    this.acButton = ac === 1 ? '关空调' : ac === 0 ? '开空调' : '空调'
+
+    const lockText = lock === 1 ? '已锁' : lock === 0 ? '已解锁' : '门锁未知'
+    const acText = ac === 1 ? '空调开' : ac === 0 ? '空调关' : '空调未知'
+    const doorText = doorsClosed === 1 ? '车门关' : doorsClosed === 0 ? '车门开' : '车门未知'
+    this.summaryText = lockText + ' · ' + acText + ' · ' + doorText
+  },
+
+  onLock() {
+    if (this.busy) return
+    if (!this.state) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    if (this.pendingConfirm) {
+      this.cancelConfirm()
+      this.sendCommand('unlock', '正在解锁…')
+      return
+    }
+    if (this.state.lock === 1) {
+      this.cancelConfirm()
+      this.messageText = '再点一次确认解锁'
+      this.messageColor = '#FBBF24'
+      this.pendingConfirm = true
+      this.confirmTimerId = setTimeout(() => {
+        this.confirmTimerId = null
+        if (this.pendingConfirm) {
+          this.pendingConfirm = false
+          this.messageText = '已取消解锁'
+          this.messageColor = '#9AA4B2'
+        }
+      }, CONFIRM_WINDOW_MS)
+      return
+    }
+    if (this.state.lock === 0) {
+      this.cancelConfirm()
+      this.sendCommand('lock', '正在锁车…')
+      return
+    }
+    this.messageText = '请先刷新车况'
+    this.messageColor = '#FBBF24'
+  },
+
+  onAc() {
+    if (this.busy) return
+    if (!this.state) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    if (this.state.ac !== 0 && this.state.ac !== 1) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    this.cancelConfirm()
+    this.sendCommand(
+      this.state.ac === 1 ? 'acOff' : 'acOn',
+      this.state.ac === 1 ? '正在关闭空调…' : '正在开启空调…'
+    )
+  },
+
+  onFlash() {
+    if (this.busy) return
+    if (!this.state) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    this.cancelConfirm()
+    this.sendCommand('flash', '正在闪灯…')
+  },
+
+  onVent() {
+    if (this.busy) return
+    if (!this.state) {
+      this.messageText = '请先刷新车况'
+      this.messageColor = '#FBBF24'
+      return
+    }
+    this.cancelConfirm()
+    this.sendCommand('windowVent', '正在开启车窗通风…')
+  },
+
+  onRefresh() {
+    if (this.busy) return
+    this.cancelConfirm()
+    if (!this.conn) {
+      this.setup()
+      return
+    }
+    this.requestState()
+  },
+}
+</script>
+
+<style>
+.page {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background-color: #0B0D10;
+}
+
+.content {
+  width: 318px;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* 圆屏安全区：S4 中央约 343 设计单位见方；主界面约 318×340，优先保证触控面积。 */
+.top {
+  height: 28px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 7px;
+  margin-right: 10px;
+}
+
+.top-text {
+  font-size: 24px;
+  font-weight: bold;
+}
+
+.battery-row {
+  height: 76px;
+  margin-top: 2px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.soc {
+  height: 76px;
+  font-size: 66px;
+  font-weight: bold;
+  color: #F4F6FA;
+}
+
+.range {
+  height: 34px;
+  margin-left: 10px;
+  font-size: 26px;
+  color: #CBD5E1;
+}
+
+.summary {
+  height: 26px;
+  font-size: 20px;
+  color: #CBD5E1;
+}
+
+.row {
+  flex-direction: row;
+  justify-content: center;
+  margin-top: 4px;
+}
+
+.btn {
+  width: 100px;
+  height: 90px;
+  margin: 0 3px;
+  border-radius: 16px;
+  background-color: #1B212B;
+  color: #F4F6FA;
+  font-size: 26px;
+  text-align: center;
+}
+
+.message {
+  width: 318px;
+  height: 20px;
+  margin-top: 4px;
+  font-size: 16px;
+  text-align: center;
+}
+
+.app-root {
+  width: 100%;
+  height: 100%;
+  background-color: #0B0D10;
+}
+
+/* 小米手环/窄长屏的紧凑布局：同一份 rpk 通过 device.getInfo() 切换。 */
+.band-page {
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background-color: #0B0D10;
+}
+
+.band-content {
+  width: 440px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.band-top {
+  height: 40px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.band-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  margin-right: 12px;
+}
+
+.band-top-text {
+  font-size: 28px;
+  font-weight: bold;
+}
+
+.band-soc {
+  height: 100px;
+  margin-top: 4px;
+  font-size: 90px;
+  font-weight: bold;
+  color: #F4F6FA;
+}
+
+.band-range {
+  height: 40px;
+  font-size: 30px;
+  color: #CBD5E1;
+}
+
+.band-summary {
+  height: 40px;
+  margin-top: 8px;
+  font-size: 26px;
+  color: #CBD5E1;
+}
+
+.band-row {
+  flex-direction: row;
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.band-btn {
+  width: 200px;
+  height: 90px;
+  margin: 5px;
+  border-radius: 18px;
+  background-color: #1B212B;
+  color: #F4F6FA;
+  font-size: 28px;
+  text-align: center;
+}
+
+.band-btn-wide {
+  width: 420px;
+}
+
+.band-message {
+  width: 440px;
+  height: 44px;
+  margin-top: 8px;
+  font-size: 24px;
+  text-align: center;
+}
+</style>

@@ -35,6 +35,18 @@ export type WidgetCommandOutcome =
   | { ok: false; reason: 'anonymous' | 'no-vehicle' | 'unsupported' | 'failed'; detail: string };
 
 /**
+ * 显式覆盖开关类动作的方向。
+ *
+ * 默认情况下 `doorLock` / `acOn` 按手机端实时状态取反；桌面组件的键帽就是这种语义。
+ * 手表端已经根据自己显示的状态给出了「锁车/解锁」或「开/关空调」，所以传入方向可以
+ * 避免手机与手表状态差几秒时把按钮语义翻掉。普通 UI 与组件调用不传，行为不变。
+ */
+export interface WidgetCommandOptions {
+  doorDirection?: 'lock' | 'unlock';
+  acDirection?: 'on' | 'off';
+}
+
+/**
  * 读一次车辆状态的超时。
  *
  * 冷启动判方向、指令下发后回读都卡在这个值上：太短会拿不到回执（车端回执实测
@@ -60,10 +72,13 @@ export type FeedbackTone = 'pending' | 'ok' | 'error';
  * 组件上那一格会永远停在「正在执行…」（35 秒后才自然过期）。所以任何崩溃都必须
  * 落成一条失败反馈再退出。
  */
-export async function runWidgetCommand(commandId: string): Promise<WidgetCommandOutcome> {
+export async function runWidgetCommand(
+  commandId: string,
+  options?: WidgetCommandOptions,
+): Promise<WidgetCommandOutcome> {
   const id = commandId as WidgetCommandId;
   try {
-    return await executeWidgetCommand(id);
+    return await executeWidgetCommand(id, options);
   } catch (e) {
     xpLog('widget', `command=${id} crashed: ${errText(e)}`, 'e');
     await finish(id, 'error', `失败：${shortError(errText(e))}`).catch(() => {});
@@ -71,7 +86,10 @@ export async function runWidgetCommand(commandId: string): Promise<WidgetCommand
   }
 }
 
-async function executeWidgetCommand(id: WidgetCommandId): Promise<WidgetCommandOutcome> {
+async function executeWidgetCommand(
+  id: WidgetCommandId,
+  options?: WidgetCommandOptions,
+): Promise<WidgetCommandOutcome> {
   if (id !== 'refresh' && !CUSTOM_COMMAND_IDS.includes(id as CustomCommandId)) {
     // 原生点击时已经写过「正在执行…」；这里必须把它改成失败，否则那一格要挂 35 秒
     // 才自然过期。
@@ -117,7 +135,7 @@ async function executeWidgetCommand(id: WidgetCommandId): Promise<WidgetCommandO
 
   if (id === 'refresh') return refreshSnapshot();
 
-  const resolved = await resolveCommand(id, vehicle);
+  const resolved = await resolveCommand(id, vehicle, options);
   if ('error' in resolved) {
     await finish(id, 'error', resolved.error);
     return { ok: false, reason: resolved.reason, detail: resolved.detail };
@@ -170,9 +188,16 @@ async function refreshSnapshot(): Promise<WidgetCommandOutcome> {
 async function resolveCommand(
   id: CustomCommandId,
   vehicle: Vehicle,
+  options?: WidgetCommandOptions,
 ): Promise<{ def: CommandDef } | { error: string; reason: 'unsupported' | 'failed'; detail: string }> {
   switch (id) {
     case 'doorLock': {
+      if (options?.doorDirection) {
+        const def = COMMAND_BY_ID[options.doorDirection === 'lock' ? 'door.lock' : 'door.unlock'];
+        return def
+          ? { def }
+          : { error: '失败：指令缺失', reason: 'unsupported', detail: 'door.lock' };
+      }
       const dir = await resolveLockDirection();
       if (!dir) {
         return {
@@ -185,6 +210,12 @@ async function resolveCommand(
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'door.lock' };
     }
     case 'acOn': {
+      if (options?.acDirection) {
+        const def = COMMAND_BY_ID[options.acDirection === 'on' ? 'hvac.on' : 'hvac.off'];
+        return def
+          ? { def }
+          : { error: '失败：指令缺失', reason: 'unsupported', detail: 'hvac.on' };
+      }
       const status = await statusForDirection();
       const on = status?.instant?.hvac?.hvac_on === 1;
       const def = COMMAND_BY_ID[on ? 'hvac.off' : 'hvac.on'];

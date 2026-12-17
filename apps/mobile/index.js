@@ -30,3 +30,6 @@ AppRegistry.registerComponent(appName, () => App);
 // 桌面组件的无界面任务必须在启动时注册：原生拉起进程时不走界面入口，
 // 只有这里注册过，WidgetHeadlessService 才能按名字找到它。
 require('./src/core/widget-task');
+
+// 手表遥控：登录态生效时启动原生 XMS 监听；没有编入手表 SDK 的构建会静默跳过。
+require('./src/core/watch-gateway').installWatchGateway();

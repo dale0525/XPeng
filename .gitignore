@@ -9,6 +9,8 @@ __pycache__/
 node_modules/
 apps/mobile/android/.gradle/
 apps/mobile/android/app/build/
+# 小米手表互联系 SDK（厂商二进制，从官方示例包下载，不入库）
+apps/mobile/android/app/libs/xms-wearable-*.aar
 apps/mobile/android/build/
 apps/mobile/ios/Pods/
 apps/mobile/ios/build/

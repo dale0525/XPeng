@@ -1,0 +1,20 @@
+{
+  "name": "xpeng-watch-vela",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Xiaomi Vela QuickApp for the XPeng phone-side Watch Gateway",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/velasim": "^0.1.23",
+    "aiot-toolkit": "^2.0.5"
+  },
+  "browserslist": [
+    "chrome 65"
+  ]
+}
