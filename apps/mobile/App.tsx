@@ -21,7 +21,8 @@ import {
 import { bleLink, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
-import { useUpdater } from './src/core/update';
+import { useUpdater, type UpdateState } from './src/core/update';
+import type { ReleasesWindow } from './src/core/changelog-types';
 import {
   clearLog,
   exportLog,
@@ -96,12 +97,29 @@ import {
 } from './src/core/remote-start-service';
 import { useRemoteStartWindow } from './src/ui/use-remote-start-window';
 import { ConfirmSheet } from './src/ui/confirm-sheet';
+import {
+  DEBUG_UPDATE_FIXTURES,
+  UpdateChangelogModal,
+  type ChangelogPhase,
+  type DebugUpdateName,
+} from './src/ui/update-changelog-modal';
 
 /** 远程启动确认抽屉的两条事实行（固定文案，提到模块级避免每次渲染重建）。 */
 const REMOTE_START_FACTS = [
   { icon: 'lock_clock', label: '2 分钟有效窗口' },
   { icon: 'directions_car', label: '上车踩刹车挂挡' },
 ] as const;
+
+/** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
+function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
+  if (state.kind === 'downloading') return { kind: 'downloading', done: state.done, total: state.total };
+  if (state.kind === 'installing') return { kind: 'installing' };
+  if (state.kind === 'failed') return { kind: 'failed', message: state.message };
+  return { kind: 'ready' };
+}
+
+/** debug 下载模拟的默认总大小（28.6MB），与设计稿「18.4 / 28.6 MB」量级一致。 */
+const DEBUG_DOWNLOAD_TOTAL = Math.round(28.6 * 1024 * 1024);
 
 export default function App() {
   return (
@@ -203,6 +221,17 @@ function Shell() {
    * 连接时不广播，两条测量路径物理互斥，`measureStation` 会先后跑完再恢复原状。
    */
   const updater = useUpdater();
+
+  /** 跨版本更新日志弹窗：状态机在 App 层，「关于客户端」驻留盒与弹窗共用同一份窗口数据。 */
+  const [changelogVisible, setChangelogVisible] = useState(false);
+  const [changelogWindow, setChangelogWindow] = useState<ReleasesWindow | null>(null);
+  /** debugSeams 注入的更新数据（release 不可见）；非空时覆写弹窗的 window/phase。 */
+  const [debugUpdate, setDebugUpdate] = useState<{
+    window: ReleasesWindow;
+    phase: ChangelogPhase;
+    /** 直接注入的态保持静态（如稳定截图）；点按钮触发的才自动推进进度条。 */
+    autoAdvance: boolean;
+  } | null>(null);
 
   /** 把 store 返回的一次性 effect 映射为用户可见反馈：结束/到期额外走全局 notice（任意 tab 可见），其余静默。 */
   const applyRemoteStartEffect = useCallback((effect: RemoteStartEffect) => {
@@ -336,6 +365,60 @@ function Shell() {
     const timer = setTimeout(() => setUnsupported(null), 2400);
     return () => clearTimeout(timer);
   }, [unsupported]);
+
+  /**
+   * 更新状态机：从非 available 进入 available 时自动弹一次（且缓存窗口供驻留盒与失败态复用）；
+   * 只在回到 idle / current 时清空窗口（已是最新不展示任何驻留提示）。
+   * checking 不清窗口：它是「失败→重试下载」的在途态，清掉会让弹窗因 window=null 卸载，
+   * 重查再失败时窗口保持 null、弹窗不再重开，错误条与已加载日志上下文随之丢失。
+   * 「稍后再说」只关弹窗，不清 available——由这里只在可用窗口变化时动窗口，不受可见性影响。
+   */
+  const prevUpdateKindRef = useRef<UpdateState['kind']>('idle');
+  /** 失败后点「重试下载」：download 只能从 available 发起，故先重查、回到 available 后自动续下。 */
+  const pendingDownloadRef = useRef(false);
+  useEffect(() => {
+    const kind = updater.state.kind;
+    if (kind === 'available') {
+      setChangelogWindow(updater.state.window);
+      if (prevUpdateKindRef.current !== 'available') setChangelogVisible(true);
+      if (pendingDownloadRef.current) {
+        pendingDownloadRef.current = false;
+        void updater.download();
+      }
+    } else if (kind === 'current') {
+      pendingDownloadRef.current = false;
+      setChangelogWindow(null);
+    } else if (kind === 'idle') {
+      // 只在真正回到 idle 时丢弃窗口与 pending；checking 重试在途保留最近窗口。
+      pendingDownloadRef.current = false;
+      setChangelogWindow(null);
+    }
+    prevUpdateKindRef.current = kind;
+  }, [updater.state]);
+
+  /** debug 下载模拟：仅对用户点按钮触发（autoAdvance）的 downloading 态每 300ms 推进，跑满转 installing。 */
+  useEffect(() => {
+    if (!debugUpdate || !debugUpdate.autoAdvance || debugUpdate.phase.kind !== 'downloading') return;
+    const { done, total } = debugUpdate.phase;
+    if (total > 0 && done >= total) {
+      setDebugUpdate((prev) =>
+        prev && prev.phase.kind === 'downloading' ? { ...prev, phase: { kind: 'installing' } } : prev,
+      );
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebugUpdate((prev) => {
+        if (!prev || prev.phase.kind !== 'downloading') return prev;
+        const current = prev.phase;
+        const step = Math.max(1, Math.round(current.total / 20));
+        return {
+          ...prev,
+          phase: { kind: 'downloading', done: Math.min(current.total, current.done + step), total: current.total },
+        };
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [debugUpdate]);
 
   // 远程启动反馈 3 秒自动清除；新反馈替换旧反馈时重置计时。
   useEffect(() => {
@@ -941,7 +1024,42 @@ function Shell() {
     remoteStartStore.setDebugOnline(mode);
   }, []);
 
+  const debugInjectUpdate = useCallback((name: DebugUpdateName) => {
+    const fixture = DEBUG_UPDATE_FIXTURES[name];
+    setDebugUpdate({ window: fixture.window, phase: fixture.phase, autoAdvance: false });
+    setChangelogVisible(true);
+  }, []);
+
+  const closeChangelog = useCallback(() => {
+    setChangelogVisible(false);
+    // debug fixture 是临时注入的，关闭即清，重开回到真实更新窗口。
+    setDebugUpdate(null);
+  }, []);
+
+  const handleChangelogDownload = useCallback(() => {
+    if (debugUpdate) {
+      // debug：用本地模拟进度，从 0 重新下载一遍（失败/就绪 fixture 点「重试/立即更新」时可见）。
+      setDebugUpdate((prev) =>
+        prev
+          ? { ...prev, phase: { kind: 'downloading', done: 0, total: DEBUG_DOWNLOAD_TOTAL }, autoAdvance: true }
+          : prev,
+      );
+      return;
+    }
+    if (updater.state.kind === 'failed') {
+      // download 只在 available 下生效；失败态先重查，回到 available 后由状态机自动续下。
+      pendingDownloadRef.current = true;
+      void updater.check();
+      return;
+    }
+    void updater.download();
+  }, [debugUpdate, updater]);
+
   const themed = themeVars(scheme);
+  const effectiveChangelogWindow = debugUpdate ? debugUpdate.window : changelogWindow;
+  const effectiveChangelogPhase: ChangelogPhase = debugUpdate
+    ? debugUpdate.phase
+    : deriveChangelogPhase(updater.state);
   if (session.kind === 'loading') {
     return (
       <View style={[themed, { flex: 1 }]} className="bg-background items-center justify-center">
@@ -1092,6 +1210,9 @@ function Shell() {
             watchGatewayAvailable={watchGatewayAvailable}
             watchGatewayConnection={watchGatewayConnection}
             onWatchGatewayChange={toggleWatchGateway}
+            updateWindow={changelogWindow}
+            onOpenChangelog={() => setChangelogVisible(true)}
+            onDebugUpdateFixture={debugInjectUpdate}
           />
         )}
       </View>
@@ -1181,6 +1302,13 @@ function Shell() {
         busyLabel="启动中…"
         cancelLabel="取消"
         onConfirm={confirmRemoteStart}
+      />
+      <UpdateChangelogModal
+        visible={changelogVisible}
+        window={effectiveChangelogWindow}
+        phase={effectiveChangelogPhase}
+        onClose={closeChangelog}
+        onDownload={handleChangelogDownload}
       />
     </View>
   );
