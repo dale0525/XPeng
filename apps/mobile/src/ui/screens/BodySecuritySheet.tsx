@@ -149,10 +149,15 @@ export function BodySecuritySheet({
               <View className="basis-[48%] flex-grow min-h-[72px] bg-surface-dim border border-dashed border-tertiary-fixed rounded px-3 py-3 justify-between items-start">
                 <Text className="text-[20px] font-icon text-tertiary">{Icon.luggage}</Text>
                 <View>
-                  <Text className="text-[14px] font-body font-semibold text-tertiary leading-tight">
+                  <Text
+                    className="text-[14px] font-body font-semibold leading-tight"
+                    style={{ color: palette['on-surface'] }}>
                     电动尾门
                   </Text>
-                  <Text className="text-[10px] font-label text-tertiary mt-0.5" numberOfLines={1}>
+                  <Text
+                    className="text-[10px] font-label mt-0.5"
+                    style={{ color: palette['on-surface-variant'] }}
+                    numberOfLines={1}>
                     {!bleV2 ? '仅 DF 车型' : '需蓝牙连接'}
                   </Text>
                 </View>

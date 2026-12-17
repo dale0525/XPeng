@@ -16,11 +16,14 @@ import { Keycap } from './components';
 export function RemoteStartBanner({
   remainingSec,
   tone,
+  showLockNow = false,
   onLockNow,
   lockNowBusy = false,
 }: {
   remainingSec: number;
   tone: 'normal' | 'warning';
+  /** 是否在横幅右侧渲染「立即锁车」键帽；默认 false。 */
+  showLockNow?: boolean;
   onLockNow?: (() => void) | null;
   lockNowBusy?: boolean;
 }): React.JSX.Element | null {
@@ -48,7 +51,6 @@ export function RemoteStartBanner({
   const titleColor = warning ? palette['on-warning-container'] : palette['on-surface'];
   const subColor = warning ? palette['on-warning-container'] : palette['on-surface-variant'];
   const lit = litSegments(remainingSec);
-  const showLockNow = typeof onLockNow === 'function';
   const translateY = appear.interpolate({ inputRange: [0, 1], outputRange: [-8, 0] });
 
   return (
@@ -109,14 +111,15 @@ export function RemoteStartBanner({
               lineHeight: 26,
               letterSpacing: -0.5,
               fontVariant: ['tabular-nums'],
-            }}>
+            }}
+            numberOfLines={1}>
             {formatMMSS(remainingSec)}
           </Text>
           {showLockNow ? (
             <Keycap
-              testID="control-remote-start-lock-now"
+              testID="remote-start-lock-now"
               onPress={onLockNow ?? undefined}
-              disabled={lockNowBusy}
+              disabled={lockNowBusy || !onLockNow}
               accessibilityLabel="立即锁车"
               className="min-h-[44px] px-3 items-center justify-center"
               radius={4}
@@ -131,7 +134,7 @@ export function RemoteStartBanner({
                 className="text-[11px] font-label font-semibold"
                 style={{ color: warning ? palette['on-warning-container'] : palette['on-surface'] }}
                 numberOfLines={1}>
-                立即锁车
+                {lockNowBusy ? '锁车中…' : '立即锁车'}
               </Text>
             </Keycap>
           ) : null}
