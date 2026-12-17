@@ -49,6 +49,14 @@ import {
   type SwitchSource,
 } from '@xpeng/protocol/src/diagnostic-log';
 import { closeRemoteView } from './src/core/remote-view';
+import {
+  detectWatchGatewayAvailability,
+  readWatchGatewayEnabled,
+  requestWatchGatewayPermission,
+  setWatchGatewayEnabled as setWatchGatewaySetting,
+  subscribeWatchGatewayConnection,
+  type WatchGatewayConnection,
+} from './src/core/watch-gateway';
 import { exitSummon } from './src/core/summon';
 import { DEFAULT_CUSTOM_COMMAND_IDS, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
 import { BottomNav, OfflineBanner, TopBar, type TabKey } from './src/ui/components';
@@ -164,6 +172,14 @@ function Shell() {
   const [logBytes, setLogBytes] = useState<number | null>(null);
   /** 诊断按钮的在途态：防止连点重复导出/分享。 */
   const [logBusy, setLogBusy] = useState(false);
+  /** 小米手表 Watch Gateway 的开关与可用性（设置页显示）。 */
+  const [watchGatewayEnabled, setWatchGatewayEnabledState] = useState(false);
+  const [watchGatewayAvailable, setWatchGatewayAvailable] = useState(false);
+  const [watchGatewayConnection, setWatchGatewayConnection] = useState<WatchGatewayConnection>({
+    running: false,
+    connected: false,
+    error: null,
+  });
   /** 一次性提示（导出位置、清空结果）；与 `unsupported` 分开，措辞才不会被套上「暂不可用」。 */
   const [notice, setNotice] = useState<string | null>(null);
   /** 远程启动窗口视图（App 是唯一订阅点，向车控页与车身控制 Sheet 透传同一份数据）。 */
@@ -205,6 +221,37 @@ function Shell() {
     const unsub = sessionStore.subscribe(setSession);
     sessionStore.init().catch(() => {});
     return unsub;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void readWatchGatewayEnabled()
+      .then((enabled) => {
+        if (!cancelled) setWatchGatewayEnabledState(enabled);
+      })
+      .catch(() => {});
+    void detectWatchGatewayAvailability()
+      .then((available) => {
+        if (!cancelled) setWatchGatewayAvailable(available);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => subscribeWatchGatewayConnection(setWatchGatewayConnection), []);
+
+  const toggleWatchGateway = useCallback(async (enabled: boolean): Promise<void> => {
+    if (enabled) {
+      const granted = await requestWatchGatewayPermission();
+      if (!granted) {
+        setNotice('需要「附近设备」权限才能开启手表遥控');
+        return;
+      }
+    }
+    await setWatchGatewaySetting(enabled);
+    setWatchGatewayEnabledState(enabled);
   }, []);
 
   useEffect(() => {
@@ -1021,6 +1068,10 @@ function Shell() {
             onDebugRemoteStart={debugRemoteStart}
             onDebugOnline={debugOnline}
             mockOnline={mockOnline}
+            watchGatewayEnabled={watchGatewayEnabled}
+            watchGatewayAvailable={watchGatewayAvailable}
+            watchGatewayConnection={watchGatewayConnection}
+            onWatchGatewayChange={toggleWatchGateway}
           />
         )}
       </View>

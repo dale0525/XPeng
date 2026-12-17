@@ -39,6 +39,8 @@ export const StorageKey = {
   debugRemoteStartMock: 'debug.remoteStartMock',
   /** 调试接缝的在线门禁覆盖：'1' 强制在线 / '0' 强制离线 / 未设置 = 按真实链路。 */
   debugRemoteStartOnline: 'debug.remoteStartOnline',
+  /** 小米手表 Watch Gateway 的开关；缺省视为关闭，显式开启后才拉起前台服务。 */
+  watchGateway: 'ui.watchGateway',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */

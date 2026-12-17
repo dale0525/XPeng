@@ -63,6 +63,11 @@ export function SettingsScreen(props: {
   onDebugOnline: (mode: 'online' | 'offline' | 'auto') => void;
   /** 调试接缝的在线门禁覆盖：null = 按真实链路。 */
   mockOnline: boolean | null;
+  /** 小米手表 Watch Gateway 的开关与可用性。 */
+  watchGatewayEnabled: boolean;
+  watchGatewayAvailable: boolean;
+  watchGatewayConnection: { running: boolean; connected: boolean; error: string | null };
+  onWatchGatewayChange: (enabled: boolean) => void;
 }): React.JSX.Element {
   const {
     bottomInset,
@@ -104,6 +109,10 @@ export function SettingsScreen(props: {
     onDebugRemoteStart,
     onDebugOnline,
     mockOnline,
+    watchGatewayEnabled,
+    watchGatewayAvailable,
+    watchGatewayConnection,
+    onWatchGatewayChange,
   } = props;
   const palette = usePalette();
   // 版本行连续点击计数：3 秒内 5 次才切换调试接缝，避免误触（不改变该行显示内容）。
@@ -123,6 +132,15 @@ export function SettingsScreen(props: {
     }
     versionTapRef.current = { count, firstAt: state.firstAt };
   };
+  const watchGatewayText = !watchGatewayAvailable
+    ? '实验性 / 开发者自建功能：当前安装包未包含 XMS 手表 SDK，无法启用。'
+    : !watchGatewayEnabled
+      ? '实验性 / 开发者自建功能。在小米 Vela 手表上查看车况，发送锁车/解锁、空调、闪灯指令。'
+      : watchGatewayConnection.connected
+        ? '实验性功能已连接手表，可查看车况与发送指令。'
+        : watchGatewayConnection.running
+          ? '实验性功能已开启，等待手表连接（请确认小米运动健康与蓝牙）。'
+          : '实验性功能已开启，正在启动…';
 
   const linkText =
     linkState === 'online'
@@ -338,7 +356,36 @@ export function SettingsScreen(props: {
         </Card>
       </Section>
 
-      <Section title="06 // 外观与主题">
+      <Section title="06 // 小米手表（实验性）">
+        <Card>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">手表遥控</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                {watchGatewayText}
+              </Text>
+              {watchGatewayEnabled && watchGatewayConnection.error ? (
+                <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                  {watchGatewayConnection.error}
+                </Text>
+              ) : null}
+            </View>
+            <HardwareSwitch
+              value={watchGatewayAvailable && watchGatewayEnabled}
+              onChange={onWatchGatewayChange}
+              disabled={!watchGatewayAvailable}
+              accessibilityLabel="小米手表遥控"
+            />
+          </View>
+          <View className="px-3 py-2.5">
+            <Text className="text-[11px] font-label text-on-surface-variant">
+              实验性 / 开发者自建功能，官方 Release 包不包含 XMS SDK；需自行获取 SDK，并用与手表 rpk 相同的签名编译安装，默认关闭。开启后保持前台服务并申请 CPU 唤醒（息屏时保持连接；系统省电策略仍可能中断），需要「附近设备」权限、已配对的小米 Vela 手表和「小米运动健康」；控制当前选中的车辆。
+            </Text>
+          </View>
+        </Card>
+      </Section>
+
+      <Section title="07 // 外观与主题">
         <View className="bg-surface-dim border border-ink p-1 flex-row gap-1">
           {THEME_OPTIONS.map((option) => {
             const selected = theme === option.key;
@@ -362,7 +409,7 @@ export function SettingsScreen(props: {
         </View>
       </Section>
 
-      <Section title="07 // 关于客户端">
+      <Section title="08 // 关于客户端">
         <Card>
           <Pressable onPress={handleVersionTap}>
             <HairlineRow

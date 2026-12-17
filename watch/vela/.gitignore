@@ -1,0 +1,7 @@
+node_modules/
+build/
+dist/
+sign/debug/private.pem
+sign/debug/certificate.pem
+sign/release/private.pem
+sign/release/certificate.pem
