@@ -271,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
                                        'error': '返回 200 但没有 accessToken（sData 也解不出）',
                                        'trials': trials,
                                        'keys': sorted(data.keys())})
-                lgn.save(at, rt, uid=data.get('_uid'))
+                lgn.save(at, rt, uid=data.get('_uid'), pool=data.get('_keypool'))
                 STATE['at'] = at
                 print(f'  登录成功  AT 尾={at[-16:]}')
                 return self._json({'ok': True, 'tail': at[-16:], 'trials': trials})
