@@ -110,6 +110,14 @@ const REMOTE_START_FACTS = [
   { icon: 'directions_car', label: '上车踩刹车挂挡' },
 ] as const;
 
+/**
+ * 仅 `__DEV__` 条件引入演示模块：release 打包时 `__DEV__` 内联为 false，此三元折叠成
+ * null，`require` 的死分支连同 demo fixture 一起被摇掉，Release bundle 不含任何演示
+ * 字符串，也没有演示入口（按钮/注入全部以 `demo` 为守卫）。
+ */
+const demo: typeof import('./src/core/demo/demo-bootstrap') | null =
+  __DEV__ ? require('./src/core/demo/demo-bootstrap') : null;
+
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
 function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
   if (state.kind === 'downloading') return { kind: 'downloading', done: state.done, total: state.total };
@@ -261,7 +269,20 @@ function Shell() {
 
   useEffect(() => {
     const unsub = sessionStore.subscribe(setSession);
-    sessionStore.init().catch(() => {});
+    if (demo) {
+      // 仅 __DEV__：先看持久演示标志。命中则注入演示会话，绝不动正常登录流程；
+      // 未命中（普通 Debug / Release）完全照旧走 sessionStore.init()。
+      void demo
+        .bootstrapDemo()
+        .then((entered) => {
+          if (!entered) sessionStore.init().catch(() => {});
+        })
+        .catch(() => {
+          sessionStore.init().catch(() => {});
+        });
+    } else {
+      sessionStore.init().catch(() => {});
+    }
     return unsub;
   }, []);
 
@@ -493,6 +514,23 @@ function Shell() {
       setVehiclePickerVisible(false);
       return;
     }
+    // 演示模式（仅 __DEV__）：离线切车。只改内存选中车与演示读数，跳过持久化、
+    // 组件快照作废、MQTT/BLE 链路切换；否则 status 会被清成 null 且再无来源重填。
+    if (demo?.isDemoActive()) {
+      epochRef.current += 1;
+      if (list) {
+        vehiclesRef.current = list;
+        setVehicles(list);
+      }
+      setVehicle(next);
+      vehicleRef.current = next;
+      vehicleOwnerUid.current = uid;
+      setVehiclePickerVisible(false);
+      setStatus(demo.getStatus());
+      setLink('online');
+      setLatency(42);
+      return;
+    }
     const epoch = epochRef.current + 1;
     epochRef.current = epoch;
     diagLog(switchVehicleLogLine(redactor, previousVin, next.vin, source));
@@ -583,6 +621,7 @@ function Shell() {
   }, [persistSelectedVin]);
 
   const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
+    if (demo?.isDemoActive()) return;
     if (vehicleRef.current && vehicleOwnerUid.current === uid) return;
     // 同一账号已有拉取在途：网络/前台/token 多个触发源同时到达时不重复请求。
     if (vehicleLoadUid.current === uid) return;
@@ -663,6 +702,23 @@ function Shell() {
       return;
     }
     const uid = session.session.uid;
+    // 演示模式（仅 __DEV__）：离线注入车辆/资料/状态，跳过 carLink 订阅、MQTT 与 BLE。
+    // 非 demo 路径（demo 为 null 或未激活）完全不变。
+    if (demo?.isDemoActive()) {
+      const list = demo.getVehicles();
+      vehiclesRef.current = list;
+      setVehicles(list);
+      const selected = selectVehicle(list, null) ?? list[0] ?? null;
+      setVehicle(selected);
+      vehicleRef.current = selected;
+      vehicleOwnerUid.current = uid;
+      setProfile(demo.getProfile());
+      setStatus(demo.getStatus());
+      setLink('online');
+      setLatency(42);
+      void demo.writeDemoWidgetSnapshot();
+      return;
+    }
     // 切号时清掉上一账号的车辆，避免旧数据污染与“已加载”误判。
     if (vehicleOwnerUid.current !== null && vehicleOwnerUid.current !== uid) {
       vehicleOwnerUid.current = null;
@@ -1261,7 +1317,14 @@ function Shell() {
             theme={theme}
             onThemeChange={setTheme}
             onReconnect={() => carLink.connect(vehicle.vin, session.session.uid)}
-            onLogout={() => sessionStore.logout()}
+            onLogout={() => {
+              // 演示态下退出：清持久演示标志并清桌面快照，重启不再自动进演示。
+              if (demo?.isDemoActive()) {
+                void demo.deactivateDemo();
+                return;
+              }
+              void sessionStore.logout();
+            }}
             versionName={updater.version?.versionName ?? '—'}
             versionCode={updater.version?.versionCode}
             update={updater.state}

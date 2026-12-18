@@ -24,6 +24,13 @@ import { Keycap } from '../components';
 import { Icon } from '../icons';
 import { CaptchaModal } from '../SliderCaptcha';
 
+/**
+ * 仅 `__DEV__` 条件引入演示模块：release 打包时 `__DEV__` 内联为 false，此三元
+ * 折叠成 null，demo fixture 字符串不会进入 release bundle，Release 也无演示入口。
+ */
+const demo: typeof import('../../core/demo/demo-bootstrap') | null =
+  __DEV__ ? require('../../core/demo/demo-bootstrap') : null;
+
 const SMS_CODE_LEN = 4;
 
 type Stage = 'phone' | 'code';
@@ -59,6 +66,10 @@ export function LoginScreen(): React.JSX.Element {
   }, [stage]);
 
   const phoneReady = phone.length === 11;
+
+  function enterDemo() {
+    void demo?.activateDemo();
+  }
 
   function requestCode() {
     if (!phoneReady) {
@@ -251,6 +262,16 @@ export function LoginScreen(): React.JSX.Element {
           <Text className="text-[10px] font-label text-on-surface-variant text-center">
             凭据仅存于本机 · 不经第三方服务器
           </Text>
+          {demo ? (
+            <Keycap
+              onPress={enterDemo}
+              accessibilityLabel="进入演示模式"
+              className="w-full min-h-[44px] py-3 rounded bg-surface-container-low items-center justify-center">
+              <Text className="text-[12px] font-label text-on-surface-variant text-center">
+                演示模式（仅开发 · 离线脱敏数据）
+              </Text>
+            </Keycap>
+          ) : null}
         </View>
       </ScrollView>
 

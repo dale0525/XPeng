@@ -46,6 +46,11 @@ export const StorageKey = {
   debugVehicleTypeOverride: 'debug.vehicleTypeCode',
   /** 小米手表 Watch Gateway 的开关；缺省视为关闭，显式开启后才拉起前台服务。 */
   watchGateway: 'ui.watchGateway',
+  /**
+   * 离线演示模式的激活标志（仅 `__DEV__` 使用）。'1' = 已激活；登录页「演示模式」
+   * 按钮置位，设置页退出登录时清除。release 不读写此键。
+   */
+  demoMode: 'debug.demoMode',
   /** 按车分桶的「本车蓝牙数字钥匙」总开关基键；完整键见 `bleKeyEnabledKey`。 */
   bleKeyEnabled: 'ui.bleKeyEnabled',
 } as const;

@@ -110,6 +110,17 @@ class SessionStore {
     this.startTimer();
   }
 
+  /**
+   * 仅演示模式（`__DEV__`）的最小 dev hook：注入一个虚构的 active 会话，绕过真实登录
+   * 与续期。不落盘、不启动续期定时器——演示态不依赖任何真实网络。
+   */
+  adoptDemoSession(session: Session): void {
+    this.stopTimer();
+    this.lastRefreshAt = Date.now();
+    this.set({ kind: 'active', session, lastRefreshAt: this.lastRefreshAt });
+    xpLog('adopt', 'demo session injected');
+  }
+
   async logout(): Promise<void> {
     this.stopTimer();
     await native.storageRemove(StorageKey.session);
