@@ -13,9 +13,9 @@ import { quickCommandId } from '../quick-dispatch';
 import { RemoteStartBanner } from '../remote-start-banner';
 import { REMOTE_START_SHOW_LOCK_NOW } from '../../core/remote-start-service';
 import { bannerVisible, formatMMSS } from '../../core/remote-start';
+import { vehicleImageSource } from '../../core/vehicle-image';
 
-const CAR_IMAGE = require('../../assets/car/d55a.png');
-const CAR_HALO = require('../../assets/car/car-halo-dark.png');
+const CAR_GLOW = require('../../assets/car/car-glow.webp');
 const DASH = '—';
 
 const QUICK_META: Record<CustomCommandId, { label: string; icon: IconName }> = {
@@ -230,9 +230,9 @@ export function ControlScreen(props: {
       <View className="w-full">
         <View className="w-full" style={{ height: 168 }}>
           {scheme === 'dark' ? (
-            <Image source={CAR_HALO} className="absolute inset-0 w-full h-full" resizeMode="contain" />
+            <Image source={CAR_GLOW} className="absolute inset-0 w-full h-full" resizeMode="contain" />
           ) : null}
-          <Image source={CAR_IMAGE} className="w-full h-full" resizeMode="contain" />
+          <Image source={vehicleImageSource(vehicle)} className="w-full h-full" resizeMode="contain" />
         </View>
         <View
           className="w-full h-px"

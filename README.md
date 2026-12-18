@@ -9,6 +9,22 @@
 
 ---
 
+## 界面预览（真实运行态 · 脱敏截图）
+
+> 以下截图取自真实 App 运行态（Debug 构建 + 离线脱敏演示数据），覆盖明暗双主题与多车型 2D 车图。所有账号昵称、手机号、车牌、VIN、定位等均已彻底脱敏（虚拟车牌 `粤B·D0001~D0004`、虚拟昵称「演示用户」、脱敏 VIN `L1N***********001`、示范坐标），不含任何真实个人信息。
+
+| 车控 · 浅色（P5） | 车控 · 深色（G6） |
+| :---: | :---: |
+| <img src="docs/screenshots/01-control-light.webp" width="330"/> | <img src="docs/screenshots/02-control-dark.webp" width="330"/> |
+| **状态 · 浅色** | **设置 · 浅色** |
+| <img src="docs/screenshots/03-status-light.webp" width="330"/> | <img src="docs/screenshots/04-settings-light.webp" width="330"/> |
+| **空调与温控 · 浅色** | **车身控制与安全 · 深色** |
+| <img src="docs/screenshots/05-climate-light.webp" width="330"/> | <img src="docs/screenshots/06-body-dark.webp" width="330"/> |
+| **桌面小组件 · 浅色** | **桌面小组件 · 深色** |
+| <img src="docs/screenshots/07-widget-light.webp" width="330"/> | <img src="docs/screenshots/08-widget-dark.webp" width="330"/> |
+
+---
+
 ## 核心功能特性
 
 客户端基于 React Native 新架构（Fabric / TurboModules + Hermes）构建，车辆与账号业务请求直连小鹏国内服务（`apps.xiaopeng.com` / `apps-uc.xiaopeng.com`；仅应用内检查更新会访问 GitHub Releases API），登录凭据仅保存在本机，不经过第三方服务器。

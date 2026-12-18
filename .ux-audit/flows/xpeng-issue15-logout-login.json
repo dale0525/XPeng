@@ -1,0 +1,22 @@
+{
+  "name": "xpeng-issue15-logout-login",
+  "description": "XPeng 小鹏友 Issue #15 演示态退出与正常登录页回归（Android 原生，截图型）。前置：演示态已登录。步骤：设置页点「退出登录」→干净返回正常手机号登录页（断言手机号登录说明、安全校验提示与「演示模式（仅开发 · 离线脱敏数据）」按钮存在，截图）→再点演示模式按钮重新进入演示态（断言顶栏车型车牌恢复），证明演示开关显式按需、不破坏正常登录流程。零网络/零蓝牙/零发令。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 就绪", "action": "wait", "ms": 600 },
+    { "name": "进入设置", "action": "click", "x": 900, "y": 2268 },
+    { "name": "等待设置渲染", "action": "wait", "ms": 800 },
+    { "name": "断言退出登录按钮存在", "action": "assert", "expect": { "text": "退出登录" } },
+    { "name": "点击退出登录", "action": "click", "target": "退出登录" },
+    { "name": "等待返回登录页", "action": "wait", "ms": 1500 },
+    { "name": "断言登录页演示模式入口存在", "action": "assert", "expect": { "text": "演示模式（仅开发 · 离线脱敏数据）" } },
+    { "name": "断言登录页安全校验提示存在", "action": "assert", "expect": { "text": "安全校验" } },
+    { "name": "正常手机号登录页截图", "action": "assert", "expect": { "text": "使用小鹏账号手机号安全登录" }, "screenshot": "viewport" },
+    { "name": "点击演示模式重新进入", "action": "click", "x": 540, "y": 2214 },
+    { "name": "等待进入演示态", "action": "wait", "ms": 1500 },
+    { "name": "断言演示态已恢复(顶栏车型车牌)", "action": "assert", "expect": { "text": "P5 · 粤B·D0001" }, "screenshot": "viewport" }
+  ]
+}
