@@ -111,9 +111,31 @@ jobs:
           name: apks
           path: ${{ runner.temp }}/out/*.apk
 
+      - name: Extract changelog
+        # 从单一真源 CHANGELOG.md 抽出当前 tag 版本节正文，写进 release-body.md。
+        # 缺节/空节时脚本非 0 退出，set -euo pipefail 让整条流水线失败并暴露 stderr
+        # 里的中文修复指引——绝不产出空白或自动拼接的 Release。
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          VERSION="${XP_TAG#v}"
+          node --experimental-strip-types scripts/extract-changelog.mts "$VERSION" CHANGELOG.md > "$RUNNER_TEMP/release-body.md"
+
+      - name: Dry-parse changelog (manual run)
+        # workflow_dispatch 只验证流水线、不发布：这里做一次非阻断预检，把提取结果
+        # 打到日志，缺节也只提示不失败，免得手动跑因占位版本没写日志而红。
+        if: github.ref_type != 'tag'
+        continue-on-error: true
+        run: |
+          VERSION="${XP_TAG#v}"
+          echo "::group::CHANGELOG 预检（$VERSION）"
+          node --experimental-strip-types scripts/extract-changelog.mts "$VERSION" CHANGELOG.md \
+            || echo "(非阻断) 未在 CHANGELOG.md 找到 $VERSION 章节；正式发版前请补齐。"
+          echo "::endgroup::"
+
       - name: Publish release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ runner.temp }}/out/*.apk
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-body.md

@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>发现新版本 - 小鹏友</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;family=Space+Mono:wght@400;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-fixed-variant": "#862300",
+            "surface": "#fcf9f2",
+            "error": "#ba1a1a",
+            "surface-container-highest": "#e5e2db",
+            "primary-fixed": "#e5e2e1",
+            "surface-variant": "#e5e2db",
+            "surface-tint": "#5f5e5e",
+            "inverse-on-surface": "#f4f0e9",
+            "tertiary-fixed": "#dde9a2",
+            "on-error": "#ffffff",
+            "outline-variant": "#c4c7c7",
+            "secondary": "#ab2f00",
+            "background": "#fcf9f2",
+            "on-tertiary": "#ffffff",
+            "inverse-surface": "#31312c",
+            "surface-bright": "#fcf9f2",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-surface-variant": "#444748",
+            "surface-container-low": "#f7f3ec",
+            "inverse-primary": "#c8c6c5",
+            "secondary-fixed-dim": "#ffb59f",
+            "secondary-fixed": "#ffdbd1",
+            "primary": "#000000",
+            "on-tertiary-fixed": "#181e00",
+            "on-surface": "#1c1c18",
+            "on-tertiary-container": "#7e894c",
+            "error-container": "#ffdad6",
+            "on-error-container": "#93000a",
+            "surface-container-high": "#ebe8e1",
+            "secondary-container": "#d63d00",
+            "outline": "#747878",
+            "surface-dim": "#dddad3",
+            "on-primary": "#ffffff",
+            "primary-container": "#1c1b1b",
+            "surface-container": "#f1eee6",
+            "on-primary-fixed-variant": "#474746",
+            "on-tertiary-fixed-variant": "#414b14",
+            "tertiary-container": "#181e00",
+            "tertiary-fixed-dim": "#c1cd88",
+            "on-secondary-container": "#fffbff",
+            "on-secondary": "#ffffff",
+            "on-primary-container": "#858383",
+            "on-primary-fixed": "#1c1b1b",
+            "tertiary": "#000000",
+            "surface-container-lowest": "#ffffff",
+            "on-background": "#1c1c18",
+            "on-secondary-fixed": "#3a0a00"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "1rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "gutter": "1rem",
+            "space-lg": "1.5rem",
+            "margin": "1.5rem",
+            "space-xl": "2rem"
+          },
+          "fontFamily": {
+            "body-md": [
+              "Inter"
+            ],
+            "headline-lg-mobile": [
+              "Space Grotesk"
+            ],
+            "body-sm": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Space Grotesk"
+            ],
+            "label-md": [
+              "JetBrains Mono"
+            ],
+            "label-lg": [
+              "JetBrains Mono"
+            ],
+            "title-md": [
+              "Inter"
+            ],
+            "body-lg": [
+              "Inter"
+            ],
+            "label-sm": [
+              "JetBrains Mono"
+            ],
+            "title-lg": [
+              "Inter"
+            ],
+            "headline-md": [
+              "Space Grotesk"
+            ],
+            "headline-lg": [
+              "Space Grotesk"
+            ]
+          },
+          "fontSize": {
+            "body-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg-mobile": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "20px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "500"
+              }
+            ],
+            "label-md": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.05em",
+                "fontWeight": "500"
+              }
+            ],
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.04em",
+                "fontWeight": "500"
+              }
+            ],
+            "title-md": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "body-lg": [
+              "16px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-sm": [
+              "10px",
+              {
+                "lineHeight": "12px",
+                "letterSpacing": "0.06em",
+                "fontWeight": "500"
+              }
+            ],
+            "title-lg": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-lg": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+    }
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-dim flex items-center justify-center min-h-screen antialiased selection:bg-secondary-fixed selection:text-on-secondary-fixed">
+<!-- Mobile 390x844 Viewport Frame -->
+<div class="relative w-full max-w-[390px] h-[844px] bg-surface-container overflow-hidden flex flex-col justify-end border border-outline-variant">
+<!-- Dimmed Settings Backdrop -->
+<div class="absolute inset-0 bg-on-surface/55 z-10"></div>
+<!-- Bottom Sheet Modal -->
+<section aria-labelledby="changelog-title" aria-modal="true" class="relative z-20 w-full max-h-[86%] bg-surface-container rounded-t-full flex flex-col border-t border-outline-variant" role="dialog">
+<!-- Drag Handle -->
+<div class="w-full pt-2.5 pb-1 flex justify-center shrink-0">
+<div class="w-9 h-1 rounded-full bg-outline-variant"></div>
+</div>
+<!-- Fixed Header -->
+<header class="px-4 pt-1 pb-3 shrink-0 border-b border-outline-variant">
+<div class="flex items-center justify-between gap-3">
+<div class="flex items-center gap-3">
+<div class="w-10 h-10 rounded-xl bg-secondary-fixed flex items-center justify-center shrink-0 border border-outline-variant">
+<span class="material-symbols-outlined text-secondary text-[22px]">update</span>
+</div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface font-semibold tracking-tight" id="changelog-title">发现新版本</h1>
+</div>
+<button aria-label="关闭" class="w-11 h-11 flex items-center justify-center rounded-xl text-on-surface-variant hover:bg-surface-container-high active:translate-y-0.5 transition-transform" type="button">
+<span class="material-symbols-outlined text-[22px]">close</span>
+</button>
+</div>
+<!-- Version Span Info Bar -->
+<div class="mt-3 bg-surface-dim border border-outline-variant rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+<span class="font-label-md text-label-md text-on-surface font-semibold tabular-nums">v0.12.0 → v0.16.0</span>
+<div class="flex items-center gap-2 shrink-0">
+<span class="font-body-sm text-body-sm text-on-surface-variant">包含 5 个版本更新</span>
+<span class="text-[#55524C]">·</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-18</span>
+</div>
+</div>
+</header>
+<!-- Scrollable Changelog Content -->
+<main class="flex-1 overflow-y-auto no-scrollbar px-4 py-3.5 space-y-3">
+<!-- v0.16.0 (Latest, Highlighted) -->
+<article class="bg-surface-container-high border border-outline-variant rounded-xl p-3.5 space-y-3">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="font-label-lg text-label-lg text-on-surface font-bold tabular-nums">v0.16.0</span>
+<span class="bg-secondary-container text-on-secondary-container font-label-sm text-label-sm px-2 py-0.5 rounded-xl">最新</span>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-18</span>
+</div>
+<div class="space-y-2.5">
+<div>
+<h2 class="font-label-md text-label-md text-on-surface font-semibold mb-1">新增</h2>
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-secondary-container font-body-sm text-body-sm text-on-surface">
+<li>新增 <strong class="font-semibold text-on-surface">跨版本更新日志弹窗</strong>，支持按 <code class="font-label-sm text-label-sm bg-surface-dim px-1.5 py-0.5 rounded border border-outline-variant text-on-surface">CHANGELOG.md</code> 自动解析多版本变更。</li>
+</ul>
+</div>
+<div>
+<h2 class="font-label-md text-label-md text-on-surface font-semibold mb-1">优化</h2>
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-on-surface-variant font-body-sm text-body-sm text-on-surface">
+<li>优化 <strong class="font-semibold text-on-surface">蓝牙钥匙靠近解闭锁</strong> 采样阈值算法，降低地下车库误触发率。</li>
+</ul>
+</div>
+<div>
+<h2 class="font-label-md text-label-md text-on-surface font-semibold mb-1">修复</h2>
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-on-surface-variant font-body-sm text-body-sm text-on-surface">
+<li>修复 <strong class="font-semibold text-on-surface">远程查看</strong> 在弱网切换视角时的偶发断流问题。</li>
+</ul>
+</div>
+</div>
+</article>
+<!-- v0.15.0 -->
+<article class="bg-surface-container-high border border-outline-variant rounded-xl p-3.5 space-y-2.5">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-lg text-label-lg text-on-surface font-bold tabular-nums">v0.15.0</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-17</span>
+</div>
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-on-surface-variant font-body-sm text-body-sm text-on-surface">
+<li>优化 <strong class="font-semibold text-on-surface">远程启动倒计时状态条</strong> 与临期琥珀警示态视觉对比度。</li>
+<li>完善 <strong class="font-semibold text-on-surface">确认远程启动</strong> 底部抽屉安全提示与防误触热区。</li>
+</ul>
+</article>
+<!-- v0.14.0 (Empty Log Placeholder) -->
+<article class="bg-surface-container-high border border-outline-variant rounded-xl p-3.5 space-y-2">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-lg text-label-lg text-on-surface font-bold tabular-nums">v0.14.0</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-16</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">该版本未提供详细更新说明</p>
+</article>
+<!-- v0.13.1 (Collapsed) -->
+<div class="bg-surface-container-high border border-outline-variant rounded-xl overflow-hidden">
+<button class="w-full px-3.5 flex items-center justify-between text-left hover:bg-surface-container-highest transition-colors py-3 min-h-[48px]" onclick="toggleVersion('v0131')" type="button">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface font-semibold tabular-nums">v0.13.1</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-12</span>
+</div>
+<span class="material-symbols-outlined text-on-surface-variant text-[20px] transition-transform duration-150" id="icon-v0131">expand_more</span>
+</button>
+<div class="hidden px-3.5 pb-3 pt-1 border-t border-outline-variant" id="content-v0131">
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-on-surface-variant font-body-sm text-body-sm text-on-surface">
+<li>修复部分机型在深浅色切换时的状态栏图标反色异常。</li>
+</ul>
+</div>
+</div>
+<!-- v0.13.0 (Collapsed) -->
+<div class="bg-surface-container-high border border-outline-variant rounded-xl overflow-hidden">
+<button class="w-full px-3.5 flex items-center justify-between text-left hover:bg-surface-container-highest transition-colors py-3 min-h-[48px]" onclick="toggleVersion('v0130')" type="button">
+<div class="flex items-center gap-2.5">
+<span class="font-label-lg text-label-lg text-on-surface font-semibold tabular-nums">v0.13.0</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">2026-12-09</span>
+</div>
+<span class="material-symbols-outlined text-on-surface-variant text-[20px] transition-transform duration-150" id="icon-v0130">expand_more</span>
+</button>
+<div class="hidden px-3.5 pb-3 pt-1 border-t border-outline-variant" id="content-v0130">
+<ul class="space-y-1.5 pl-3.5 list-disc marker:text-on-surface-variant font-body-sm text-body-sm text-on-surface">
+<li>新增车辆胎压四轮独立数值实时卡片。</li>
+</ul>
+</div>
+</div>
+<!-- Footer Hint -->
+<p class="font-body-sm text-body-sm text-on-surface-variant text-center pt-1 pb-2">更早版本记录请前往 GitHub Releases 查看</p>
+</main>
+<!-- Fixed Bottom Action Area -->
+<footer class="px-4 py-3.5 bg-surface-container border-t border-outline-variant flex items-center gap-3 shrink-0">
+<button class="flex-1 h-11 rounded-xl bg-surface-container-high text-on-surface border border-primary border-b-[3px] font-label-lg text-label-lg font-semibold active:translate-y-0.5 active:border-b transition-all" type="button">
+          稍后再说
+        </button>
+<button class="flex-1 h-11 rounded-xl bg-secondary-container text-on-secondary-container border border-primary border-b-[3px] font-label-lg text-label-lg font-semibold active:translate-y-0.5 active:border-b transition-all" type="button">
+          立即更新
+        </button>
+</footer>
+</section>
+</div>
+<script>
+    function toggleVersion(id) {
+      const content = document.getElementById('content-' + id);
+      const icon = document.getElementById('icon-' + id);
+      if (content.classList.contains('hidden')) {
+        content.classList.remove('hidden');
+        icon.style.transform = 'rotate(180deg)';
+      } else {
+        content.classList.add('hidden');
+        icon.style.transform = 'rotate(0deg)';
+      }
+    }
+  </script>
+</body></html>

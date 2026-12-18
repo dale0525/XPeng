@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>设置 · 08 // 关于客户端</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-lowest": "#ffffff",
+            "on-secondary-fixed": "#3a0a00",
+            "surface-dim": "#dddad3",
+            "on-tertiary-fixed": "#181e00",
+            "on-background": "#1c1c18",
+            "primary": "#000000",
+            "tertiary-fixed-dim": "#c1cd88",
+            "primary-container": "#1c1b1b",
+            "surface-variant": "#e5e2db",
+            "on-primary": "#ffffff",
+            "on-secondary-fixed-variant": "#862300",
+            "primary-fixed": "#e5e2e1",
+            "outline-variant": "#c4c7c7",
+            "primary-fixed-dim": "#c8c6c5",
+            "error-container": "#ffdad6",
+            "surface-container-highest": "#e5e2db",
+            "on-primary-fixed-variant": "#474746",
+            "on-tertiary-fixed-variant": "#414b14",
+            "secondary-container": "#d63d00",
+            "secondary-fixed-dim": "#ffb59f",
+            "on-tertiary-container": "#7e894c",
+            "surface": "#fcf9f2",
+            "on-primary-fixed": "#1c1b1b",
+            "error": "#ba1a1a",
+            "on-surface": "#1c1c18",
+            "tertiary-container": "#181e00",
+            "on-primary-container": "#858383",
+            "on-error": "#ffffff",
+            "tertiary-fixed": "#dde9a2",
+            "surface-tint": "#5f5e5e",
+            "inverse-surface": "#31312c",
+            "surface-bright": "#fcf9f2",
+            "surface-container-high": "#ebe8e1",
+            "surface-container-low": "#f7f3ec",
+            "on-tertiary": "#ffffff",
+            "on-secondary-container": "#fffbff",
+            "outline": "#747878",
+            "background": "#fcf9f2",
+            "tertiary": "#000000",
+            "inverse-on-surface": "#f4f0e9",
+            "on-error-container": "#93000a",
+            "secondary": "#ab2f00",
+            "inverse-primary": "#c8c6c5",
+            "secondary-fixed": "#ffdbd1",
+            "on-surface-variant": "#444748",
+            "on-secondary": "#ffffff",
+            "surface-container": "#f1eee6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1.5rem",
+            "margin": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-xl": "2rem",
+            "gutter": "1rem",
+            "space-md": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "title-lg": ["Inter"],
+            "headline-lg-mobile": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "label-lg": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-sm": ["Space Grotesk"],
+            "body-md": ["Inter"],
+            "headline-lg": ["Space Grotesk"],
+            "label-sm": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "headline-md": ["Space Grotesk"]
+          },
+          "fontSize": {
+            "title-lg": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "headline-lg-mobile": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["20px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-lg": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "title-md": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-md": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+    }
+    body {
+      -webkit-tap-highlight-color: transparent;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface min-h-screen flex flex-col max-w-[390px] mx-auto relative pb-24">
+<!-- TopAppBar -->
+<header class="bg-surface sticky top-0 z-40 flex justify-between items-center w-full px-4 py-3">
+<div class="flex items-center gap-2.5">
+<button aria-label="车辆" class="p-1.5 rounded text-on-surface hover:bg-surface-container-high active:translate-y-0.5 transition-transform duration-100 min-w-[44px] min-h-[44px] flex items-center justify-center" type="button">
+<span class="material-symbols-outlined text-[22px]">directions_car</span>
+</button>
+<span class="font-headline-sm text-headline-sm font-bold text-on-surface tracking-tight">P5 · 粤B·D55A8</span>
+</div>
+<button aria-label="刷新" class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:translate-y-0.5 transition-transform duration-100 min-w-[44px] min-h-[44px] flex items-center justify-center" type="button">
+<span class="material-symbols-outlined text-[20px]">refresh</span>
+</button>
+</header>
+<!-- Main Content -->
+<main class="flex-1 px-4 pt-2 pb-6 flex flex-col gap-5">
+<!-- Page Title Header -->
+<div class="flex items-baseline justify-between pt-1 pb-2 border-b border-outline-variant">
+<h1 class="font-headline-lg-mobile text-headline-lg-mobile font-bold text-on-surface">设置</h1>
+<span class="font-label-sm text-label-sm text-on-surface-variant tracking-wider">SETTINGS // CLIENT</span>
+</div>
+<!-- Section 07 // 外观与主题 -->
+<section aria-labelledby="section-07">
+<div class="flex items-center justify-between mb-2">
+<h2 class="font-label-md text-label-md text-on-surface-variant" id="section-07">07 // 外观与主题</h2>
+</div>
+<div aria-label="主题模式" class="bg-surface-dim border border-outline-variant p-1 grid grid-cols-3 gap-1" role="radiogroup">
+<button class="flex items-center justify-center font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors min-h-[44px]" data-theme-btn="system" type="button">
+          跟随系统
+        </button>
+<button aria-checked="true" class="flex items-center justify-center font-label-md text-label-md bg-on-surface text-surface font-semibold transition-colors min-h-[44px]" data-theme-btn="light" type="button">
+          亮色
+        </button>
+<button class="flex items-center justify-center font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors min-h-[44px]" data-theme-btn="dark" type="button">
+          暗色
+        </button>
+</div>
+</section>
+<!-- Section 08 // 关于客户端 (Core Focus) -->
+<section aria-labelledby="section-08" class="flex flex-col">
+<div class="flex items-center justify-between mb-2">
+<h2 class="font-label-md text-label-md text-on-surface-variant" id="section-08">08 // 关于客户端</h2>
+</div>
+<div class="bg-surface-container border border-outline-variant">
+<!-- Row 1: Current Version -->
+<div class="flex items-center justify-between px-4 py-3.5 border-b border-outline-variant">
+<span class="font-body-md text-body-md text-on-surface font-medium">当前版本</span>
+<span class="font-label-lg text-label-lg text-on-surface-variant tabular-nums">v0.12.0 (Build 12)</span>
+</div>
+<!-- Row 2: New Version Persistent Banner & Actions -->
+<div class="p-4 flex flex-col gap-3.5">
+<!-- Callout Box -->
+<div class="bg-secondary-fixed border border-secondary/30 p-3 flex flex-col gap-1.5">
+<div class="flex items-center gap-2">
+<span class="bg-secondary text-on-secondary font-label-sm text-label-sm px-1.5 py-0.5 leading-none">NEW</span>
+<span class="font-title-md text-title-md text-on-surface font-semibold">发现新版本 v0.16.0</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+              包含 5 个版本更新 · 发布于 2026-12-18
+            </p>
+</div>
+<!-- Dual Action Buttons -->
+<div class="grid grid-cols-2 gap-3">
+<button class="min-h-[44px] px-3 bg-surface-container-high border border-on-surface border-b-[3px] text-on-surface font-label-lg text-label-lg flex items-center justify-center hover:bg-surface-variant active:border-b active:translate-y-[2px] transition-all" type="button">
+              查看更新日志
+            </button>
+<button class="min-h-[44px] px-3 bg-secondary-container border border-on-surface border-b-[3px] text-on-secondary-container font-label-lg text-label-lg flex items-center justify-center hover:bg-secondary active:border-b active:translate-y-[2px] transition-all" type="button">
+              立即更新
+            </button>
+</div>
+</div>
+</div>
+</section>
+</main>
+<!-- BottomNavBar -->
+<nav aria-label="主导航" class="fixed bottom-0 left-0 w-full z-50 flex justify-around items-center px-4 py-2 bg-surface-container-low max-w-[390px] right-0 mx-auto">
+<a class="flex flex-col items-center justify-center text-on-surface-variant px-4 py-1.5 hover:bg-surface-container-high hover:text-on-surface active:translate-y-0.5 transition-transform duration-100 rounded-lg" href="#">
+<span class="material-symbols-outlined text-[22px] mb-0.5">tune</span>
+<span class="font-label-md text-label-md">车控</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant px-4 py-1.5 hover:bg-surface-container-high hover:text-on-surface active:translate-y-0.5 transition-transform duration-100 rounded-lg" href="#">
+<span class="material-symbols-outlined text-[22px] mb-0.5">analytics</span>
+<span class="font-label-md text-label-md">状态</span>
+</a>
+<a aria-current="page" class="flex flex-col items-center justify-center bg-on-surface text-surface rounded-lg px-4 py-1.5 active:translate-y-0.5 transition-transform duration-100" href="#">
+<span class="material-symbols-outlined text-[22px] mb-0.5" style="font-variation-settings: 'FILL' 1;">settings</span>
+<span class="font-label-md text-label-md">设置</span>
+</a>
+</nav>
+<script>
+    // Interactive segmented control for 07 // 外观与主题
+    const themeBtns = document.querySelectorAll('[data-theme-btn]');
+    themeBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        themeBtns.forEach(b => {
+          b.classList.remove('bg-on-surface', 'text-surface', 'font-semibold');
+          b.classList.add('text-on-surface-variant');
+          b.setAttribute('aria-checked', 'false');
+        });
+        btn.classList.remove('text-on-surface-variant');
+        btn.classList.add('bg-on-surface', 'text-surface', 'font-semibold');
+        btn.setAttribute('aria-checked', 'true');
+      });
+    });
+  </script>
+</body></html>

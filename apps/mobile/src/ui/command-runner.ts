@@ -10,7 +10,7 @@ import { COMMANDS, TEMP_PARK_COMMAND, setTemperature } from '@xpeng/protocol/src
 import { sendVehicleCommand, isBleOnlyCommand } from '@xpeng/protocol/src/ble-v2-routing';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { carLink } from '../core/car';
-import { bleLink } from '../core/ble';
+import { bleLink, effectiveBleEnabled } from '../core/ble';
 
 export type CommandOutcome = 'idle' | 'pending' | 'success' | 'failed' | 'unconfirmed';
 
@@ -55,8 +55,12 @@ export function useCommandRunner(vehicle: Vehicle) {
   }, []);
 
   const run = useCallback(async (def: CommandDef): Promise<CommandOutcome> => {
-    if (isBleOnlyCommand(def.id) && !bleLink.uiState.connected) {
-      const text = '蓝牙未连接，该指令需要靠近车辆操作';
+    // 理论车型不常驻建连：只要数字钥匙材料已就绪，就允许触发，由 executePreparedV2
+    // 走一次性连接（BleSession finally 必断），不能因为未持常驻连接就把尾门挡死。
+    if (isBleOnlyCommand(def.id) && !bleLink.uiState.connected && bleLink.contextState.kind !== 'ready') {
+      const text = !effectiveBleEnabled(vehicle)
+        ? '蓝牙钥匙已关闭，该指令需开启蓝牙钥匙后靠近车辆操作'
+        : '蓝牙未连接，该指令需要靠近车辆操作';
       setFeedback({ kind: 'failed', text });
       setStates((s) => ({ ...s, [def.id]: 'failed' }));
       if (clearTimer.current) clearTimeout(clearTimer.current);

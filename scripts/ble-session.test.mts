@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BleSession, type BleStage, type BleTransport } from '../packages/protocol/src/ble-session.ts';
 import { fromHex, toHex } from '../packages/protocol/src/bytes.ts';
+import { BleV2MaterialService } from '../packages/protocol/src/ble-v2-material.ts';
 
 class FakeTransport implements BleTransport {
   writes: string[] = [];
@@ -183,4 +184,76 @@ test('stale timeout due from an earlier exchange cannot fail the next exchange',
   const result = await operation;
   assert.equal(result.code, 200, '旧 due 不得误伤当前 exchange');
   assert.equal(io.closed, 1);
+});
+
+// ── 少烧料：零写帧才归还一次性材料（W2 · 材料归还优化） ──
+//
+// `take()` 返回的 `release()` 只应在「一帧写帧都没发出去」时调用：连接没建起来/
+// 握手还没开始。一旦写过任何帧就绝不归还（防重放）。`BleSession.writesSent` 是
+// 判据的唯一来源，下面四个 case 把它钉死。
+
+function materialFeed(): BleV2MaterialService {
+  return new BleV2MaterialService(async (path: string) => {
+    if (path.includes('getXpKeyAuthData')) {
+      return { cardNo: 'CARD', authDataList: ['AAAA', 'BBBB', 'CCCC'] };
+    }
+    return { verifyCodes: { '1': { code: '00112233', index: 1 } } };
+  });
+}
+
+test('take() release()：连接失败 0 写 → 归还且队列长度复原', async () => {
+  const svc = materialFeed();
+  const material = await svc.take(1, 'VIN');
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2);
+  const io = new FakeTransport();
+  io.connect = async () => { throw new Error('gatt connect failed'); };
+  const session = new BleSession(io);
+  await assert.rejects(session.execute({ ...options, timeoutMs: 50 }));
+  assert.equal(session.writesSent, 0, '连接失败必须零写帧');
+  if (session.writesSent === 0) material.release();
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 3, '零写帧归还后队列应复原');
+});
+
+test('take() release()：握手第 2 段失败（已写 ≥1）→ 不归还', async () => {
+  const svc = materialFeed();
+  const material = await svc.take(1, 'VIN');
+  const io = new FakeTransport(); io.failAuth = true;
+  const session = new BleSession(io);
+  await assert.rejects(session.execute({ ...options, timeoutMs: 50 }), /authentication/i);
+  assert.ok(session.writesSent >= 1, '握手失败时已发过写帧');
+  if (session.writesSent === 0) material.release();
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2, '已写帧绝不归还');
+});
+
+test('take() release()：成功下发 → 不归还', async () => {
+  const svc = materialFeed();
+  const material = await svc.take(1, 'VIN');
+  const io = new FakeTransport();
+  const session = new BleSession(io);
+  const ack = await session.execute({ ...options, timeoutMs: 50 });
+  assert.equal(ack.code, 200);
+  assert.ok(session.writesSent >= 1);
+  if (session.writesSent === 0) material.release();
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2, '成功下发不归还');
+});
+
+test('release() 幂等：连调两次不重复入队', async () => {
+  const svc = materialFeed();
+  const material = await svc.take(1, 'VIN');
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2);
+  material.release();
+  material.release();
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 3, '重复 release 只生效一次');
+});
+
+test('release() 跨 reset 不污染新队列（代次/队列实例校验）', async () => {
+  const svc = materialFeed();
+  const stale = await svc.take(1, 'VIN');
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2);
+  svc.reset();
+  const fresh = await svc.take(1, 'VIN'); // reset 后 refill 3 条，取 1 → 剩 2
+  stale.release(); // 旧代次的归还必须被忽略，不能 unshift 进新队列
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 2, '旧代次 release 不得污染新队列');
+  fresh.release();
+  assert.equal(svc.describe(1, 'VIN')!.authDataRemaining, 3, '当代次 release 仍正常入队');
 });

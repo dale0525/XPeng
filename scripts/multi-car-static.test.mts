@@ -43,8 +43,9 @@ test('App keeps the full vehicle list and selects by persisted vin', () => {
   const migrateAt = app.indexOf('await migrateLegacyProximityPrefs(selected.vin)');
   const switchCallAt = app.indexOf("await switchToVehicle(selected, uid, 'init', list)");
   assert.ok(migrateAt > 0 && switchCallAt > migrateAt, '迁移必须先于切车（含云端建连）');
-  // 非 DF 车型在设置页必须只读。
-  assert.match(app, /bleSupported=\{isP5BleV2Vehicle\(vehicle\)\}/);
+  // 冷启动总开关用「未知」占位（null），避免 false 短闪；切车按能力+总开关喂近场。
+  assert.match(app, /useState<boolean \| null>\(null\)/);
+  assert.match(app, /proximityAutoUnlockSupported\(next\.vehicleTypeCode\) && effectiveBleEnabled\(next\)/);
 });
 
 test('App no longer hardcodes the first vehicle anywhere', () => {
@@ -287,9 +288,239 @@ test('proximity busy lock is reclaimed by a monotonic run counter', () => {
   assert.match(ble, /if \(proximityRun === run\) proximityBusy = false;/);
 });
 
-test('non-DF vehicles grey out recalibrate and suppression actions too', () => {
+test('近场开关按 proximityAutoUnlockSupported 判置灰，总开关同源 effectiveBleEnabled', () => {
   const settings = read('src/ui/screens/Settings.tsx');
-  // 主开关 + 重新标定 + 设置例外 三处都要按 !bleSupported 置灰。
-  const disabledCount = (settings.match(/disabled=\{!bleSupported\}/g) ?? []).length;
-  assert.ok(disabledCount >= 3, '非 DF 车型时重新标定/设置例外应与主开关一并置灰');
+  // Issue #12 起：近场置灰按“车型是否开放近场（proximityAutoUnlockSupported）且总开关开启”
+  // 判定，G3i/DG 应可开，不再是旧的“非 P5 一律置灰”。
+  assert.match(settings, /proximityAutoUnlockSupported/);
+  assert.match(settings, /const proximityOpen = proximityAutoUnlockSupported\(typeCode\);/);
+  assert.match(settings, /const nearFieldDisabled = !proximityOpen \|\| !bleKeyEnabled;/);
+  const disabledCount = (settings.match(/disabled=\{nearFieldDisabled\}/g) ?? []).length;
+  assert.ok(disabledCount >= 3, '近场开关/重新标定/设置例外都应随 nearFieldDisabled 置灰');
+  assert.ok(!settings.includes('disabled={!bleSupported}'), 'Settings 不应再用 bleSupported 决定近场置灰');
+
+  // App 传入的总开关值与 onBleKeyChange 必须与 effectiveBleEnabled/setBleKeyEnabled 同源。
+  const app = read('App.tsx');
+  assert.match(app, /import \{ bleLink, effectiveBleEnabled, setBleKeyEnabled/);
+  assert.match(app, /bleKeyEnabled=\{bleKeyEnabled\}/);
+  assert.match(app, /onBleKeyChange=\{changeBleKey\}/);
+  assert.match(app, /setBleKeyEnabledState\(effectiveBleEnabled\(next\)\)/);
+  assert.match(app, /setBleKeyEnabled\(vin, on\)/);
+});
+
+test('全仓仅以 effectiveBleEnabled/bleV2Supported 表示“是否支持蓝牙”', () => {
+  // 本期已把 isP5BleV2Vehicle 收窄为“仅 P5”；功能门禁不得再拿它当蓝牙支持判据。
+  for (const f of ['src/core/ble.ts', 'src/core/widget-bridge.ts', 'src/ui/screens/Control.tsx', 'App.tsx']) {
+    const src = read(f);
+    assert.ok(!src.includes('isP5BleV2Vehicle'), `${f} 仍把 isP5BleV2Vehicle 当蓝牙支持门用`);
+  }
+  const routing = readFileSync(join(ROOT, 'packages/protocol/src/ble-v2-routing.ts'), 'utf8');
+  assert.ok(!routing.includes('isP5BleV2Vehicle'), '路由仍用 isP5BleV2Vehicle 判蓝牙');
+  assert.match(routing, /effectiveBleEnabled/);
+  assert.match(routing, /bleFindCarViaBle/);
+  // 桌面组件读同一个门，尾门按 bleTrunkSupported（6 款二代）。
+  const widget = read('src/core/widget-bridge.ts');
+  assert.match(widget, /effectiveBleEnabled/);
+  assert.match(widget, /bleTrunkSupported/);
+  // ble.ts 的 autoPrepareV2 / switchVehicle 也读同一门，不再按 isP5 判。
+  const ble = read('src/core/ble.ts');
+  assert.match(ble, /import \{ BleV2ContextService, effectiveBleEnabled/);
+  assert.match(ble, /if \(!effectiveBleEnabled\(vehicle\)\) return;/);
+});
+
+test('summon.ts 有车型硬门禁（仅 P5）且落脱敏诊断', () => {
+  const summon = read('src/core/summon.ts');
+  assert.match(summon, /straightSummonSupported/);
+  assert.match(summon, /summon\.blocked typeCode=/);
+  assert.match(summon, /assertSummonSupported\(\);/);
+  // Control 召唤入口按 straightSummonSupported 隐藏（不是 disabled）。
+  const control = read('src/ui/screens/Control.tsx');
+  assert.match(control, /straightSummonSupported/);
+  assert.match(control, /\{summonSupported \? \(/);
+  // App 的 onSummon 接线处同步加判据（避免 sheet 被其它路径打开）。
+  const app = read('App.tsx');
+  assert.match(app, /straightSummonSupported\(vehicle\.vehicleTypeCode\)/);
+});
+
+test('尾门入口（车身页 + 桌面组件）走 bleTrunkSupported + effectiveBleEnabled，不再按 DF 挡', () => {
+  // Issue #12：电动尾门对 6 款二代车型全员默认可用；只有“车型不支持 / 总开关关闭 /
+  // 未连蓝牙”三种原因才置灰。车身页不得再以 isP5BleV2Vehicle（仅 P5）判尾门。
+  const body = read('src/ui/screens/BodySecuritySheet.tsx');
+  assert.ok(!body.includes('isP5BleV2Vehicle'), '车身页仍用 isP5BleV2Vehicle 判尾门');
+  assert.match(body, /import \{ bleTrunkSupported \} from '@xpeng\/protocol\/src\/vehicle-capability'/);
+  assert.match(body, /const trunkSupported = bleTrunkSupported\(judgeCode\);/);
+  // P1-2：尾门总开关值改由 App 传入，不再在读 render 时直读模块全局。
+  assert.ok(!body.includes('effectiveBleEnabled'), '车身页仍在直读 effectiveBleEnabled 模块全局');
+  assert.match(body, /const trunkBleEnabled = bleKeyEnabled !== false;/);
+  // P1-1：理论车型不常驻，尾门用「连接或材料就绪」触发单次按需建连。
+  assert.match(body, /const trunkLinkReady = bleConnected \|\| bleContextReady;/);
+  assert.match(body, /!trunkLinkReady \|\| !trunkSupported \|\| !trunkBleEnabled/);
+  // 三种原因文案：车型不支持 > 开关关闭 > 未连接。
+  assert.match(body, /当前车型不支持蓝牙尾门/);
+  assert.match(body, /蓝牙钥匙已关闭/);
+  assert.match(body, /需蓝牙连接/);
+  assert.ok(!body.includes('仅 DF 车型'), '车身页仍有「仅 DF 车型」旧文案');
+
+  // 桌面组件尾门同样经 bleTrunkSupported + effectiveBleEnabled，并区分两种禁用原因。
+  const widget = read('src/core/widget-bridge.ts');
+  assert.match(widget, /bleTrunkSupported\(vehicle\.vehicleTypeCode\)/);
+  assert.match(widget, /effectiveBleEnabled\(vehicle\)/);
+  assert.match(widget, /当前车型不支持蓝牙尾门/);
+  assert.match(widget, /蓝牙钥匙已关闭/);
+});
+
+test('车控页能力判定用 judgeCode（可覆盖），真实下发仍用 vehicle', () => {
+  const control = read('src/ui/screens/Control.tsx');
+  const body = read('src/ui/screens/BodySecuritySheet.tsx');
+  // 两个组件都接只读判定覆盖入参，且判定用 judgeCode。
+  assert.match(control, /capabilityTypeCodeOverride\?: string \| null;/);
+  assert.match(body, /capabilityTypeCodeOverride\?: string \| null;/);
+  assert.match(control, /const judgeCode = capabilityTypeCodeOverride \?\? vehicle\.vehicleTypeCode;/);
+  assert.match(body, /const judgeCode = capabilityTypeCodeOverride \?\? vehicle\.vehicleTypeCode;/);
+  // 召唤入口可见性与尾门判定都走 judgeCode，能力判据仍来自纯函数。
+  assert.match(control, /straightSummonSupported\(judgeCode\)/);
+  assert.match(control, /bleTrunkSupported\(judgeCode\)/);
+  assert.match(body, /bleTrunkSupported\(judgeCode\)/);
+  // P1-2：总开关值来自 prop（bleKeyEnabled），不再在判定表达式里读模块全局。
+  assert.match(body, /const trunkBleEnabled = bleKeyEnabled !== false;/);
+  // 接线护栏：命令下发路径必须是真实 vehicle，绝不能换成 judgeCode。
+  assert.match(control, /useCommandRunner\(vehicle\)/);
+  assert.match(body, /useCommandRunner\(vehicle\)/);
+  assert.ok(!control.includes('useCommandRunner(judgeCode)'), 'Control 的 runner 被换成 judgeCode，会按模拟车型下发');
+  assert.ok(!body.includes('useCommandRunner(judgeCode)'), 'BodySecuritySheet 的 runner 被换成 judgeCode，会按模拟车型下发');
+  // 真正的下发在 command-runner：sendVehicleCommand/executePreparedV2 实参仍含 vehicle。
+  const runner = read('src/ui/command-runner.ts');
+  assert.match(runner, /sendVehicleCommand\(vehicle, def/);
+  assert.match(runner, /executePreparedV2: \(vin, code\) => bleLink\.executePreparedV2\(vin, code\)/);
+  assert.ok(!runner.includes('judgeCode'), 'command-runner 不应出现 judgeCode');
+  // App 只用已算好的 typeOverride 传这个覆盖，不引入第二套判定。
+  const app = read('App.tsx');
+  assert.match(app, /<ControlScreen[\s\S]{0,220}?capabilityTypeCodeOverride=\{typeOverride\}/);
+  assert.match(app, /<BodySecuritySheet[\s\S]{0,220}?capabilityTypeCodeOverride=\{typeOverride\}/);
+});
+
+// ── F1：独立审查 P0/P1/P2 的静态接线门禁 ──
+//
+// P0 都是「绕过总开关 / 复活连接」类缺陷，纯逻辑单测覆盖不到，只能把这些关键接线
+// 钉死在源码上。删掉对应修复后，下面每条断言都会红。
+
+test('P0-1 关闭总开关后 disableBleRuntime 作废代次并清常驻目标，setForeground(true) 有总开关门', () => {
+  const ble = read('src/core/ble.ts');
+  const start = ble.indexOf('async function disableBleRuntime');
+  assert.ok(start > 0, 'disableBleRuntime 不见了');
+  const body = ble.slice(start, ble.indexOf('export async function setBleKeyEnabled'));
+  assert.match(body, /vehicleGeneration \+= 1;/);
+  assert.match(body, /holdTarget = undefined;/);
+  assert.match(body, /setContextState\(\{ kind: 'idle' \}\);/);
+  // setForeground(true) 在 holdLink 前必须有总开关硬门；删掉后切后台再回前台会复活保活服务与 GATT。
+  const sf = ble.indexOf('async function setForeground');
+  const sfBody = ble.slice(sf, sf + 6000);
+  assert.match(
+    sfBody,
+    /if \(currentVehicleTypeCode && !effectiveBleEnabled\(\{ vehicleTypeCode: currentVehicleTypeCode \}\)\) return;/,
+  );
+});
+
+test('P0-2 组件/手表冷启动先同步本车总开关再 resolveCommand', () => {
+  const ble = read('src/core/ble.ts');
+  assert.match(ble, /async function syncVehicleBleFlag\(vehicle: Vehicle\): Promise<void> \{/);
+  assert.match(ble, /setBleKeyEnabledFlag\(await readBleKeyFlag\(vehicle\.vin\)\);/);
+  // 手表网关复用 runWidgetCommand，同一处接线即自动覆盖。
+  const widget = read('src/core/widget-bridge.ts');
+  const syncAt = widget.indexOf('await bleLink.syncVehicleBleFlag(vehicle)');
+  const resolveAt = widget.indexOf('const resolved = await resolveCommand(');
+  assert.ok(syncAt > 0, 'widget-bridge 未调用 syncVehicleBleFlag');
+  assert.ok(resolveAt > syncAt, 'syncVehicleBleFlag 必须在 resolveCommand 之前');
+});
+
+test('P0-3 切车与 setProximityEnabled 都按能力+总开关硬校验', () => {
+  const app = read('App.tsx');
+  assert.match(
+    app,
+    /const allowProximity = proximityAutoUnlockSupported\(next\.vehicleTypeCode\) && effectiveBleEnabled\(next\);/,
+  );
+  assert.match(app, /await bleLink\.setProximityEnabled\(allowProximity && prefs\.autoUnlock\)/);
+  const ble = read('src/core/ble.ts');
+  const start = ble.indexOf('async function setProximityEnabled');
+  const block = ble.slice(start, start + 800);
+  assert.match(
+    block,
+    /if \(!proximityAutoUnlockSupported\(typeCode\) \|\| !effectiveBleEnabled\(\{ vehicleTypeCode: typeCode \}\)\) return;/,
+  );
+});
+
+test('P1-1 仅 verified 在准备阶段常驻；理论车型单次按需连接', () => {
+  const ble = read('src/core/ble.ts');
+  assert.match(ble, /const holdEligible = bleTier\(currentVehicleTypeCode \?\? ''\) === 'verified';/);
+  assert.match(ble, /if \(holdEligible && shouldHoldLinkAfterPrepare/);
+  // 事件执行侧：材料就绪即允许触发（理论车型不常驻也能单次建连）。
+  const runner = read('src/ui/command-runner.ts');
+  assert.match(runner, /bleLink\.contextState\.kind !== 'ready'/);
+});
+
+test('P1-2 setBleKeyEnabled 先同步单一门再写存储', () => {
+  const ble = read('src/core/ble.ts');
+  const start = ble.indexOf('export async function setBleKeyEnabled');
+  const block = ble.slice(start, start + 500);
+  const flagAt = block.indexOf('setBleKeyEnabledFlag(value);');
+  const storeAt = block.indexOf('native.storageSet(');
+  assert.ok(flagAt > 0 && storeAt > flagAt, '必须先同步 setBleKeyEnabledFlag 再写存储');
+});
+
+test('P1-4 详细日志按 tier 派生且 verified 联动原生诊断（不再硬编码 DF）', () => {
+  const ble = read('src/core/ble.ts');
+  const verboseLine = ble.match(/const verbose = tier[\s\S]{0,120}?;/);
+  assert.ok(verboseLine, '缺少 verbose 派生');
+  assert.ok(!/(['"])DF\1/.test(verboseLine![0]), 'verbose 仍硬编码 DF');
+  assert.match(ble, /setVerboseLog\(enabled: boolean\) \{[\s\S]{0,200}?setDiagDetail\(enabled\)/);
+});
+
+test('P2-2 exitSummon 有车型防御', () => {
+  const summon = read('src/core/summon.ts');
+  const start = summon.indexOf('export async function exitSummon');
+  const block = summon.slice(start, start + 400);
+  assert.match(block, /if \(!straightSummonSupported\(bleLink\.currentTypeCode\(\) \?\? ''\)\) return;/);
+});
+
+test('P2-3 路由先判车型不支持再判总开关', () => {
+  const routing = readFileSync(join(ROOT, 'packages/protocol/src/ble-v2-routing.ts'), 'utf8');
+  const unsupportedAt = routing.indexOf('if (bleOnly && !bleTrunkSupported(vehicle.vehicleTypeCode))');
+  const disabledAt = routing.indexOf('if (!effectiveBleEnabled(vehicle))');
+  assert.ok(unsupportedAt > 0, '路由缺少「车型不支持蓝牙尾门」前置判断');
+  assert.ok(disabledAt > unsupportedAt, '车型不支持必须早于总开关判断');
+});
+
+// ── F1 第三轮：二轮复核新 P1 的静态门禁 ──
+
+test('新 P1-1 前台复活常驻连接必须过 verified 门禁（理论车型切前后台不占槽）', () => {
+  const ble = read('src/core/ble.ts');
+  const start = ble.indexOf('async function setForeground');
+  assert.ok(start > 0, 'setForeground 不见了');
+  const block = ble.slice(start, start + 6000);
+  // 非近场分支：verified 门禁必须紧挨在 syncKeepAlive() 之前；删掉后 DG/EF/EA/FA/HA
+  // 切一次前后台就会 syncKeepAlive()+holdLink 复活常驻连接与无限退避。
+  assert.match(
+    block,
+    /if \(bleTier\(currentVehicleTypeCode \?\? ''\) !== 'verified'\) return;\s*syncKeepAlive\(\);/,
+  );
+  const tierAt = block.search(/if \(bleTier\(currentVehicleTypeCode \?\? ''\) !== 'verified'\) return;/);
+  const holdAt = block.indexOf('await holdLink(holdTarget.mac)');
+  assert.ok(tierAt > 0 && holdAt > tierAt, 'verified 门禁必须在 holdLink(holdTarget) 之前');
+});
+
+test('新 P1-2 前台车控缺权限时先申请，再判蓝牙范围（后台不弹窗）', () => {
+  const ble = read('src/core/ble.ts');
+  const start = ble.indexOf('async function executePreparedV2');
+  assert.ok(start > 0, 'executePreparedV2 不见了');
+  const block = ble.slice(start, start + 2200);
+  const gateAt = block.indexOf('!effectiveBleEnabled({ vehicleTypeCode: currentVehicleTypeCode })');
+  const statusAt = block.indexOf('bridge.permissionStatus()');
+  const reqAt = block.indexOf('bridge.requestPermissions()');
+  const rangeAt = block.indexOf('vehicleInBleRange(context.mac)');
+  assert.ok(gateAt >= 0, '缺少总开关门');
+  assert.ok(statusAt > gateAt, '权限检查必须在总开关门之后');
+  assert.ok(reqAt > statusAt, 'requestPermissions 必须在 permissionStatus 之后');
+  assert.ok(rangeAt > reqAt, 'requestPermissions 必须在 vehicleInBleRange 之前');
+  // 前台才申请；后台/无界面（appForeground=false）不弹窗。
+  assert.match(block, /if \(appForeground\) \{/);
 });

@@ -87,6 +87,8 @@ interface LogNative {
   exportLog(headerText: string): Promise<string>;
   shareLog(headerText: string): Promise<string>;
   clearLog(): Promise<null>;
+  /** 诊断明细闸门：gatt/auth/msgid 三类原生明细行是否落盘。 */
+  setDiagnosticsVerbose(enabled: boolean): void;
 }
 
 const logBridge = NativeModules.XpengBle as LogNative | undefined;
@@ -115,6 +117,15 @@ export function shareLog(headerText: string): Promise<string> {
 /** 清空日志（只在用户显式点击时调用）。 */
 export async function clearLog(): Promise<void> {
   await requireLogBridge().clearLog();
+}
+
+/**
+ * 诊断明细闸门下发：gatt/auth/msgid 三类原生明细行是否落盘。
+ *
+ * 切车流程会调它。原生模块未注册时**静默 return**：日志降级不该抛错炸掉切车。
+ */
+export function xpSetBleDiagnosticsVerbose(enabled: boolean): void {
+  logBridge?.setDiagnosticsVerbose(enabled);
 }
 
 interface SystemSettingsNative {

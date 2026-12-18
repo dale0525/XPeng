@@ -26,6 +26,29 @@ import {
   switchVehicleLogLine,
   vehicleListLogLine,
 } from '../packages/protocol/src/diagnostic-log.ts';
+import {
+  diagBleCapability,
+  diagBleCommand,
+  diagBleFallback,
+  redactor as diagRedactor,
+  setDiagDetail,
+  setDiagSink,
+} from '../apps/mobile/src/core/diag.ts';
+
+/** 用收集器把 `diagLog` 的落盘输出抓下来（生产出口是原生 xpLog，Node 里没有）。 */
+function captureDiag(fn: () => void): string[] {
+  const lines: string[] = [];
+  setDiagSink((tag, line) => {
+    assert.equal(tag, 'diag');
+    lines.push(line);
+  });
+  try {
+    fn();
+  } finally {
+    setDiagSink(null);
+  }
+  return lines;
+}
 
 const VIN_A = 'LDC61A2A1NG123456';
 const VIN_B = 'LDC61A2A1NG654321';
@@ -434,4 +457,108 @@ test('diagnostic file header carries counts, type codes and the privacy note', (
   assert.ok(!header.includes('# exported:'), header);
   assert.ok(!header.includes('# app:'), header);
   assert.match(diagnosticFileHeader({}), /# vehicles: unknown/);
+});
+// ---- W4：4 个明细行出口的格式 + 明细闸门 + 材料段负向脱敏 -----------------------------
+
+test('cap / fallback / ctl lines keep fixed grep-friendly fields with - placeholders', () => {
+  setDiagDetail(true);
+
+  const cap = captureDiag(() => diagBleCapability({
+    typeCode: 'DG', bleKeyVersion: 2, bleMtu: 160,
+    isSupportBleFindCar: false, isSupportMqttTrunk: true, tier: 'theoretical',
+  }));
+  assert.deepEqual(cap, [
+    'cap typeCode=DG bleKeyVersion=2 mtu=160 findCar=false mqttTrunk=true tier=theoretical',
+  ]);
+
+  const fb = captureDiag(() => diagBleFallback({ reason: 'handshake', elapsedMs: 2400 }));
+  assert.deepEqual(fb, ['fallback reason=handshake elapsedMs=2400']);
+
+  // 缺失字段一律 `-` 占位，绝不输出 undefined。
+  const ctlMissing = captureDiag(() => diagBleCommand({ commandCode: 3, ackCode: 200 }));
+  assert.deepEqual(ctlMissing, ['ctl cmd=3 ack=200 msgId=- controlId=- controlState=-']);
+  assert.ok(!ctlMissing[0].includes('undefined'), ctlMissing[0]);
+
+  const ctlFull = captureDiag(() => diagBleCommand({
+    commandCode: 10, ackCode: 200, msgId: '0x92', controlId: 5, controlState: 1,
+  }));
+  assert.deepEqual(ctlFull, ['ctl cmd=10 ack=200 msgId=0x92 controlId=5 controlState=1']);
+});
+
+test('detail gate suppresses fallback/ctl but the cap line is exempt and always logs', () => {
+  setDiagDetail(false);
+  try {
+    assert.deepEqual(captureDiag(() => diagBleFallback({ reason: 'ack', elapsedMs: 10 })), []);
+    assert.deepEqual(captureDiag(() => diagBleCommand({ commandCode: 9, ackCode: 500 })), []);
+    // cap 不受明细闸门限制：切车时必写一条。
+    const cap = captureDiag(() => diagBleCapability({
+      typeCode: 'DF', bleKeyVersion: 2, bleMtu: 160,
+      isSupportBleFindCar: false, isSupportMqttTrunk: false, tier: 'verified',
+    }));
+    assert.deepEqual(cap, [
+      'cap typeCode=DF bleKeyVersion=2 mtu=160 findCar=false mqttTrunk=false tier=verified',
+    ]);
+  } finally {
+    setDiagDetail(true);
+  }
+});
+
+test('diag redactor erases material / key fragments (XPBKTH / ki / authData / verifyCode)', () => {
+  const xpbkth = 'XPBKTH' + 'QUJDREVGR0hJSktMTU5PUA==';
+  const ki = '0123456789abcdef0123456789abcdef';
+  const authData = 'AUTH_0123456789abcdef';
+  const verifyCode = 'a1b2c3d4';
+  const out = diagRedactor.text(
+    `material=${xpbkth} ki=${ki} authData=${authData} verifyCode=${verifyCode}`,
+  );
+  for (const raw of [xpbkth, ki, authData, verifyCode]) {
+    assert.ok(!out.includes(raw), `脱敏后仍含原文「${raw}」：${out}`);
+  }
+  assert.match(out, /XPBKTH:\*\*\*/);
+  assert.match(out, /ki=\*\*\*/);
+});
+
+// ---- P0-4：真实 Base64 材料与 JSON 引号 ki/ed/sn 必须被抹（防部分泄漏） --------------
+
+test('diag redactor erases real Base64 XPBKTH material and JSON-quoted ki/ed/sn', () => {
+  // 真实落盘形态：authDataList 里是 Base64("XPBKTH" + 20B)，前缀为真实 base64 前缀（测试内动态计算）。
+  const payload = Buffer.from(Array.from({ length: 20 }, (_, i) => (i + 1) & 0xff));
+  const prefix = Buffer.from('XPBKTH', 'utf8').toString('base64');
+  const b64 = Buffer.concat([Buffer.from('XPBKTH', 'utf8'), payload]).toString('base64');
+  assert.ok(b64.startsWith(prefix), `样本应以真实 Base64 前缀开始：${b64}`);
+  const out = diagRedactor.text(`material=${b64} tail=ok`);
+  assert.ok(!out.includes(b64), `Base64 材料仍原文：${out}`);
+  assert.match(out, /XPBKTH:\*\*\*/);
+  assert.ok(out.includes('tail=ok'));
+  // 防部分泄漏：输出里搜不到该样本的任何 12 字符子串。
+  for (let i = 0; i + 12 <= b64.length; i += 1) {
+    const piece = b64.slice(i, i + 12);
+    assert.ok(!out.includes(piece), `输出残留了样本子串「${piece}」：${out}`);
+  }
+
+  // JSON 引号形态：{"ki":"…"} 与 ed='…'（单引号）。
+  const ki = '00112233445566778899aabbccddeeff';
+  const ed = 'aabbccddeeff00112233445566778899';
+  const sn = '0123456789abcdef0123456789abcdef';
+  const json = diagRedactor.text(`payload={"ki":"${ki}","ed":"${ed}","sn":"${sn}"}`);
+  for (const raw of [ki, ed, sn]) {
+    assert.ok(!json.includes(raw), `JSON 引号材料仍原文「${raw}」：${json}`);
+  }
+  assert.match(json, /ki=\*\*\*/);
+  assert.match(json, /ed=\*\*\*/);
+  assert.match(json, /sn=\*\*\*/);
+
+  // hex 落盘前缀 5850424b5448 起头的长 hex 串整段抹掉。
+  const hexMaterial = '5850424b5448' + '00112233445566778899aabb';
+  const hexOut = diagRedactor.text(`raw=${hexMaterial} tail=ok`);
+  assert.ok(!hexOut.includes(hexMaterial), `hex 材料仍原文：${hexOut}`);
+  assert.match(hexOut, /XPBKTH:\*\*\*/);
+});
+
+test('material positive lines survive untouched (gatt uuid / auth stage)', () => {
+  // 反向证据：gatt 元数据与 auth 阶段行不得被误擦，否则排障证据被一起抹掉。
+  const gatt = 'gatt services=0000ed28-abab-406d-832d-7ad799b479f7/2801 props=WRITE mtu=247 cccd=indicate';
+  assert.equal(diagRedactor.text(gatt), gatt);
+  const auth = 'auth stage=hmac ok=true raw=0x1 authState=1 failedReason=0';
+  assert.equal(diagRedactor.text(auth), auth);
 });

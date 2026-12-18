@@ -18,10 +18,11 @@ import {
   publishVehicleSwitch,
   publishWidgetSnapshot,
 } from './src/core/widget-bridge';
-import { bleLink, type BleV2UiState } from './src/core/ble';
+import { bleLink, effectiveBleEnabled, setBleKeyEnabled, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
-import { useUpdater } from './src/core/update';
+import { useUpdater, type UpdateState } from './src/core/update';
+import type { ReleasesWindow } from './src/core/changelog-types';
 import {
   clearLog,
   exportLog,
@@ -44,7 +45,7 @@ import {
   serializeSuppressionValue,
 } from './src/core/proximity-prefs';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
-import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
+import { DEBUG_TYPE_CODES, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
 import {
   switchVehicleLogLine,
   vehicleListLogLine,
@@ -96,6 +97,12 @@ import {
 } from './src/core/remote-start-service';
 import { useRemoteStartWindow } from './src/ui/use-remote-start-window';
 import { ConfirmSheet } from './src/ui/confirm-sheet';
+import {
+  DEBUG_UPDATE_FIXTURES,
+  UpdateChangelogModal,
+  type ChangelogPhase,
+  type DebugUpdateName,
+} from './src/ui/update-changelog-modal';
 
 /** 远程启动确认抽屉的两条事实行（固定文案，提到模块级避免每次渲染重建）。 */
 const REMOTE_START_FACTS = [
@@ -110,6 +117,17 @@ const REMOTE_START_FACTS = [
  */
 const demo: typeof import('./src/core/demo/demo-bootstrap') | null =
   __DEV__ ? require('./src/core/demo/demo-bootstrap') : null;
+
+/** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
+function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
+  if (state.kind === 'downloading') return { kind: 'downloading', done: state.done, total: state.total };
+  if (state.kind === 'installing') return { kind: 'installing' };
+  if (state.kind === 'failed') return { kind: 'failed', message: state.message };
+  return { kind: 'ready' };
+}
+
+/** debug 下载模拟的默认总大小（28.6MB），与设计稿「18.4 / 28.6 MB」量级一致。 */
+const DEBUG_DOWNLOAD_TOTAL = Math.round(28.6 * 1024 * 1024);
 
 export default function App() {
   return (
@@ -169,6 +187,9 @@ function Shell() {
   const [unsupported, setUnsupported] = useState<string | null>(null);
   const [theme, setTheme, scheme] = useThemeMode();
   const [proximityEnabled, setProximityEnabled] = useState(false);
+  // 「本车蓝牙数字钥匙」总开关的当前车生效值（由 effectiveBleEnabled 决定，切车时刷新）。
+  // null = 尚未读到（冷启动占位），避免初值 false 把「未知」误渲染成「已关闭」短闪。
+  const [bleKeyEnabled, setBleKeyEnabledState] = useState<boolean | null>(null);
   const [verboseLog, setVerboseLog] = useState(false);
   // subscribeStatus 的回调建在只依赖登录账号 uid 的 effect 里，闭包里读 state 会永远
   // 停在初始值 false（实测 11-24 全天 0 条 vehicle-state 就是这个原因，虽然后来
@@ -205,12 +226,31 @@ function Shell() {
   /** 调试接缝总开关：默认关，release 下不渲染调试分区。 */
   const [debugSeams, setDebugSeams] = useState(false);
   /**
+   * 调试接缝的「模拟车型」覆盖值（StorageKey.debugVehicleTypeOverride）。
+   *
+   * 单独存一份 state 只为让设置页选中后即时重渲染。它只是「能力判定输入的候选」，
+   * 真正是否生效还要过派生处 `__DEV__ && debugSeams && DEBUG_TYPE_CODES.includes(...)`
+   * 三道门：debugSeams 关闭或 Release（__DEV__=false）时，即便存储里残留此值也完全无效。
+   */
+  const [debugVehicleType, setDebugVehicleType] = useState('');
+  /**
    * 站位对照采样的当前状态（临时取证用，非功能路径）。
    *
    * 它存在的唯一目的：判定「保持 GATT 连接时能不能用连接态 RSSI 判距」。车端在已有
    * 连接时不广播，两条测量路径物理互斥，`measureStation` 会先后跑完再恢复原状。
    */
   const updater = useUpdater();
+
+  /** 跨版本更新日志弹窗：状态机在 App 层，「关于客户端」驻留盒与弹窗共用同一份窗口数据。 */
+  const [changelogVisible, setChangelogVisible] = useState(false);
+  const [changelogWindow, setChangelogWindow] = useState<ReleasesWindow | null>(null);
+  /** debugSeams 注入的更新数据（release 不可见）；非空时覆写弹窗的 window/phase。 */
+  const [debugUpdate, setDebugUpdate] = useState<{
+    window: ReleasesWindow;
+    phase: ChangelogPhase;
+    /** 直接注入的态保持静态（如稳定截图）；点按钮触发的才自动推进进度条。 */
+    autoAdvance: boolean;
+  } | null>(null);
 
   /** 把 store 返回的一次性 effect 映射为用户可见反馈：结束/到期额外走全局 notice（任意 tab 可见），其余静默。 */
   const applyRemoteStartEffect = useCallback((effect: RemoteStartEffect) => {
@@ -335,6 +375,10 @@ function Shell() {
     native.storageGet(StorageKey.debugSeams)
       .then((saved) => setDebugSeams(saved === '1'))
       .catch(() => {});
+    // 模拟车型覆盖值：冷启动读一次；是否真的生效由派生处的 __DEV__/debugSeams 门决定。
+    native.storageGet(StorageKey.debugVehicleTypeOverride)
+      .then((saved) => setDebugVehicleType(saved ?? ''))
+      .catch(() => {});
     return bleLink.subscribe((state) => {
       setBluetoothPhase(state.phase);
       // `connected` 才是 GATT 链路真实状态（ble.ts 的 uiState 只在
@@ -357,6 +401,60 @@ function Shell() {
     const timer = setTimeout(() => setUnsupported(null), 2400);
     return () => clearTimeout(timer);
   }, [unsupported]);
+
+  /**
+   * 更新状态机：从非 available 进入 available 时自动弹一次（且缓存窗口供驻留盒与失败态复用）；
+   * 只在回到 idle / current 时清空窗口（已是最新不展示任何驻留提示）。
+   * checking 不清窗口：它是「失败→重试下载」的在途态，清掉会让弹窗因 window=null 卸载，
+   * 重查再失败时窗口保持 null、弹窗不再重开，错误条与已加载日志上下文随之丢失。
+   * 「稍后再说」只关弹窗，不清 available——由这里只在可用窗口变化时动窗口，不受可见性影响。
+   */
+  const prevUpdateKindRef = useRef<UpdateState['kind']>('idle');
+  /** 失败后点「重试下载」：download 只能从 available 发起，故先重查、回到 available 后自动续下。 */
+  const pendingDownloadRef = useRef(false);
+  useEffect(() => {
+    const kind = updater.state.kind;
+    if (kind === 'available') {
+      setChangelogWindow(updater.state.window);
+      if (prevUpdateKindRef.current !== 'available') setChangelogVisible(true);
+      if (pendingDownloadRef.current) {
+        pendingDownloadRef.current = false;
+        void updater.download();
+      }
+    } else if (kind === 'current') {
+      pendingDownloadRef.current = false;
+      setChangelogWindow(null);
+    } else if (kind === 'idle') {
+      // 只在真正回到 idle 时丢弃窗口与 pending；checking 重试在途保留最近窗口。
+      pendingDownloadRef.current = false;
+      setChangelogWindow(null);
+    }
+    prevUpdateKindRef.current = kind;
+  }, [updater.state]);
+
+  /** debug 下载模拟：仅对用户点按钮触发（autoAdvance）的 downloading 态每 300ms 推进，跑满转 installing。 */
+  useEffect(() => {
+    if (!debugUpdate || !debugUpdate.autoAdvance || debugUpdate.phase.kind !== 'downloading') return;
+    const { done, total } = debugUpdate.phase;
+    if (total > 0 && done >= total) {
+      setDebugUpdate((prev) =>
+        prev && prev.phase.kind === 'downloading' ? { ...prev, phase: { kind: 'installing' } } : prev,
+      );
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebugUpdate((prev) => {
+        if (!prev || prev.phase.kind !== 'downloading') return prev;
+        const current = prev.phase;
+        const step = Math.max(1, Math.round(current.total / 20));
+        return {
+          ...prev,
+          phase: { kind: 'downloading', done: Math.min(current.total, current.done + step), total: current.total },
+        };
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [debugUpdate]);
 
   // 远程启动反馈 3 秒自动清除；新反馈替换旧反馈时重置计时。
   useEffect(() => {
@@ -497,6 +595,8 @@ function Shell() {
       console.warn('[shell] 切换蓝牙状态失败:', e instanceof Error ? e.message : String(e));
     }
     if (epoch !== epochRef.current) return;
+    // 切车即刷新「本车蓝牙数字钥匙」总开关的生效值（与路由同一个 effectiveBleEnabled 门）。
+    setBleKeyEnabledState(effectiveBleEnabled(next));
 
     // per-vin 配置：首次读取会把旧全局键的值迁到本车桶并删除旧键（老用户零感知）。
     const prefs = await loadProximityPrefs(next.vin);
@@ -505,8 +605,11 @@ function Shell() {
     bleLink.setSuppression(prefs.suppression);
     setThresholds(bleLink.currentThresholds());
     setSuppression(prefs.suppression);
-    setProximityEnabled(prefs.autoUnlock);
-    await bleLink.setProximityEnabled(prefs.autoUnlock).catch(() => {});
+    // P0-3：切车只有「车型开放近场 && 总开关开着」才允许把持久开关喂给 BLE，
+    // 否则会让未开放近场/已关蓝牙的车型在后台静默扫描与自动解闭锁。
+    const allowProximity = proximityAutoUnlockSupported(next.vehicleTypeCode) && effectiveBleEnabled(next);
+    setProximityEnabled(allowProximity && prefs.autoUnlock);
+    await bleLink.setProximityEnabled(allowProximity && prefs.autoUnlock).catch(() => {});
     if (epoch !== epochRef.current) return;
 
     // 不支持 BLE V2 的车在这里就是空操作，`switchVehicle` 已把蓝牙停干净，只走云控。
@@ -762,6 +865,36 @@ function Shell() {
   };
 
   /**
+   * 「本车蓝牙数字钥匙」总开关：按车落盘并即时生效。
+   * 关闭时 ble.ts 内部会同步释放连接/停扫描/停近场运行态，主界面与桌面组件经
+   * 同一个 effectiveBleEnabled 门自动改走云端；开启只需下次操作自然建连。
+   */
+  const changeBleKey = (on: boolean) => {
+    const vin = vehicleRef.current?.vin ?? '';
+    const vehicle = vehicleRef.current;
+    // 同步 UI：总开关值就是用户此刻的选择（unsupported 车型不渲染该开关）。
+    setBleKeyEnabledState(on);
+    void (async () => {
+      try {
+        await setBleKeyEnabled(vin, on);
+        if (!on || !vehicle || vehicleRef.current?.vin !== vin) return;
+        // P1-2：重开总开关要恢复 BLE 上下文与近场运行态（以前从未跑过 autoPrepareV2，
+        // 点尾门会报 context is not prepared，近场也不会自动恢复）。
+        if (proximityAutoUnlockSupported(vehicle.vehicleTypeCode) && effectiveBleEnabled(vehicle)) {
+          const prefs = await loadProximityPrefs(vin);
+          if (vehicleRef.current?.vin === vin) {
+            setProximityEnabled(prefs.autoUnlock);
+            await bleLink.setProximityEnabled(prefs.autoUnlock).catch(() => {});
+          }
+        }
+        await bleLink.autoPrepareV2(vehicle).catch(() => {});
+      } catch (error) {
+        console.warn('[shell] 本车蓝牙数字钥匙切换失败:', error instanceof Error ? error.message : String(error));
+      }
+    })();
+  };
+
+  /**
    * 详细日志开关。落盘到 StorageKey.proximityVerboseLog，重启后保持。
    * 打开后每轮 RSSI 与状态切换都会写进日志文件（外部私有目录，adb pull 可取）。
    */
@@ -986,6 +1119,16 @@ function Shell() {
     }
   }, [debugSeams]);
 
+  /** 模拟车型覆盖：'不覆盖' 传空串 → 删键；否则落盘并即时重渲染（无需重启）。 */
+  const changeDebugVehicleType = useCallback((code: string): void => {
+    setDebugVehicleType(code);
+    if (code) {
+      native.storageSet(StorageKey.debugVehicleTypeOverride, code).catch(() => {});
+    } else {
+      native.storageRemove(StorageKey.debugVehicleTypeOverride).catch(() => {});
+    }
+  }, []);
+
   const debugRemoteStart = useCallback(
     (kind: DebugInjectKind) => {
       applyRemoteStartEffect(remoteStartStore.debugInject(kind));
@@ -997,7 +1140,42 @@ function Shell() {
     remoteStartStore.setDebugOnline(mode);
   }, []);
 
+  const debugInjectUpdate = useCallback((name: DebugUpdateName) => {
+    const fixture = DEBUG_UPDATE_FIXTURES[name];
+    setDebugUpdate({ window: fixture.window, phase: fixture.phase, autoAdvance: false });
+    setChangelogVisible(true);
+  }, []);
+
+  const closeChangelog = useCallback(() => {
+    setChangelogVisible(false);
+    // debug fixture 是临时注入的，关闭即清，重开回到真实更新窗口。
+    setDebugUpdate(null);
+  }, []);
+
+  const handleChangelogDownload = useCallback(() => {
+    if (debugUpdate) {
+      // debug：用本地模拟进度，从 0 重新下载一遍（失败/就绪 fixture 点「重试/立即更新」时可见）。
+      setDebugUpdate((prev) =>
+        prev
+          ? { ...prev, phase: { kind: 'downloading', done: 0, total: DEBUG_DOWNLOAD_TOTAL }, autoAdvance: true }
+          : prev,
+      );
+      return;
+    }
+    if (updater.state.kind === 'failed') {
+      // download 只在 available 下生效；失败态先重查，回到 available 后由状态机自动续下。
+      pendingDownloadRef.current = true;
+      void updater.check();
+      return;
+    }
+    void updater.download();
+  }, [debugUpdate, updater]);
+
   const themed = themeVars(scheme);
+  const effectiveChangelogWindow = debugUpdate ? debugUpdate.window : changelogWindow;
+  const effectiveChangelogPhase: ChangelogPhase = debugUpdate
+    ? debugUpdate.phase
+    : deriveChangelogPhase(updater.state);
   if (session.kind === 'loading') {
     return (
       <View style={[themed, { flex: 1 }]} className="bg-background items-center justify-center">
@@ -1027,6 +1205,24 @@ function Shell() {
   const vehicleLabel = `${modelName} · ${plateNo}`;
   // 单车账号：完全不出现切车控件（`onPressVehicle` 传 null）。
   const switchable = vehicles.length > 1;
+
+  /**
+   * 「模拟车型」覆盖：只改「能力判定用的车型代号」，不伪造车控链路、不发假帧、不 mock BLE。
+   *
+   * 生效必须同时满足三条件（缺一不可）：
+   *   1) __DEV__：RN 编译期常量，Release 折叠为 false，整段失效——否则用户在 Release 打开
+   *      debugSeams 把代号伪装成 DF，就能绕过本期所有门禁（直线召唤入口、
+   *      proximityAutoUnlockSupported、effectiveBleEnabled 等把能力判据当真实值用）；
+   *   2) debugSeams：调试总开关未打开时不生效，存储里残留的 debug.vehicleTypeCode 一律无效；
+   *   3) 覆盖值必须是 DEBUG_TYPE_CODES 里的 5 个合法代号之一，其它脏值当作无覆盖。
+   */
+  const typeOverride =
+    __DEV__ && debugSeams && (DEBUG_TYPE_CODES as readonly string[]).includes(debugVehicleType)
+      ? debugVehicleType
+      : null;
+  // 仅当 typeOverride 非空时把车型代号换成模拟值；否则原样返回真实 vehicle。
+  const capabilityVehicle =
+    vehicle && typeOverride ? { ...vehicle, vehicleTypeCode: typeOverride } : vehicle;
 
   return (
     <View style={[themed, { flex: 1, paddingTop: insets.top }]} className="bg-background">
@@ -1069,7 +1265,10 @@ function Shell() {
         ) : tab === 'control' ? (
           <ControlScreen
             vehicle={vehicle}
+            capabilityTypeCodeOverride={typeOverride}
             status={status}
+            bleKeyEnabled={bleKeyEnabled}
+            bleContextReady={materialsReady}
             bottomInset={52 + insets.bottom + 12}
             quickCommands={quickCommands}
             onCustomize={() => setSheetVisible(true)}
@@ -1079,6 +1278,11 @@ function Shell() {
               setRemoteViewVisible(true);
             }}
             onSummon={() => {
+              // 双保险：UI 已按车型隐藏入口，这里再挡一次，避免 sheet 被其它路径打开。
+              if (!straightSummonSupported(vehicle.vehicleTypeCode)) {
+                setUnsupported('直线召唤仅 P5 支持');
+                return;
+              }
               summonOpenRef.current = true;
               setSummonVisible(true);
             }}
@@ -1105,6 +1309,7 @@ function Shell() {
             bottomInset={52 + insets.bottom + 12}
             session={session.session}
             vehicle={vehicle}
+            capabilityVehicle={capabilityVehicle ?? vehicle}
             profile={profile}
             linkState={link}
             latencyMs={latency ?? carLink.latencyMs}
@@ -1127,7 +1332,8 @@ function Shell() {
             onDownload={updater.download}
             proximityEnabled={proximityEnabled}
             onProximityChange={toggleProximity}
-            bleSupported={isP5BleV2Vehicle(vehicle)}
+            bleKeyEnabled={bleKeyEnabled}
+            onBleKeyChange={changeBleKey}
             thresholds={thresholds}
 
             bluetoothReady={materialsReady}
@@ -1148,6 +1354,8 @@ function Shell() {
             onClearLog={clearDiagnostics}
             debugSeams={debugSeams}
             onToggleDebugSeams={toggleDebugSeams}
+            debugVehicleType={debugVehicleType}
+            onDebugVehicleTypeChange={changeDebugVehicleType}
             onDebugRemoteStart={debugRemoteStart}
             onDebugOnline={debugOnline}
             mockOnline={mockOnline}
@@ -1155,6 +1363,9 @@ function Shell() {
             watchGatewayAvailable={watchGatewayAvailable}
             watchGatewayConnection={watchGatewayConnection}
             onWatchGatewayChange={toggleWatchGateway}
+            updateWindow={changelogWindow}
+            onOpenChangelog={() => setChangelogVisible(true)}
+            onDebugUpdateFixture={debugInjectUpdate}
           />
         )}
       </View>
@@ -1193,7 +1404,10 @@ function Shell() {
             visible={bodyVisible}
             onClose={() => setBodyVisible(false)}
             vehicle={vehicle}
+            capabilityTypeCodeOverride={typeOverride}
             status={status}
+            bleKeyEnabled={bleKeyEnabled}
+            bleContextReady={materialsReady}
             initialSection={bodySection}
             remoteStart={remoteStart}
             remoteStartAvailable={remoteStartAvailable}
@@ -1244,6 +1458,13 @@ function Shell() {
         busyLabel="启动中…"
         cancelLabel="取消"
         onConfirm={confirmRemoteStart}
+      />
+      <UpdateChangelogModal
+        visible={changelogVisible}
+        window={effectiveChangelogWindow}
+        phase={effectiveChangelogPhase}
+        onClose={closeChangelog}
+        onDownload={handleChangelogDownload}
       />
     </View>
   );
