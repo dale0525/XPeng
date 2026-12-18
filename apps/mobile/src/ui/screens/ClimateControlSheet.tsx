@@ -2,7 +2,17 @@ import { useEffect, useState } from 'react';
 import type * as React from 'react';
 import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { FeedbackBar, HardwareSwitch, Keycap, SheetShell, SpinnerIcon } from '../components';
+import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
+import { seatCommand, type SeatKind, type SeatZone } from '@xpeng/protocol/src/commands';
+import {
+  FeedbackBar,
+  HardwareSwitch,
+  Keycap,
+  SeatLevelCapsule,
+  SheetShell,
+  SpinnerIcon,
+} from '../components';
+import { AppOnlyTag } from '../app-only-tag';
 import { Icon } from '../icons';
 import { useCommandRunner } from '../command-runner';
 import { usePalette } from '../../core/theme';
@@ -14,16 +24,33 @@ export function ClimateControlSheet({
   onClose,
   vehicle,
   status,
+  capabilityTypeCodeOverride = null,
+  caps: capsProp = null,
+  onShareLog,
 }: {
   visible: boolean;
   onClose: () => void;
   vehicle: Vehicle;
   status: VehicleStatus | null;
+  /** 仅调试接缝：只覆盖能力判定用的车型代号，不替换真实 vehicle。 */
+  capabilityTypeCodeOverride?: string | null;
+  /** 仅调试接缝：App 按覆盖车型 + function 预设算好的能力表透传；未传时组件自行解析。 */
+  caps?: CloudCapabilities | null;
+  /** 传入时在「理论兼容」说明底部渲染「导出诊断日志」文字链。 */
+  onShareLog?: () => void;
 }): React.JSX.Element {
   const runner = useCommandRunner(vehicle);
   const [temp, setTemp] = useState<number | null>(null);
   const palette = usePalette();
   const h = status?.instant?.hvac;
+  const seat = status?.instant?.seat;
+  // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
+  const caps =
+    capsProp ??
+    resolveCloudCapabilities({
+      vehicleTypeCode: capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode,
+      function: vehicle.function,
+    });
   const hvacOn = h?.hvac_on === 1;
   const remoteTemp = h?.hvac_temp;
   const target = temp ?? remoteTemp ?? 22;
@@ -31,6 +58,51 @@ export function ClimateControlSheet({
   const wind = h?.hvac_wind_speed === undefined ? DASH : String(h.hvac_wind_speed);
   const auto = h?.hvac_auto === undefined ? DASH : h.hvac_auto === 1 ? 'AUTO' : '手动';
   const tempPending = runner.stateOf('hvac.temp') === 'pending';
+
+  // 云端专属车控分区：仅在当前车型支持时渲染，内容全空则整块不出（主车控页不加长）。
+  // 前后除霜共用 `instant.hvac.hvac_defrost` 一个状态位：渲染一律取 `pendingField` 的最新值
+  // （同字段多条 pending 时取 issuedAt 最新者），发令方向仍按当前渲染值取反（保持既有语义）。
+  const defrostRead = runner.pendingField('instant.hvac.hvac_defrost', h?.hvac_defrost);
+  const defrostOn = (defrostRead.value ?? 0) > 0;
+  const hasFrontOrRearDefrost = caps.frontDeforest || caps.rearDeforest;
+  const hasDefrostMirror = hasFrontOrRearDefrost || caps.mirrorHeat;
+  // 分区标题按实际支持项动态：除霜+后视镜 / 仅除霜 / 仅后视镜。
+  const defrostGroupTitle =
+    hasFrontOrRearDefrost && caps.mirrorHeat
+      ? '除霜与后视镜'
+      : hasFrontOrRearDefrost
+        ? '除霜'
+        : '后视镜加热';
+  // 「一键情景」三项按能力显隐，全不支持时连标题整组隐藏。
+  const hasQuickPreset = caps.quickCool || caps.quickWarm || caps.highTemp;
+  const hasSteering = caps.steeringHeat;
+
+  interface SeatSpec {
+    label: string;
+    zone: SeatZone;
+    kind: SeatKind;
+    field: string;
+    readback: number | undefined;
+  }
+  const seatSpecs: SeatSpec[] = [];
+  if (caps.driverSeatHeat)
+    seatSpecs.push({ label: '主驾加热', zone: 'driver', kind: 'heat', field: 'instant.seat.driver_seat_heat', readback: seat?.driver_seat_heat });
+  if (caps.driverSeatWind)
+    seatSpecs.push({ label: '主驾通风', zone: 'driver', kind: 'vent', field: 'instant.seat.driver_seat_ventilation', readback: seat?.driver_seat_ventilation });
+  if (caps.passengerSeatHeat)
+    seatSpecs.push({ label: '副驾加热', zone: 'passenger', kind: 'heat', field: 'instant.seat.passenger_seat_heat', readback: seat?.passenger_seat_heat });
+  if (caps.passengerSeatWind)
+    seatSpecs.push({ label: '副驾通风', zone: 'passenger', kind: 'vent', field: 'instant.seat.passenger_seat_ventilation', readback: seat?.passenger_seat_ventilation });
+  if (caps.backSeatHeat) {
+    seatSpecs.push({ label: '左后加热', zone: 'leftRear', kind: 'heat', field: 'instant.seat.left_rear_seat_heat', readback: seat?.left_rear_seat_heat });
+    seatSpecs.push({ label: '右后加热', zone: 'rightRear', kind: 'heat', field: 'instant.seat.right_rear_seat_heat', readback: seat?.right_rear_seat_heat });
+  }
+  if (caps.backSeatWind) {
+    seatSpecs.push({ label: '左后通风', zone: 'leftRear', kind: 'vent', field: 'instant.seat.left_rear_seat_ventilation', readback: seat?.left_rear_seat_ventilation });
+    seatSpecs.push({ label: '右后通风', zone: 'rightRear', kind: 'vent', field: 'instant.seat.right_rear_seat_ventilation', readback: seat?.right_rear_seat_ventilation });
+  }
+  const hasSeat = seatSpecs.length > 0;
+  const hasCloudSection = hasDefrostMirror || hasSteering || hasSeat;
 
   // 弹窗重开或远端目标温度变化时清掉本地乐观值，避免卡在旧预设。
   useEffect(() => {
@@ -142,33 +214,207 @@ export function ClimateControlSheet({
           </View>
         </View>
 
-        <View className="gap-2">
-          <Text className="text-[10px] font-label text-on-surface-variant">
-            一键情景（预设直达 · 含 32°C 强效档）
-          </Text>
-          <View className="flex-row gap-2.5">
-            <PresetKeycap
-              label="极速降温"
-              temp="18°C"
-              pending={stateOf('hvac.quickCool') === 'pending'}
-              onPress={() => runPreset('hvac.quickCool', 18)}
-            />
-            <PresetKeycap
-              label="极速升温"
-              temp="32°C"
-              pending={stateOf('hvac.quickWarm') === 'pending'}
-              onPress={() => runPreset('hvac.quickWarm', 32)}
-            />
-            <PresetKeycap
-              label="高温抑菌"
-              temp="32°C"
-              pending={stateOf('hvac.highTemp') === 'pending'}
-              onPress={() => runPreset('hvac.highTemp', 32)}
-            />
+        {hasQuickPreset ? (
+          <View className="gap-2">
+            <Text className="text-[10px] font-label text-on-surface-variant">
+              一键情景（预设直达 · 含 32°C 强效档）
+            </Text>
+            <View className="flex-row gap-2.5">
+              {caps.quickCool ? (
+                <PresetKeycap
+                  label="极速降温"
+                  temp="18°C"
+                  pending={stateOf('hvac.quickCool') === 'pending'}
+                  onPress={() => runPreset('hvac.quickCool', 18)}
+                />
+              ) : null}
+              {caps.quickWarm ? (
+                <PresetKeycap
+                  label="极速升温"
+                  temp="32°C"
+                  pending={stateOf('hvac.quickWarm') === 'pending'}
+                  onPress={() => runPreset('hvac.quickWarm', 32)}
+                />
+              ) : null}
+              {caps.highTemp ? (
+                <PresetKeycap
+                  label="高温抑菌"
+                  temp="32°C"
+                  pending={stateOf('hvac.highTemp') === 'pending'}
+                  onPress={() => runPreset('hvac.highTemp', 32)}
+                />
+              ) : null}
+            </View>
           </View>
-        </View>
+        ) : null}
+
+        {hasDefrostMirror ? (
+          <CloudGroup title={defrostGroupTitle}>
+            {caps.frontDeforest ? (
+              <View className="flex-row items-center justify-between py-1.5">
+                <View className="flex-row items-center gap-1.5">
+                  <Text className="text-[12px] font-body text-on-surface">前挡除霜</Text>
+                  {defrostRead.pending ? (
+                    <Text
+                      className="text-[10px] font-label"
+                      style={{ color: palette['accent-ink'] }}>
+                      待确认
+                    </Text>
+                  ) : null}
+                </View>
+                <HardwareSwitch
+                  value={defrostOn}
+                  onChange={(next) => void runner.runId(`hvac.defrostFront.${next ? 'on' : 'off'}`)}
+                  accessibilityLabel="前挡除霜"
+                />
+              </View>
+            ) : null}
+            {caps.rearDeforest ? (
+              <View className="flex-row items-center justify-between py-1.5">
+                <View className="flex-row items-center gap-1.5">
+                  <Text className="text-[12px] font-body text-on-surface">后挡除霜</Text>
+                  {defrostRead.pending ? (
+                    <Text
+                      className="text-[10px] font-label"
+                      style={{ color: palette['accent-ink'] }}>
+                      待确认
+                    </Text>
+                  ) : null}
+                </View>
+                <HardwareSwitch
+                  value={defrostOn}
+                  onChange={(next) => void runner.runId(`hvac.defrostRear.${next ? 'on' : 'off'}`)}
+                  accessibilityLabel="后挡除霜"
+                />
+              </View>
+            ) : null}
+            {caps.frontDeforest && caps.rearDeforest ? (
+              <Text className="text-[10px] font-label text-on-surface-variant">
+                前后除霜共用状态回读，开启任一路均显示为开
+              </Text>
+            ) : null}
+            {caps.mirrorHeat ? (
+              <View className="flex-row items-center justify-between py-1.5">
+                <Text className="text-[12px] font-body text-on-surface">后视镜加热</Text>
+                <View className="flex-row gap-2 w-32">
+                  <ReceiptKeycap
+                    label="开"
+                    pending={stateOf('mirror.heatOn') === 'pending'}
+                    onPress={() => void runner.runId('mirror.heatOn')}
+                  />
+                  <ReceiptKeycap
+                    label="关"
+                    pending={stateOf('mirror.heatOff') === 'pending'}
+                    onPress={() => void runner.runId('mirror.heatOff')}
+                  />
+                </View>
+              </View>
+            ) : null}
+          </CloudGroup>
+        ) : null}
+
+        {hasSteering ? (
+          <CloudGroup title="方向盘加热">
+            <View className="flex-row items-center justify-between py-1.5">
+              <Text className="text-[12px] font-body text-on-surface">方向盘加热</Text>
+              <View className="flex-row gap-2 w-32">
+                <ReceiptKeycap
+                  label="开"
+                  pending={stateOf('steering.heatOn') === 'pending'}
+                  onPress={() => void runner.runId('steering.heatOn')}
+                />
+                <ReceiptKeycap
+                  label="关"
+                  pending={stateOf('steering.heatOff') === 'pending'}
+                  onPress={() => void runner.runId('steering.heatOff')}
+                />
+              </View>
+            </View>
+          </CloudGroup>
+        ) : null}
+
+        {hasSeat ? (
+          <CloudGroup title="座椅加热/通风">
+            {seatSpecs.map((spec) => {
+              const read = runner.pendingField(spec.field, spec.readback);
+              return (
+                <View key={spec.field} className="gap-1 py-1">
+                  <Text className="text-[11px] font-label text-on-surface">{spec.label}</Text>
+                  <SeatLevelCapsule
+                    testID={`seat-level-${spec.zone}-${spec.kind}`}
+                    value={(read.value ?? 0) as 0 | 1 | 2 | 3}
+                    pending={read.pending}
+                    onChange={(mode) =>
+                      void runner.run(seatCommand(spec.zone, spec.kind, mode, caps.seatZoneCmdType[spec.zone]))
+                    }
+                  />
+                </View>
+              );
+            })}
+          </CloudGroup>
+        ) : null}
+
+        {hasCloudSection ? (
+          <View className="gap-1 pt-1">
+            <Text className="text-[10px] font-label text-on-surface-variant">
+              理论兼容项未实车验证，异常可导出日志反馈
+            </Text>
+            {onShareLog ? (
+              <Pressable
+                onPress={onShareLog}
+                accessibilityRole="button"
+                accessibilityLabel="导出诊断日志"
+                className="self-start min-h-[44px] justify-center active:translate-y-[1px]">
+                <Text
+                  className="text-[12px] font-label underline"
+                  style={{ color: palette['accent-ink'] }}>
+                  导出诊断日志
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
       </ScrollView>
     </SheetShell>
+  );
+}
+
+function CloudGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <View className="border-t border-outline-variant pt-3 gap-1">
+      <View className="flex-row items-center gap-1.5">
+        <Text className="text-[10px] font-label text-on-surface-variant">{title}</Text>
+        <AppOnlyTag label="理论兼容" tone="neutral" />
+      </View>
+      {children}
+    </View>
+  );
+}
+
+function ReceiptKeycap({
+  label,
+  pending,
+  onPress,
+}: {
+  label: string;
+  pending: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Keycap
+      onPress={onPress}
+      disabled={pending}
+      accessibilityLabel={label}
+      className="flex-1 min-h-[44px] items-center justify-center rounded bg-surface-container-low"
+      radius={6}>
+      {pending ? (
+        <SpinnerIcon size={16} className="text-on-surface" />
+      ) : (
+        <Text className="text-[13px] font-label text-on-surface" numberOfLines={1}>
+          {label}
+        </Text>
+      )}
+    </Keycap>
   );
 }
 

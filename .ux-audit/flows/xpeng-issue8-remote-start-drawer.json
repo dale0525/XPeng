@@ -14,7 +14,7 @@
     { "name": "上滑到调试区1", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
     { "name": "上滑到调试区2", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
     { "name": "等待调试区", "action": "wait", "ms": 400 },
-    { "name": "切在线门禁放行(不发送)", "action": "click", "target": "debug-rs-online-on" },
+    { "name": "切在线门禁放行(不发送)", "action": "click", "target": "放行在线已同步" },
     { "name": "等待门禁", "action": "wait", "ms": 400 },
     { "name": "回到车控", "action": "click", "target": "车控" },
     { "name": "等待车控", "action": "wait", "ms": 700 },
@@ -25,12 +25,12 @@
     { "name": "打开车门与窗帘(底部署名行坐标)", "action": "click", "x": 500, "y": 2077 },
     { "name": "等待车门面板", "action": "wait", "ms": 1200 },
     { "name": "断言远程启动键帽可见", "action": "assert", "expect": { "visible": "body-remote-start-keycap" } },
-    { "name": "点按远程启动键帽(仅打开确认)", "action": "click", "target": "body-remote-start-keycap" },
+    { "name": "点按远程启动键帽(仅打开确认)", "action": "click", "target": "远程启动" },
     { "name": "等待确认抽屉弹出", "action": "wait", "ms": 1200 },
     { "name": "断言确认抽屉出现", "action": "assert", "expect": { "visible": "confirm-remote-start-submit" } },
     { "name": "断言取消按钮可见", "action": "assert", "expect": { "visible": "confirm-remote-start-cancel" } },
     { "name": "截图确认抽屉(禁止点确认启动)", "action": "assert", "expect": { "visible": "确认远程启动" }, "screenshot": "viewport" },
-    { "name": "点击取消安全关闭(不发令)", "action": "click", "target": "confirm-remote-start-cancel" },
+    { "name": "点击取消安全关闭(不发令)", "action": "click", "target": "取消" },
     { "name": "等待关闭", "action": "wait", "ms": 800 },
     { "name": "断言已回键帽(抽屉关闭)", "action": "assert", "expect": { "visible": "body-remote-start-keycap" } }
   ]

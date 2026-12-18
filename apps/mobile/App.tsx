@@ -17,6 +17,7 @@ import {
   publishConnectionState,
   publishVehicleSwitch,
   publishWidgetSnapshot,
+  consumeWidgetPendingConfirm,
 } from './src/core/widget-bridge';
 import { bleLink, effectiveBleEnabled, setBleKeyEnabled, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
@@ -36,7 +37,22 @@ import {
   StorageKey,
   writeSelectedVin,
 } from './src/core/native';
-import { buildDiagnosticHeader, diagLog, redactor, vehicleDiagnosticInput } from './src/core/diag';
+import {
+  buildDiagnosticHeader,
+  diagLog,
+  diagRemoteCapabilities,
+  diagStatusSchema,
+  diagVehicleFunctions,
+  redactor,
+  vehicleDiagnosticInput,
+} from './src/core/diag';
+import { cloudCapabilityLogLine, resolveCloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
+import {
+  getCachedRemoteCapabilities,
+  probeRemoteCapabilities,
+  shouldLogRemoteCapabilities,
+} from './src/core/remote-capabilities';
+import { DEBUG_VEHICLE_PRESETS, debugFunctionPreset } from './src/core/debug-seams';
 import {
   loadProximityPrefs,
   migrateLegacyProximityPrefs,
@@ -45,7 +61,7 @@ import {
   serializeSuppressionValue,
 } from './src/core/proximity-prefs';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
-import { DEBUG_TYPE_CODES, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { DEBUG_TYPE_CODES, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
 import {
   switchVehicleLogLine,
   vehicleListLogLine,
@@ -61,7 +77,7 @@ import {
   type WatchGatewayConnection,
 } from './src/core/watch-gateway';
 import { exitSummon } from './src/core/summon';
-import { DEFAULT_CUSTOM_COMMAND_IDS, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
+import { DEFAULT_CUSTOM_COMMAND_IDS, effectiveWidgetQuickCommands, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
 import { BottomNav, OfflineBanner, TopBar, type TabKey } from './src/ui/components';
 import { SpinnerIcon } from './src/ui/atoms';
 import { ControlScreen } from './src/ui/screens/Control';
@@ -76,6 +92,8 @@ import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
 import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
+import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
+import { setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
 import {
@@ -129,6 +147,37 @@ function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
 /** debug 下载模拟的默认总大小（28.6MB），与设计稿「18.4 / 28.6 MB」量级一致。 */
 const DEBUG_DOWNLOAD_TOTAL = Math.round(28.6 * 1024 * 1024);
 
+/**
+ * 状态字段目录的轻量签名（路径 + 类型），用于「schema 变化才重写 statusschema 行」。
+ *
+ * 只在 W4 的订阅回调里做去重；真正落盘内容的字段白名单/脱敏在 `statusSchemaLogLine`。
+ */
+function statusSchemaSignature(status: unknown): string {
+  const parts: string[] = [];
+  const walk = (value: unknown, path: string): void => {
+    if (value !== null && typeof value === 'object') {
+      if (Array.isArray(value)) {
+        parts.push(`${path}=array`);
+        return;
+      }
+      const keys = Object.keys(value as Record<string, unknown>).sort();
+      if (!keys.length) {
+        parts.push(`${path}=object`);
+        return;
+      }
+      for (const key of keys) walk((value as Record<string, unknown>)[key], path ? `${path}.${key}` : key);
+      return;
+    }
+    parts.push(`${path}=${value === null || value === undefined ? 'null' : typeof value}`);
+  };
+  if (status !== null && typeof status === 'object' && !Array.isArray(status)) {
+    for (const key of Object.keys(status as Record<string, unknown>).sort()) {
+      walk((status as Record<string, unknown>)[key], key);
+    }
+  }
+  return parts.join('|');
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
@@ -181,6 +230,8 @@ function Shell() {
   const [climateVisible, setClimateVisible] = useState(false);
   const [bodyVisible, setBodyVisible] = useState(false);
   const [bodySection, setBodySection] = useState<'doors' | 'security'>('doors');
+  /** 组件尾门一次性确认标记是否拉起主 App 的确认抽屉（W5 `TrunkConfirmSheet`）。 */
+  const [widgetTrunkConfirmVisible, setWidgetTrunkConfirmVisible] = useState(false);
   const [remoteViewVisible, setRemoteViewVisible] = useState(false);
   const [summonVisible, setSummonVisible] = useState(false);
   const [chargerVisible, setChargerVisible] = useState(false);
@@ -229,10 +280,44 @@ function Shell() {
    * 调试接缝的「模拟车型」覆盖值（StorageKey.debugVehicleTypeOverride）。
    *
    * 单独存一份 state 只为让设置页选中后即时重渲染。它只是「能力判定输入的候选」，
-   * 真正是否生效还要过派生处 `__DEV__ && debugSeams && DEBUG_TYPE_CODES.includes(...)`
-   * 三道门：debugSeams 关闭或 Release（__DEV__=false）时，即便存储里残留此值也完全无效。
+   * 真正是否生效还要过下方 `typeOverride` 的三道门（`__DEV__`、`debugSeams`、合法代号）：
+   * debugSeams 关闭或 Release（__DEV__=false）时，即便存储里残留此值也完全无效。
    */
   const [debugVehicleType, setDebugVehicleType] = useState('');
+  /**
+   * 「模拟车型」覆盖：只改「能力判定用的车型代号与 function 预设」，不伪造车控链路、
+   * 不发假帧、不 mock BLE。
+   *
+   * 生效必须同时满足三条件（缺一不可）：
+   *   1) __DEV__：RN 编译期常量，Release 折叠为 false，整段失效——否则用户在 Release 打开
+   *      debugSeams 把代号伪装成 DF，就能绕过本期所有门禁（直线召唤入口、
+   *      proximityAutoUnlockSupported、effectiveBleEnabled 等把能力判据当真实值用）；
+   *   2) debugSeams：调试总开关未打开时不生效，存储里残留的 debug.vehicleTypeCode 一律无效；
+   *   3) 覆盖值必须是 DEBUG_TYPE_CODES ∪ DEBUG_VEHICLE_PRESETS 里的合法代号之一，其它脏值当作无覆盖。
+   *
+   * 派生只在这里算一次：组件池 effect、界面 caps/trunkSupported 与各页的
+   * `capabilityTypeCodeOverride` 都读同一个变量，避免同一表达式抄两份后漂移（P3-10）。
+   */
+  const typeOverride =
+    __DEV__ && debugSeams &&
+    ((DEBUG_TYPE_CODES as readonly string[]).includes(debugVehicleType) ||
+      (DEBUG_VEHICLE_PRESETS as readonly string[]).includes(debugVehicleType))
+      ? debugVehicleType
+      : null;
+  /** 覆盖生效时按代号注入 function 位预设（P1-3），让非 P5 的「理论兼容」UI 也能演示。 */
+  const debugFunction = typeOverride ? debugFunctionPreset(typeOverride) : null;
+  // 仅当 typeOverride 非空时把车型代号与 function 位换成模拟预设；真实下发仍用真实 vehicle。
+  const capabilityVehicle =
+    vehicle && typeOverride && debugFunction
+      ? { ...vehicle, vehicleTypeCode: typeOverride, function: debugFunction }
+      : vehicle;
+  // 云端专属车控能力（按能力表动态渲染）：判据与 Settings 同源，仅用于 UI 过滤。
+  const caps = resolveCloudCapabilities({
+    vehicleTypeCode: capabilityVehicle?.vehicleTypeCode ?? '',
+    function: capabilityVehicle?.function,
+  });
+  const trunkSupported =
+    bleTrunkSupported(capabilityVehicle?.vehicleTypeCode ?? '') || caps.mqttTrunk;
   /**
    * 站位对照采样的当前状态（临时取证用，非功能路径）。
    *
@@ -373,7 +458,11 @@ function Shell() {
     }).catch(() => {});
     // 调试接缝总开关：冷启动读一次，默认隐藏（release 下未打开过就永不显示）。
     native.storageGet(StorageKey.debugSeams)
-      .then((saved) => setDebugSeams(saved === '1'))
+      .then((saved) => {
+        const on = saved === '1';
+        setDebugSeams(on);
+        setCommandRunnerDebugSeams(on);
+      })
       .catch(() => {});
     // 模拟车型覆盖值：冷启动读一次；是否真的生效由派生处的 __DEV__/debugSeams 门决定。
     native.storageGet(StorageKey.debugVehicleTypeOverride)
@@ -468,6 +557,21 @@ function Shell() {
   const vehicleLoadUid = useRef<number | null>(null);
   /** 账号下全部车辆的最新值（切车与诊断头需要在回调里读到，不能靠 state 闭包）。 */
   const vehiclesRef = useRef<Vehicle[]>([]);
+  /** 每个 vin 已写过 vehiclefunctions 体检行的去重集合（每 vin 每进程一次）。 */
+  const functionsLoggedVins = useRef<Set<string>>(new Set());
+  /** 每个 vin 已写过的 statusschema 字段目录签名（schema 变才重写）。 */
+  const statusSchemaSigRef = useRef<Record<string, string>>({});
+  /**
+   * 每个 vin 已写过的 remotecap 结果类型（`ok` / `error`）。
+   *
+   * `error` 不是终态：切车旁路探测超时写了 `result=error`，之后导出日志时补探成功
+   * 必须补写一条 `result=ok` 行（error→ok 视为变更）；`ok` 才是终态（P1-5）。
+   */
+  const remoteCapLoggedVins = useRef<Map<string, 'ok' | 'error'>>(new Map());
+  /** 每个 vin 已写过 cloudcap 车型能力概况行的去重集合（每 vin 每进程一次）。 */
+  const cloudCapLoggedVins = useRef<Set<string>>(new Set());
+  /** 上一次写入桌面组件的四项快捷池序列化值：内容没变就不重复写/重画（P3-10）。 */
+  const lastWidgetPoolRef = useRef<string | null>(null);
   /**
    * 切车代次（epoch）。
    *
@@ -488,6 +592,26 @@ function Shell() {
   /** 按账号写「当前选中车 vin」，键名带上 uid，切号不串数据。 */
   const persistSelectedVin = useCallback(async (uid: number, vin: string): Promise<void> => {
     await writeSelectedVin(uid, vin);
+  }, []);
+
+  /**
+   * 旁路只读采集官方远程能力键，并按 vin 写 `remotecap` 体检行。
+   *
+   * 去重按「已写结果类型」而非「是否写过」：`error` 非终态，后续成功（包括导出前
+   * `ensureRemoteCapabilities` 的补探）必须补写 `result=ok` 行。失败静默（probe 内部
+   * 已 catch），绝不阻断任何业务流程。
+   */
+  const probeAndLogRemoteCapabilities = useCallback(async (vin: string) => {
+    const result = await probeRemoteCapabilities((path, body) => sessionStore.call(path, body), vin);
+    if (shouldLogRemoteCapabilities(remoteCapLoggedVins.current, vin, result.result)) {
+      remoteCapLoggedVins.current.set(vin, result.result);
+      diagRemoteCapabilities(
+        result.result === 'ok'
+          ? { vin, result: 'ok', keys: result.keys }
+          : { vin, result: 'error', code: result.code },
+      );
+    }
+    return result;
   }, []);
 
   /**
@@ -618,7 +742,10 @@ function Shell() {
     } catch (error) {
       console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
     }
-  }, [persistSelectedVin]);
+
+    // 旁路只读采集官方远程能力键（不碰 MQTT/不作门禁），成功/失败都只写一行体检日志。
+    if (epoch === epochRef.current) void probeAndLogRemoteCapabilities(next.vin);
+  }, [persistSelectedVin, probeAndLogRemoteCapabilities]);
 
   const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
     if (demo?.isDemoActive()) return;
@@ -745,6 +872,25 @@ function Shell() {
     const unsubStatus = carLink.subscribeStatus((s) => {
       setStatus(s);
       setLatency(carLink.latencyMs);
+      // 体检快照（Spec §1.6）：每 vin 首次写 vehiclefunctions；statusschema 仅在字段目录变化时重写。
+      // 两者只在收到真实状态时写，且用 ref 去重，不受明细闸门影响。
+      const schemaVin = vehicleRef.current?.vin ?? null;
+      if (schemaVin) {
+        if (!functionsLoggedVins.current.has(schemaVin)) {
+          functionsLoggedVins.current.add(schemaVin);
+          const v = vehicleRef.current;
+          diagVehicleFunctions({
+            vin: schemaVin,
+            typeCode: v?.vehicleTypeCode ?? '',
+            functions: v?.function,
+          });
+        }
+        const signature = statusSchemaSignature(s);
+        if (statusSchemaSigRef.current[schemaVin] !== signature) {
+          statusSchemaSigRef.current[schemaVin] = signature;
+          diagStatusSchema({ vin: schemaVin, status: s });
+        }
+      }
       // 远程启动授权窗口：车端遥测 remote_start_status 驱动开启/提前结束。
       // 仅当该车 hydrate 已完成（hydratedVinRef === 当前 vin）才喂给 syncTelemetry，
       // 避免 hydrate 之前到来的首帧遥测把持久化里尚未恢复的窗口误清/误触发。
@@ -853,6 +999,66 @@ function Shell() {
     return () => sub.remove();
   }, [retryVehicleLoad, applyRemoteStartEffect]);
 
+  /**
+   * 启动/切车/保存快捷指令时，把「按本车能力过滤并补齐为 4 项」的结果写入桌面组件读的
+   * `widget.quickCommands`，随后重画组件（先 storageSet 后 refresh，避免组件先读到旧键位）。
+   *
+   * 序列化结果与上次相同则跳过：`saveQuickCommands` 已把配置键与组件池合并成一次写入，
+   * 这里不再跟着 `setQuickCommands` 重画第二次（P3-10）。
+   */
+  useEffect(() => {
+    if (!vehicle) return;
+    const widgetIds = effectiveWidgetQuickCommands(quickCommands, caps, trunkSupported);
+    const serialized = JSON.stringify(widgetIds);
+    if (lastWidgetPoolRef.current === serialized) return;
+    lastWidgetPoolRef.current = serialized;
+    void native
+      .storageSet(StorageKey.widgetQuickCommands, serialized)
+      .then(() => native.refreshWidgets())
+      .catch(() => {});
+  }, [vehicle, quickCommands, typeOverride]);
+
+  /**
+   * 车型能力概况（`cloudcap` 行）：切车 / 覆盖车型变化时按 vin 写一条（每 vin 每进程一次）。
+   * 与界面渲染用的是同一份 `caps`（含 Debug Seam 覆盖），排查「为何这辆车没显示某按钮」
+   * 时能直接对上 `src=` 来源（override / function / table / default）。
+   */
+  useEffect(() => {
+    if (!vehicle) return;
+    if (cloudCapLoggedVins.current.has(vehicle.vin)) return;
+    cloudCapLoggedVins.current.add(vehicle.vin);
+    diagLog(cloudCapabilityLogLine(capabilityVehicle?.vehicleTypeCode ?? vehicle.vehicleTypeCode, caps));
+  }, [vehicle, typeOverride]);
+
+  /**
+   * 组件尾门二次确认：启动与回前台时读一次性标记 `widget.pendingConfirm`，非空则拉起
+   * 主 App 的 TrunkConfirmSheet；取消/关闭时清空标记（取消不发令）。
+   *
+   * 未登录 / 车辆尚未加载时只消费标记（一次性）不置可见：否则登录成功、车辆加载完成后
+   * 会突然弹出一个陈旧的尾门确认抽屉（P3-9）。
+   */
+  useEffect(() => {
+    const check = (): void => {
+      void consumeWidgetPendingConfirm()
+        .then((pending) => {
+          if (!pending) return;
+          if (!vehicleRef.current) return;
+          setWidgetTrunkConfirmVisible(true);
+        })
+        .catch(() => {});
+    };
+    check();
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') check();
+    });
+    return () => sub.remove();
+  }, []);
+
+  const closeWidgetTrunkConfirm = useCallback(() => {
+    setWidgetTrunkConfirmVisible(false);
+    void native.storageSet(StorageKey.widgetPendingConfirm, '').catch(() => {});
+  }, []);
+
   const toggleProximity = (enabled: boolean) => {
     // 手动操作必须落盘：排查「功能为什么会关着」时，只有记录能证明是谁在什么时候关的。
     void bleLink.logUserAction(`toggle proximity=${enabled} vin=${redactor.hash(vehicleRef.current?.vin)}`);
@@ -932,11 +1138,17 @@ function Shell() {
     return `已在 ${places} 个地点附近停用。`;
   })();
 
-  const saveQuickCommands = (ids: CustomCommandId[]) => {    setQuickCommands(ids);
+  const saveQuickCommands = (ids: CustomCommandId[]) => {
+    setQuickCommands(ids);
     setSheetVisible(false);
-    // 必须先写完再重画：两条都是异步原生命令，并发发出去时重画可能先到，组件读到的
-    // 还是旧键位（表现：改完键位桌面没变，要再点一次才生效）。
-    void native.storageSet(StorageKey.quickCommands, JSON.stringify(ids))
+    // 合并写入（P3-10）：配置键 `ui.quickCommands` 与组件四项池 `ui.widgetQuickCommands`
+    // 一次写完再重画，避免「保存写一次 + effect 再写一次」的双重 refresh。
+    const widgetIds = effectiveWidgetQuickCommands(ids, caps, trunkSupported);
+    const serialized = JSON.stringify(widgetIds);
+    lastWidgetPoolRef.current = serialized;
+    void native
+      .storageSet(StorageKey.quickCommands, JSON.stringify(ids))
+      .then(() => native.storageSet(StorageKey.widgetQuickCommands, serialized))
       .then(() => native.refreshWidgets())
       .catch(() => {});
   };
@@ -972,10 +1184,19 @@ function Shell() {
     [],
   );
 
+  /** 导出/分享前确保当前车有一条 remotecap：无缓存才采集，最多等待约 1200ms，失败不阻断。 */
+  const ensureRemoteCapabilities = useCallback(async (): Promise<void> => {
+    const vin = vehicleRef.current?.vin;
+    if (!vin) return;
+    if (getCachedRemoteCapabilities(vin)) return;
+    await probeAndLogRemoteCapabilities(vin).catch(() => {});
+  }, [probeAndLogRemoteCapabilities]);
+
   const shareDiagnostics = useCallback(async (): Promise<void> => {
     if (logBusy) return;
     setLogBusy(true);
     try {
+      await ensureRemoteCapabilities();
       await shareLog(diagnosticHeaderText());
       setNotice('已打开系统分享面板，可直接发到微信 / 浏览器 / GitHub');
     } catch (e) {
@@ -984,12 +1205,13 @@ function Shell() {
       setLogBusy(false);
       void refreshLogSize();
     }
-  }, [diagnosticHeaderText, logBusy, refreshLogSize]);
+  }, [diagnosticHeaderText, ensureRemoteCapabilities, logBusy, refreshLogSize]);
 
   const saveDiagnostics = useCallback(async (): Promise<void> => {
     if (logBusy) return;
     setLogBusy(true);
     try {
+      await ensureRemoteCapabilities();
       const where = await exportLog(diagnosticHeaderText());
       setNotice(`已保存：${where}`);
     } catch (e) {
@@ -998,7 +1220,7 @@ function Shell() {
       setLogBusy(false);
       void refreshLogSize();
     }
-  }, [diagnosticHeaderText, logBusy, refreshLogSize]);
+  }, [diagnosticHeaderText, ensureRemoteCapabilities, logBusy, refreshLogSize]);
 
   const clearDiagnostics = useCallback(async (): Promise<void> => {
     if (logBusy) return;
@@ -1110,6 +1332,7 @@ function Shell() {
   const toggleDebugSeams = useCallback(() => {
     const next = !debugSeams;
     setDebugSeams(next);
+    setCommandRunnerDebugSeams(next);
     if (next) {
       native.storageSet(StorageKey.debugSeams, '1').catch(() => {});
     } else {
@@ -1206,24 +1429,6 @@ function Shell() {
   // 单车账号：完全不出现切车控件（`onPressVehicle` 传 null）。
   const switchable = vehicles.length > 1;
 
-  /**
-   * 「模拟车型」覆盖：只改「能力判定用的车型代号」，不伪造车控链路、不发假帧、不 mock BLE。
-   *
-   * 生效必须同时满足三条件（缺一不可）：
-   *   1) __DEV__：RN 编译期常量，Release 折叠为 false，整段失效——否则用户在 Release 打开
-   *      debugSeams 把代号伪装成 DF，就能绕过本期所有门禁（直线召唤入口、
-   *      proximityAutoUnlockSupported、effectiveBleEnabled 等把能力判据当真实值用）；
-   *   2) debugSeams：调试总开关未打开时不生效，存储里残留的 debug.vehicleTypeCode 一律无效；
-   *   3) 覆盖值必须是 DEBUG_TYPE_CODES 里的 5 个合法代号之一，其它脏值当作无覆盖。
-   */
-  const typeOverride =
-    __DEV__ && debugSeams && (DEBUG_TYPE_CODES as readonly string[]).includes(debugVehicleType)
-      ? debugVehicleType
-      : null;
-  // 仅当 typeOverride 非空时把车型代号换成模拟值；否则原样返回真实 vehicle。
-  const capabilityVehicle =
-    vehicle && typeOverride ? { ...vehicle, vehicleTypeCode: typeOverride } : vehicle;
-
   return (
     <View style={[themed, { flex: 1, paddingTop: insets.top }]} className="bg-background">
       <StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
@@ -1266,6 +1471,7 @@ function Shell() {
           <ControlScreen
             vehicle={vehicle}
             capabilityTypeCodeOverride={typeOverride}
+            caps={caps}
             status={status}
             bleKeyEnabled={bleKeyEnabled}
             bleContextReady={materialsReady}
@@ -1303,7 +1509,13 @@ function Shell() {
             remoteFeedback={remoteFeedback}
           />
         ) : tab === 'status' ? (
-          <StatusScreen status={status} bottomInset={52 + insets.bottom + 12} />
+          <StatusScreen
+            vehicle={vehicle}
+            capabilityTypeCodeOverride={typeOverride}
+            caps={caps}
+            status={status}
+            bottomInset={52 + insets.bottom + 12}
+          />
         ) : (
           <SettingsScreen
             bottomInset={52 + insets.bottom + 12}
@@ -1381,6 +1593,8 @@ function Shell() {
       <CustomCommandSheet
         visible={sheetVisible}
         selected={quickCommands}
+        caps={caps}
+        trunkSupported={trunkSupported}
         onCancel={() => setSheetVisible(false)}
         onSave={saveQuickCommands}
       />
@@ -1399,12 +1613,16 @@ function Shell() {
             onClose={() => setClimateVisible(false)}
             vehicle={vehicle}
             status={status}
+            capabilityTypeCodeOverride={typeOverride}
+            caps={caps}
+            onShareLog={shareDiagnostics}
           />
           <BodySecuritySheet
             visible={bodyVisible}
             onClose={() => setBodyVisible(false)}
             vehicle={vehicle}
             capabilityTypeCodeOverride={typeOverride}
+            caps={caps}
             status={status}
             bleKeyEnabled={bleKeyEnabled}
             bleContextReady={materialsReady}
@@ -1414,6 +1632,12 @@ function Shell() {
             remoteStartReason={remoteStartReason}
             onRemoteStartPress={onRemoteStartPress}
             remoteFeedback={remoteFeedback}
+          />
+          <TrunkConfirmSheet
+            visible={widgetTrunkConfirmVisible}
+            vehicle={vehicle}
+            status={status}
+            onClose={closeWidgetTrunkConfirm}
           />
         </>
       ) : null}

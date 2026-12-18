@@ -15,6 +15,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   blePrepareLogLine,
+  cloudAckLogLine,
+  cloudCommandLogLine,
+  cloudDiffLogLine,
+  cloudRejectLogLine,
   createRedactor,
   createSessionSalt,
   DIAGNOSTIC_PRIVACY_NOTE,
@@ -22,8 +26,11 @@ import {
   downlinkLogLine,
   fieldShape,
   fieldShapes,
+  remoteCapabilitiesLogLine,
   shortHash,
+  statusSchemaLogLine,
   switchVehicleLogLine,
+  vehicleFunctionsLogLine,
   vehicleListLogLine,
 } from '../packages/protocol/src/diagnostic-log.ts';
 import {
@@ -561,4 +568,304 @@ test('material positive lines survive untouched (gatt uuid / auth stage)', () =>
   assert.equal(diagRedactor.text(gatt), gatt);
   const auth = 'auth stage=hmac ok=true raw=0x1 authState=1 failedReason=0';
   assert.equal(diagRedactor.text(auth), auth);
+});
+
+// ---- Issue #11 W3：JSON 引号坐标脱敏、新增敏感键、云控行与体检快照行 -----------------
+
+test('coordinates in JSON-quoted forms are masked for both keys and values', () => {
+  const redactor = createRedactor('salt-a');
+  const cases: Array<[string, string[]]> = [
+    ['{"latitude":31.23,"longitude":113.12}', ['31.23', '113.12']],
+    ['"lat": 22.5', ['22.5']],
+    ['{"lng": -2.5, "lon": 114}', ['-2.5', '114']],
+    ['{"lat":"22.543096","longitude":"114.057865"}', ['22.543096', '114.057865']],
+    ['latitude=31.2304 longitude=-113.1234', ['31.2304', '-113.1234']],
+  ];
+  for (const [input, values] of cases) {
+    const out = redactor.text(input);
+    for (const value of values) {
+      assert.ok(!out.includes(value), `${input} → ${out} 仍含坐标「${value}」`);
+    }
+    assert.match(out, /\*\*\*/);
+  }
+  const json = redactor.text('{"latitude":31.23,"longitude":113.12}');
+  assert.match(json, /latitude=\*\*\*/);
+  assert.match(json, /longitude=\*\*\*/);
+});
+
+test('newly added sensitive keys are redacted in key=value and JSON quoted forms', () => {
+  const redactor = createRedactor('salt-a');
+  const pairs: Array<[string, string]> = [
+    ['nickName', '车主小明'],
+    ['userName', '张三'],
+    ['clientId', 'client-9f8e7d6c'],
+    ['deviceId', 'device-11223344'],
+    ['mac', 'AA:BB:CC:DD:EE:FF'],
+    ['authDataList', 'AUTH_LIST_BASE64_VALUE'],
+  ];
+  for (const [key, value] of pairs) {
+    for (const input of [`${key}=${value}`, `{"${key}":"${value}"}`]) {
+      const out = redactor.text(input);
+      assert.ok(!out.includes(value), `${input} → ${out} 仍含原文`);
+      assert.match(out, /\*\*\*|[0-9a-f]{8}/);
+    }
+  }
+  assert.ok(!redactor.text('nickname=小明').includes('小明'));
+  assert.ok(!redactor.text('{"username":"李四"}').includes('李四'));
+});
+
+test('cloudcmd line carries structured command metadata and hashes msgId', () => {
+  const redactor = createRedactor('salt-a');
+  const line = cloudCommandLogLine(redactor, {
+    capability: 'defrostFront',
+    commandId: 'hvac.defrostFront',
+    serviceType: 3,
+    cmdType: 4,
+    cmdValue: 1,
+    mode: 2,
+    zone: 0,
+    source: 'cloud',
+    msgId: '0xabc123',
+  });
+  assert.match(
+    line,
+    /^cloudcmd cap=defrostFront cmd=hvac\.defrostFront st=3 ct=4 cv=1 mode=2 zone=0 src=cloud ref=[0-9a-f]{8}$/,
+  );
+  assert.ok(!line.includes('0xabc123'));
+  const minimal = cloudCommandLogLine(redactor, {
+    capability: 'trunk',
+    commandId: 'trunk.open',
+    serviceType: 9,
+    source: 'ble',
+  });
+  assert.equal(minimal, 'cloudcmd cap=trunk cmd=trunk.open st=9 ct=- cv=- mode=- zone=- src=ble ref=-');
+});
+
+test('cloudack line reports code, ok flag and elapsed time with - placeholders', () => {
+  const redactor = createRedactor('salt-a');
+  const line = cloudAckLogLine(redactor, {
+    capability: 'seat',
+    commandId: 'seat.driver.heat',
+    msgId: 'm-1',
+    code: 200,
+    ok: true,
+    elapsedMs: 1234,
+  });
+  assert.match(
+    line,
+    /^cloudack cap=seat cmd=seat\.driver\.heat ref=[0-9a-f]{8} code=200 ok=1 elapsedMs=1234$/,
+  );
+  const failed = cloudAckLogLine(redactor, {
+    capability: 'seat',
+    commandId: 'seat.driver.heat',
+    ok: false,
+    elapsedMs: 50,
+  });
+  assert.equal(
+    failed,
+    'cloudack cap=seat cmd=seat.driver.heat ref=- code=- ok=0 elapsedMs=50',
+  );
+});
+
+test('cloudreject line redacts and truncates the reason to 80 chars', () => {
+  const redactor = createRedactor('salt-a');
+  const long = '车端拒绝：' + '前置条件不满足'.repeat(20);
+  const line = cloudRejectLogLine(redactor, {
+    capability: 'seat',
+    commandId: 'seat.driver.heat',
+    code: 500,
+    message: long,
+  });
+  assert.match(line, /^cloudreject cap=seat cmd=seat\.driver\.heat code=500 reason=/);
+  const reason = line.slice(line.indexOf('reason=') + 'reason='.length);
+  assert.ok(reason.length <= 80, `reason 超长：${reason.length}`);
+  const leaked = cloudRejectLogLine(redactor, {
+    capability: 'seat',
+    commandId: 'seat.driver.heat',
+    code: 500,
+    message: `token=${ACCESS_TOKEN} mobile=${MOBILE} lat=${LAT}`,
+  });
+  assert.ok(!leaked.includes(ACCESS_TOKEN));
+  assert.ok(!leaked.includes(MOBILE));
+  assert.ok(!leaked.includes(String(LAT)));
+  assert.match(leaked, /reason=token=\*\*\* mobile=\*\*\* lat=\*\*\*/);
+  assert.match(
+    cloudRejectLogLine(redactor, { capability: 'x', commandId: 'y', code: 1, message: '   ' }),
+    /reason=-$/,
+  );
+});
+
+test('clouddiff line allows whitelisted observable fields and drops sensitive ones', () => {
+  const redactor = createRedactor('salt-a');
+  const ok = cloudDiffLogLine(redactor, {
+    capability: 'seat',
+    commandId: 'seat.driver.heat',
+    field: 'instant.seat.driver_seat_heat',
+    expect: 2,
+    read: 1,
+    elapsedSec: 30,
+  });
+  assert.equal(
+    ok,
+    'clouddiff cap=seat cmd=seat.driver.heat field=instant.seat.driver_seat_heat expect=2 read=1 elapsedSec=30',
+  );
+  const hvac = cloudDiffLogLine(redactor, {
+    capability: 'hvac',
+    commandId: 'hvac.defrostFront',
+    field: 'instant.hvac.hvac_defrost',
+    expect: 1,
+    read: 0,
+    elapsedSec: 55,
+  });
+  assert.match(hvac, /field=instant\.hvac\.hvac_defrost expect=1 read=0 elapsedSec=55$/);
+  for (const field of [
+    'interval.drive.latitude',
+    'instant.hvac.hvac_inner_temp',
+    'ownerInfo.nickName',
+    'instant.hvac.token',
+    'evil field',
+  ]) {
+    const line = cloudDiffLogLine(redactor, {
+      capability: 'seat',
+      commandId: 'seat.driver.heat',
+      field,
+      expect: 2,
+      read: 1,
+      elapsedSec: 30,
+    });
+    assert.equal(line, 'clouddiff cap=seat cmd=seat.driver.heat field=redacted', `${field} → ${line}`);
+  }
+});
+
+test('vehiclefunctions line sorts keys, hashes vin and masks sensitive keys', () => {
+  const redactor = createRedactor('salt-a');
+  const line = vehicleFunctionsLogLine(redactor, {
+    vin: VIN_A,
+    typeCode: 'DF',
+    functions: { remoteAc: true, findCar: false, WHEEL_HEAT: true },
+  });
+  assert.ok(
+    line.startsWith(`vehiclefunctions vin=${redactor.hash(VIN_A)} type=DF total=3 :: `),
+    line,
+  );
+  assert.ok(line.endsWith('WHEEL_HEAT=1 findCar=0 remoteAc=1'), line);
+  assert.ok(!line.includes(VIN_A));
+  const empty = vehicleFunctionsLogLine(redactor, { vin: VIN_A, typeCode: 'DF' });
+  assert.equal(empty, `vehiclefunctions vin=${redactor.hash(VIN_A)} type=DF total=0 ::`);
+  assert.equal(
+    vehicleFunctionsLogLine(redactor, { vin: VIN_A, typeCode: 'DF', functions: {} }),
+    `vehiclefunctions vin=${redactor.hash(VIN_A)} type=DF total=0 ::`,
+  );
+  const sensitive = vehicleFunctionsLogLine(redactor, {
+    vin: VIN_A,
+    typeCode: 'DF',
+    functions: { token: true, findCar: true } as unknown as Record<string, boolean>,
+  });
+  assert.ok(sensitive.endsWith('findCar=1 token=***'), sensitive);
+});
+
+test('statusschema line writes only types except whitelisted capability paths', () => {
+  const redactor = createRedactor('salt-a');
+  const status = {
+    instant: {
+      hvac: {
+        hvac_temp: 25.5,
+        hvac_on: true,
+        hvac_inner_temp: 41.2,
+        steering_wheel_heat: 1,
+      },
+      seat: { driver_seat_heat: 2, driver_seat_ventilation: 0 },
+      door: { trunk_ajar_st: 1 },
+      charge: { charge_status: 3 },
+      vin: 'RAW_VIN_SHOULD_NOT_APPEAR',
+    },
+    interval: {
+      charge: { charge_remain_time: 120 },
+      drive: { latitude: 22.543096, longitude: 114.057865, angle: 180, mileage: 12345.6 },
+    },
+    ownerInfo: { nickName: '车主小明', mobile: '13812345678' },
+  };
+  const line = statusSchemaLogLine(redactor, { vin: VIN_A, status });
+  assert.ok(
+    line.startsWith(`statusschema vin=${redactor.hash(VIN_A)} fields=16 :: `),
+    line,
+  );
+  assert.ok(line.includes('instant.hvac.hvac_temp=25.5'));
+  assert.ok(line.includes('instant.hvac.hvac_on=true'));
+  assert.ok(line.includes('instant.hvac.hvac_inner_temp=number'), 'inner_temp 只写类型');
+  assert.ok(line.includes('instant.seat.driver_seat_heat=2'));
+  assert.ok(line.includes('instant.seat.driver_seat_ventilation=0'));
+  assert.ok(line.includes('instant.door.trunk_ajar_st=1'));
+  assert.ok(line.includes('instant.charge.charge_status=3'));
+  assert.ok(line.includes('interval.charge.charge_remain_time=120'));
+  assert.ok(line.includes('interval.drive.latitude=number'));
+  assert.ok(line.includes('interval.drive.longitude=number'));
+  assert.ok(line.includes('interval.drive.angle=number'));
+  assert.ok(line.includes('interval.drive.mileage=number'));
+  assert.ok(line.includes('instant.vin=string'), '敏感路径只写类型');
+  assert.ok(!line.includes('RAW_VIN_SHOULD_NOT_APPEAR'));
+  assert.ok(!line.includes('41.2'));
+  assert.ok(!line.includes('22.543096'));
+  assert.ok(!line.includes('114.057865'));
+  assert.ok(!line.includes('12345.6'));
+  assert.ok(!line.includes('车主小明'));
+  assert.ok(!line.includes('13812345678'));
+});
+
+test('snapshot lines never leak raw VIN, plate, mobile, name, token or coordinates', () => {
+  const redactor = createRedactor('salt-a');
+  const secrets = [VIN_A, PLATE, MOBILE, '车主小明', ACCESS_TOKEN, String(LAT), String(LON), '13800001111'];
+  const status = {
+    instant: {
+      hvac: { hvac_temp: 23.5, hvac_inner_temp: LAT },
+      seat: { driver_seat_heat: 1 },
+    },
+    interval: { drive: { latitude: LAT, longitude: LON } },
+    ownerInfo: { nickName: '车主小明', mobile: MOBILE, plateNo: PLATE, token: ACCESS_TOKEN, vin: VIN_A },
+  };
+  const schema = statusSchemaLogLine(redactor, { vin: VIN_A, status });
+  const functions = vehicleFunctionsLogLine(redactor, {
+    vin: VIN_A,
+    typeCode: 'DF',
+    functions: { findCar: true, token: true } as unknown as Record<string, boolean>,
+  });
+  const remote = remoteCapabilitiesLogLine(redactor, {
+    vin: VIN_A,
+    result: 'ok',
+    keys: ['WHEEL_HEAT', 'bad key', 'lower', 'FRONT_MIRROR_HEAT'],
+  });
+  for (const line of [schema, functions, remote]) {
+    for (const secret of secrets) {
+      assert.ok(!line.includes(secret), `泄漏「${secret}」：${line}`);
+    }
+  }
+  assert.match(remote, new RegExp(`^remotecap vin=${redactor.hash(VIN_A)} `));
+  assert.match(remote, /result=ok count=2 keys=FRONT_MIRROR_HEAT,WHEEL_HEAT$/);
+  const error = remoteCapabilitiesLogLine(redactor, { vin: VIN_A, result: 'error', code: 502 });
+  assert.equal(error, `remotecap vin=${redactor.hash(VIN_A)} result=error code=502`);
+  const errorNoCode = remoteCapabilitiesLogLine(redactor, { vin: VIN_A, result: 'error' });
+  assert.equal(errorNoCode, `remotecap vin=${redactor.hash(VIN_A)} result=error code=-`);
+});
+
+test('already-hashed vin/mac shapes and vin=- pass through text() unchanged', () => {
+  const redactor = createRedactor('salt-a');
+  const stable = [
+    'vin:abcd1234',
+    'vin=abcd1234',
+    'vin=-',
+    'vin=***',
+    'mac:abcd1234',
+    'mac=abcd1234',
+    '{"vin":"abcd1234"}',
+    '{"mac":"abcd1234"}',
+  ];
+  for (const input of stable) {
+    assert.equal(redactor.text(input), input, `${input} 被二次处理`);
+  }
+  // 真实 VIN / MAC 首次进 text() 仍然脱敏，且再跑一遍保持稳定（幂等）。
+  const first = redactor.text(`vin=${VIN_A} mac=${MAC}`);
+  assert.match(first, /vin:[0-9a-f]{8}/);
+  assert.match(first, /mac:[0-9a-f]{8}/);
+  assert.equal(redactor.text(first), first, '已哈希输出再处理必须幂等');
+  assert.ok(!first.includes(VIN_A) && !first.includes(MAC));
 });

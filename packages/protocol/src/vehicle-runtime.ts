@@ -15,6 +15,7 @@
  * Node 单测直接断言——`car.ts` 依赖 react-native，在测试里根本加载不了。
  */
 import type { VehicleStatus } from './vehicles.ts';
+import { createPendingState, type PendingState } from './pending-command.ts';
 
 export interface VehicleRuntime {
   /** 连接/切车代次；每次 begin / 切车 / 断开都递增。 */
@@ -32,6 +33,8 @@ export interface VehicleRuntime {
   statusQueryAt: number | null;
   /** 最近一次读状态的往返耗时（ms）。 */
   rtt: number | null;
+  /** 云端指令防闪回/状态确认状态机；切车与断连时清空。 */
+  pending: PendingState;
 }
 
 export function createVehicleRuntime(): VehicleRuntime {
@@ -44,6 +47,7 @@ export function createVehicleRuntime(): VehicleRuntime {
     ignorePushesUntil: 0,
     statusQueryAt: null,
     rtt: null,
+    pending: createPendingState(),
   };
 }
 
@@ -61,7 +65,8 @@ export function isStale(runtime: VehicleRuntime, generation: number): boolean {
 /**
  * 切车清理：把全部按车状态清零，并递增代次作废旧回调。
  *
- * 不清 `pending`（在途请求的回调在 `car.ts` 里，需要逐个结束而不是丢弃）；
+ * 不清 `car.ts` 里的在途请求回调（需要逐个结束而不是丢弃）；
+ * `pending` 状态机随车清空。
  * 这里返回新代次，调用方用它给后续异步操作打令牌。
  */
 export function resetForSwitch(runtime: VehicleRuntime, nextVin: string, nextUid: string): number {
@@ -72,6 +77,7 @@ export function resetForSwitch(runtime: VehicleRuntime, nextVin: string, nextUid
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
   runtime.rtt = null;
+  runtime.pending = createPendingState();
   return beginGeneration(runtime);
 }
 
@@ -84,5 +90,6 @@ export function resetForDisconnect(runtime: VehicleRuntime): number {
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
   runtime.rtt = null;
+  runtime.pending = createPendingState();
   return beginGeneration(runtime);
 }

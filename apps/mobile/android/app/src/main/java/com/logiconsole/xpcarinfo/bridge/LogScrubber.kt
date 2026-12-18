@@ -94,6 +94,8 @@ object LogScrubber {
         "uid", "xp-uid", "userId", "user_id", "mobile", "phone",
         "plateNo", "plate_no", "keyMac", "bleMac", "xpSign", "xp-sign",
         "signature", "ticket", "camera_live_url",
+        "nickName", "nickname", "userName", "username",
+        "clientId", "deviceId", "mac", "authDataList",
     )
 
     /**
@@ -105,6 +107,9 @@ object LogScrubber {
      */
     private val SHAPE_VALUE =
         """(?:string\(\d+\)|array\(\d+\)|object\(\d+\)|number|boolean|null|undefined|function)"""
+
+    /** 已经脱敏过的稳定形态：8 位 hex 哈希、`-` 占位或 `***` 掩码，导出时不得二次哈希。 */
+    private val ALREADY_SCRUBBED = Regex("""(?:[0-9a-f]{8}|-|\*\*\*)""", IGNORE_CASE)
 
     private val SENSITIVE = Regex(
         """(?<![\w-])(?:""" + SENSITIVE_KEYS.joinToString("|") { Regex.escape(it) } +
@@ -121,7 +126,18 @@ object LogScrubber {
         """([京津冀晋蒙辽吉黑沪苏浙皖闽赣鲁豫鄂湘粤桂琼渝川贵云藏陕甘青宁新])\s?([A-Z][·\- ]?[A-Z0-9]{4,6}[A-Z0-9挂学警港澳]?)""",
         IGNORE_CASE,
     )
-    private val COORD = Regex("""\b(lat|latitude|lon|lng|longitude)\s*[:=]\s*-?\d+(?:\.\d+)?""", IGNORE_CASE)
+    private val COORD = Regex(
+        """\b(lat|latitude|lon|lng|longitude)["']?\s*[:=]\s*["']?-?\d+(?:\.\d+)?["']?""",
+        IGNORE_CASE,
+    )
+
+    // `vin` 键值显式哈希：原文/截断值必须 hash；已是 8 位 hex、`-` 或 `***` 的
+    // 值来自 JS 侧已脱敏日志，原样放行以避免导出时二次哈希、保持哈希一致。
+    // 形状声明（`vin:string(17)`）放行，与 SENSITIVE 口径一致。
+    private val VIN_KEY = Regex(
+        """(?<![\w-])vin["']?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s]|$))["']?([^"'\s,;&}]+)["']?""",
+        IGNORE_CASE,
+    )
 
     /** 单行脱敏。顺序有意义：先擦材料段（XPBKTH / KI-ED-SN），再擦整段（Cookie / Bearer /
      *  JWT / 键值），最后擦标识形状（帧 / VIN / MAC / 手机号 / 车牌 / 坐标）。 */
@@ -140,7 +156,22 @@ object LogScrubber {
             val text = match.value
             val sep = text.indexOfFirst { it == ':' || it == '=' }
             val name = (if (sep >= 0) text.substring(0, sep) else text).trimEnd('"', ' ')
-            "$name=***"
+            val value = match.groupValues[1].trim('"', '\'')
+            val isVinOrMac = name.equals("vin", ignoreCase = true) ||
+                name.equals("mac", ignoreCase = true)
+            // 仅 vin/mac 键的已脱敏值（8 位 hex / `-` / `***`）原样放行；其它敏感键
+            // 即使是 8 位 hex（如 verifyCode）也必须擦成 ***。
+            if (isVinOrMac && ALREADY_SCRUBBED.matches(value)) {
+                match.value
+            } else if (name.equals("mac", ignoreCase = true) && MAC.matches(value)) {
+                "mac:${macHash(value)}"
+            } else {
+                "$name=***"
+            }
+        }
+        out = VIN_KEY.replace(out) { match ->
+            val value = match.groupValues[1]
+            if (ALREADY_SCRUBBED.matches(value)) match.value else "vin:${vinHash(value)}"
         }
         out = FRAME.replace(out) { "${it.groupValues[1]} ${it.groupValues[2]}B $REDACTED" }
         out = VIN.replace(out) { "vin:${hash(it.value)}" }

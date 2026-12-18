@@ -14,9 +14,9 @@
     { "name": "上滑到调试区1", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
     { "name": "上滑到调试区2", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
     { "name": "等待调试区", "action": "wait", "ms": 400 },
-    { "name": "清空模拟(初始复位)", "action": "click", "target": "debug-rs-clear" },
+    { "name": "清空模拟(初始复位)", "action": "click", "target": "清空模拟" },
     { "name": "等待", "action": "wait", "ms": 300 },
-    { "name": "注入临期25s", "action": "click", "target": "debug-rs-start-25" },
+    { "name": "注入临期25s", "action": "click", "target": "模拟临期 25s" },
     { "name": "回到车控", "action": "click", "target": "车控" },
     { "name": "等待横幅渲染", "action": "wait", "ms": 600 },
     { "name": "截图临期警示横幅", "action": "wait", "ms": 250, "screenshot": "viewport" }

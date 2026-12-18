@@ -24,3 +24,4 @@ export * from './ble-v2-material.ts';
 export * from './ble-v2-reply.ts';
 export * from './ble-v2-routing.ts';
 export * from './ble-v2-verify.ts';
+export * from './cloud-capability.ts';

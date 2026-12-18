@@ -150,6 +150,7 @@ const SENSITIVE_KEYS = [
   'password',
   'passwd',
   'authorization',
+  'authDataList',
   'authData',
   'auth_data',
   'verifyCode',
@@ -157,6 +158,12 @@ const SENSITIVE_KEYS = [
   'privateKey',
   'clientKey',
   'clientCert',
+  'nickName',
+  'nickname',
+  'userName',
+  'username',
+  'clientId',
+  'deviceId',
   // 多车诊断最常被顺手拼进来的标识：uid / 收件人 / 车牌 / 车钥匙 MAC / 签名 / 票 / 直播地址。
   'uid',
   'xp-uid',
@@ -168,6 +175,7 @@ const SENSITIVE_KEYS = [
   'plate_no',
   'keyMac',
   'bleMac',
+  'mac',
   'xpSign',
   'xp-sign',
   'signature',
@@ -181,6 +189,18 @@ function escapeRegExp(text: string): string {
 }
 
 const SENSITIVE_KEY_PATTERN = new RegExp(SENSITIVE_KEYS.map(escapeRegExp).join('|'), 'gi');
+
+/** 小写敏感键名集合：供日志构造函数（vehiclefunctions / statusschema）判定键名是否敏感。 */
+const SENSITIVE_KEY_SET = new Set(SENSITIVE_KEYS.map((key) => key.toLowerCase()));
+
+/** 坐标类键名：路径里出现时绝不写值（即使不在 SENSITIVE_KEYS 里）。 */
+const COORDINATE_KEY_SET = new Set(['lat', 'latitude', 'lon', 'lng', 'longitude']);
+
+/** 键名是否像敏感标识（`vin` 也显式算在内）。 */
+function isSensitiveKeyName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return SENSITIVE_KEY_SET.has(lower) || lower === 'vin' || COORDINATE_KEY_SET.has(lower);
+}
 
 /**
  * 字段形状声明（`string(17)` / `object(2)` / `number` …）不是机密。
@@ -263,7 +283,49 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
       (match) => {
         const sep = match.search(/[:=]/);
         const name = (sep >= 0 ? match.slice(0, sep) : match).replace(/["\s]+$/, '');
+        // `mac` 键的值若是 MAC 形状走不可逆短哈希（与形状规则 `mac:…` 及原生
+        // `LogScrubber.kt` 同一口径）：既满足「新增敏感键必须脱敏」，又保持既有
+        // `mac=<hash>` 断言与跨行可关联性；非 MAC 形状的值一律 `***`。
+        // 已经是 `mac:<8hex>` / `mac=<8hex>` 的值原样放行，避免导出时的二次处理
+        // 把 JS 侧已哈希的 MAC 再擦掉/再哈希，导致跨层哈希不一致。
+        if (name.replace(/^["']+/, '').toLowerCase() === 'mac') {
+          const rawValue = (sep >= 0 ? match.slice(sep + 1) : '').trim().replace(/^["']+|["']+$/g, '');
+          if (/^[0-9a-f]{8}$/i.test(rawValue) || /^mac:[0-9a-f]{8}$/i.test(rawValue)) {
+            return match;
+          }
+          if (/^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(rawValue)) {
+            return `mac:${hash(rawValue.replace(/[:-]/g, ''))}`;
+          }
+          return `${name}=***`;
+        }
         return `${name}=***`;
+      },
+    );
+    // ④b `vin` 键值显式 hash（非 17 位形态的 VIN 也要进哈希）；已是 8 位哈希/形状声明/
+    //    类型关键字时保持原样，避免把 `vehicleListLogLine` 里的 `vin=<hash>` 二次哈希。
+    out = out.replace(
+      new RegExp(
+        `(?<![\\w-])vin\\b["']?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s]|$))` +
+        `(?:"([^"]*)"|'([^']*)'|([^\\s,;}"'&]+))`,
+        'gi',
+      ),
+      (match, dq: string | undefined, sq: string | undefined, bare: string | undefined) => {
+        const value = (dq ?? sq ?? bare ?? '').trim();
+        if (
+          !value ||
+          value === '-' ||
+          value === '***' ||
+          /^[0-9a-f]{8}$/i.test(value) ||
+          /^vin:[0-9a-f]{8}$/i.test(value) ||
+          value === 'string' ||
+          value === 'number' ||
+          value === 'boolean' ||
+          value === 'object' ||
+          value === 'null'
+        ) {
+          return match;
+        }
+        return `vin:${hash(value)}`;
       },
     );
     // ⑤ BLE 原始帧：`tx 12B a1b2…` / `rx 24B …`。长度是排查所需，帧内容不是。
@@ -281,9 +343,10 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, 'phone:***');
     // ⑨ 车牌：仅保留省份简称，其余整体隐去。
     out = out.replace(CHINA_PLATE_PATTERN, (_m, province: string) => `${province}**`);
-    // ⑩ 精确坐标。
+    // ⑩ 精确坐标：兼容 JSON 引号形态（`"latitude":31.23`、`"lat": "22.5"`）以及
+    //    浮点/整数/负值。键与值两侧的引号都可选；只保留键名，值一律 `***`。
     out = out.replace(
-      /\b(lat|latitude|lon|lng|longitude)\s*[:=]\s*-?\d+(?:\.\d+)?/gi,
+      /(?<![\w-])(lat|latitude|lon|lng|longitude)\b["']?\s*[:=]\s*["']?\s*-?\d+(?:\.\d+)?["']?/gi,
       (_m, key: string) => `${key}=***`,
     );
     return out;
@@ -423,6 +486,302 @@ export function blePrepareLogLine(
     `verifyShape=${verifyShape}`,
     `result=${input.result}`,
   ].join(' ');
+}
+
+// ---- 云控日志行（Issue #11 §1.6） -------------------------------------------------------
+
+export interface CloudCommandLogInput {
+  capability: string;
+  commandId: string;
+  serviceType: number;
+  cmdType?: number;
+  cmdValue?: number | string;
+  mode?: number;
+  zone?: number;
+  source: 'ble' | 'cloud';
+  msgId?: string;
+}
+
+function formatOptionalNumber(value: number | undefined | null): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '-';
+}
+
+function formatCmdValue(value: number | string | undefined): string {
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '-';
+  if (typeof value === 'string') return value || '-';
+  return '-';
+}
+
+/** 云控下发观测行：只记能力/指令/参数类别与 msgId 短哈希，绝不记原始报文。 */
+export function cloudCommandLogLine(
+  redactor: DiagnosticRedactor,
+  input: CloudCommandLogInput,
+): string {
+  const line = [
+    'cloudcmd',
+    `cap=${input.capability || '-'}`,
+    `cmd=${input.commandId || '-'}`,
+    `st=${formatOptionalNumber(input.serviceType)}`,
+    `ct=${formatOptionalNumber(input.cmdType)}`,
+    `cv=${formatCmdValue(input.cmdValue)}`,
+    `mode=${formatOptionalNumber(input.mode)}`,
+    `zone=${formatOptionalNumber(input.zone)}`,
+    `src=${input.source}`,
+    `ref=${input.msgId ? redactor.hash(input.msgId) : '-'}`,
+  ].join(' ');
+  return redactor.text(line);
+}
+
+export interface CloudAckLogInput {
+  capability: string;
+  commandId: string;
+  msgId?: string;
+  code?: number;
+  ok: boolean;
+  elapsedMs: number;
+}
+
+/** 云控回执观测行。 */
+export function cloudAckLogLine(
+  redactor: DiagnosticRedactor,
+  input: CloudAckLogInput,
+): string {
+  const line = [
+    'cloudack',
+    `cap=${input.capability || '-'}`,
+    `cmd=${input.commandId || '-'}`,
+    `ref=${input.msgId ? redactor.hash(input.msgId) : '-'}`,
+    `code=${formatOptionalNumber(input.code)}`,
+    `ok=${input.ok ? '1' : '0'}`,
+    `elapsedMs=${formatOptionalNumber(input.elapsedMs)}`,
+  ].join(' ');
+  return redactor.text(line);
+}
+
+export interface CloudRejectLogInput {
+  capability: string;
+  commandId: string;
+  code?: number;
+  message?: string;
+}
+
+/** 云控拒收观测行：中文原因先脱敏、折叠换行，再截断到 80 字。 */
+export function cloudRejectLogLine(
+  redactor: DiagnosticRedactor,
+  input: CloudRejectLogInput,
+): string {
+  const raw = typeof input.message === 'string' ? input.message : '';
+  const cleaned = redactor.text(raw).replace(/\s+/g, ' ').trim().slice(0, 80);
+  const line = [
+    'cloudreject',
+    `cap=${input.capability || '-'}`,
+    `cmd=${input.commandId || '-'}`,
+    `code=${formatOptionalNumber(input.code)}`,
+    `reason=${cleaned || '-'}`,
+  ].join(' ');
+  return redactor.text(line);
+}
+
+/** 白名单能力观测路径：这些路径的值可以写，其余只写类型。 */
+const VALUE_OBSERVABLE_PREFIXES = [
+  'instant.seat.',
+  'instant.door.',
+  'instant.charge.',
+  'interval.charge.',
+] as const;
+const HVAC_INNER_TEMP_KEY = 'hvac_inner_temp';
+
+function isValueObservablePath(path: string): boolean {
+  if (path.startsWith('interval.drive.')) return false;
+  if (VALUE_OBSERVABLE_PREFIXES.some((prefix) => path.startsWith(prefix))) return true;
+  if (path.startsWith('instant.hvac.')) {
+    return !path.split('.').includes(HVAC_INNER_TEMP_KEY);
+  }
+  return false;
+}
+
+function hasSensitivePathSegment(path: string): boolean {
+  return path.split('.').some((segment) => isSensitiveKeyName(segment));
+}
+
+function isCloudDiffFieldAllowed(field: string): boolean {
+  if (!field || !/^[A-Za-z0-9_.]+$/.test(field)) return false;
+  if (hasSensitivePathSegment(field)) return false;
+  return isValueObservablePath(field);
+}
+
+export interface CloudDiffLogInput {
+  capability: string;
+  commandId: string;
+  field: string;
+  expect: number;
+  read: number;
+  elapsedSec: number;
+}
+
+/** 回读差异观测行：字段不在白名单或像敏感字段时只写 `field=redacted`，不写数值。 */
+export function cloudDiffLogLine(
+  redactor: DiagnosticRedactor,
+  input: CloudDiffLogInput,
+): string {
+  if (!isCloudDiffFieldAllowed(input.field)) {
+    return redactor.text(
+      `clouddiff cap=${input.capability || '-'} cmd=${input.commandId || '-'} field=redacted`,
+    );
+  }
+  const line = [
+    'clouddiff',
+    `cap=${input.capability || '-'}`,
+    `cmd=${input.commandId || '-'}`,
+    `field=${input.field}`,
+    `expect=${formatOptionalNumber(input.expect)}`,
+    `read=${formatOptionalNumber(input.read)}`,
+    `elapsedSec=${formatOptionalNumber(input.elapsedSec)}`,
+  ].join(' ');
+  return redactor.text(line);
+}
+
+// ---- 纯只读车型体检快照行（Issue #11 §1.6） -------------------------------------------
+
+export interface VehicleFunctionsLogInput {
+  vin: string;
+  typeCode: string;
+  functions?: Record<string, boolean>;
+}
+
+/** `vehicle.function` 全量布尔键值摘要：键名排序，VIN 只出哈希，敏感键名不写值。 */
+export function vehicleFunctionsLogLine(
+  redactor: DiagnosticRedactor,
+  input: VehicleFunctionsLogInput,
+): string {
+  const functions = input.functions ?? {};
+  const keys = Object.keys(functions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const entries = keys.map((key) => {
+    const safeKey = key.replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (isSensitiveKeyName(key)) return `${safeKey}=***`;
+    return `${safeKey}=${functions[key] === true ? '1' : '0'}`;
+  });
+  const tail = entries.length ? ` ${entries.join(' ')}` : '';
+  const line = `vehiclefunctions vin=${redactor.hash(input.vin)} type=${input.typeCode || '-'} total=${entries.length} ::${tail}`;
+  return redactor.text(line);
+}
+
+type StatusLeafType = 'number' | 'string' | 'boolean' | 'object' | 'null';
+
+interface StatusLeaf {
+  path: string;
+  type: StatusLeafType;
+  raw: unknown;
+}
+
+function statusLeafType(value: unknown): StatusLeafType {
+  if (value === null || value === undefined) return 'null';
+  if (Array.isArray(value)) return 'object';
+  switch (typeof value) {
+    case 'number':
+      return 'number';
+    case 'string':
+      return 'string';
+    case 'boolean':
+      return 'boolean';
+    case 'object':
+      return 'object';
+    default:
+      return 'null';
+  }
+}
+
+function collectStatusLeaves(status: unknown): StatusLeaf[] {
+  const leaves: StatusLeaf[] = [];
+  const walk = (value: unknown, path: string): void => {
+    if (value !== null && typeof value === 'object') {
+      if (Array.isArray(value)) {
+        if (value.length === 0) {
+          leaves.push({ path, type: 'object', raw: value });
+          return;
+        }
+        value.forEach((item, index) => walk(item, `${path}.${index}`));
+        return;
+      }
+      const keys = Object.keys(value as Record<string, unknown>);
+      if (keys.length === 0) {
+        leaves.push({ path, type: 'object', raw: value });
+        return;
+      }
+      for (const key of keys.sort()) {
+        walk((value as Record<string, unknown>)[key], path ? `${path}.${key}` : key);
+      }
+      return;
+    }
+    leaves.push({ path, type: statusLeafType(value), raw: value });
+  };
+  if (status !== null && typeof status === 'object' && !Array.isArray(status)) {
+    for (const key of Object.keys(status as Record<string, unknown>).sort()) {
+      walk((status as Record<string, unknown>)[key], key);
+    }
+  }
+  return leaves;
+}
+
+function renderStatusLeaf(leaf: StatusLeaf): string {
+  const typed = `${leaf.path}=${leaf.type}`;
+  if (hasSensitivePathSegment(leaf.path)) return typed;
+  if (!isValueObservablePath(leaf.path)) return typed;
+  if (typeof leaf.raw === 'number') {
+    return Number.isFinite(leaf.raw) ? `${leaf.path}=${leaf.raw}` : typed;
+  }
+  if (typeof leaf.raw === 'boolean') {
+    return `${leaf.path}=${leaf.raw ? 'true' : 'false'}`;
+  }
+  // 字符串一律只写类型，避免自由文本（姓名/地址/原始报文）泄漏。
+  return typed;
+}
+
+export interface StatusSchemaLogInput {
+  vin: string;
+  status: unknown;
+}
+
+/** 状态字段目录：默认只写 `path=type`，仅白名单能力观测路径写值；整行再过 redactor。 */
+export function statusSchemaLogLine(
+  redactor: DiagnosticRedactor,
+  input: StatusSchemaLogInput,
+): string {
+  const leaves = collectStatusLeaves(input.status);
+  const rendered = leaves.map(renderStatusLeaf);
+  const tail = rendered.length ? ` ${rendered.join(' ')}` : '';
+  const line = `statusschema vin=${redactor.hash(input.vin)} fields=${leaves.length} ::${tail}`;
+  return redactor.text(line);
+}
+
+export interface RemoteCapabilitiesLogInput {
+  vin: string;
+  result: 'ok' | 'error';
+  keys?: string[];
+  code?: number;
+}
+
+const CAPABILITY_KEY_PATTERN = /^[A-Z0-9_]+$/;
+
+/** 官方远程能力键：只保留 `[A-Z0-9_]+` 键名，排序去重后逗号分隔。 */
+export function remoteCapabilitiesLogLine(
+  redactor: DiagnosticRedactor,
+  input: RemoteCapabilitiesLogInput,
+): string {
+  if (input.result === 'error') {
+    return redactor.text(
+      `remotecap vin=${redactor.hash(input.vin)} result=error code=${formatOptionalNumber(input.code)}`,
+    );
+  }
+  const kept = Array.from(
+    new Set(
+      (input.keys ?? []).filter(
+        (key): key is string => typeof key === 'string' && CAPABILITY_KEY_PATTERN.test(key),
+      ),
+    ),
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const line = `remotecap vin=${redactor.hash(input.vin)} result=ok count=${kept.length} keys=${kept.join(',') || '-'}`;
+  return redactor.text(line);
 }
 
 /** 日志文件头里的隐私声明（导出/分享共用，措辞与设置页保持一致）。 */

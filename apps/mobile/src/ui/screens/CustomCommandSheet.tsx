@@ -7,8 +7,10 @@ import { Icon } from '../icons';
 import {
   canSaveQuickCommands,
   normalizeQuickCommands,
+  quickCommandSupported,
   type CustomCommandId,
 } from '../../core/quick-commands';
+import type { CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { usePalette } from '../../core/theme';
 
 export type { CustomCommandId } from '../../core/quick-commands';
@@ -36,6 +38,8 @@ export const CUSTOM_COMMAND_OPTIONS: ReadonlyArray<{
   { id: 'highTempSterilize', label: '高温抑菌 32°C', short: '高温抑菌', icon: 'sanitizer' },
   { id: 'sentinelOn', label: '哨兵模式', short: '哨兵模式', icon: 'visibility' },
   { id: 'remoteStart', label: '远程启动', short: '远程启动', icon: 'power_settings_new', appOnly: true },
+  { id: 'defrostFront', label: '前挡除霜', short: '前挡除霜', icon: 'air' },
+  { id: 'defrostRear', label: '后挡除霜', short: '后挡除霜', icon: 'window' },
 ];
 
 const MAX_COMMANDS = 4;
@@ -45,8 +49,10 @@ export function CustomCommandSheet(props: {
   selected: readonly CustomCommandId[];
   onCancel: () => void;
   onSave: (ids: CustomCommandId[]) => void;
+  caps: CloudCapabilities;
+  trunkSupported: boolean;
 }): React.JSX.Element {
-  const { visible, selected, onCancel, onSave } = props;
+  const { visible, selected, onCancel, onSave, caps, trunkSupported } = props;
   const palette = usePalette();
   const [draft, setDraft] = useState<CustomCommandId[]>([...selected]);
   const [hint, setHint] = useState<string | null>(null);
@@ -61,7 +67,11 @@ export function CustomCommandSheet(props: {
 
   const toggle = (id: CustomCommandId) => {
     setHint(null);
+    const supported = quickCommandSupported(id, caps, trunkSupported);
     setDraft((prev) => {
+      // 只禁止「新增」本车不支持的项；已选中的不支持项（旧配置或切车残留）必须能取消，
+      // 否则槽位被永久占住、满 4 项时其它卡片也加不进去。
+      if (!supported && !prev.includes(id)) return prev;
       if (prev.includes(id)) return prev.filter((item) => item !== id);
       if (prev.length >= MAX_COMMANDS) {
         setHint('最多选择 4 项，请先取消一项');
@@ -70,6 +80,10 @@ export function CustomCommandSheet(props: {
       return [...prev, id];
     });
   };
+
+  const hasUnsupportedSelected = draft.some(
+    (id) => !quickCommandSupported(id, caps, trunkSupported),
+  );
 
   return (
     <SheetShell
@@ -150,13 +164,20 @@ export function CustomCommandSheet(props: {
 
       <View className="px-4 py-3">
         <View className="flex-row items-center justify-between mb-1">
-          <Text className="text-[10px] font-label text-on-surface-variant">可用车辆指令（15）</Text>
+          <Text className="text-[10px] font-label text-on-surface-variant">
+            {`可用车辆指令（${CUSTOM_COMMAND_OPTIONS.length}）`}
+          </Text>
           <Text className="text-[10px] font-label text-on-surface-variant">
             {draft.length >= MAX_COMMANDS ? '已选满 4 项 · 取消某项后可替换' : `已选 ${draft.length} 项`}
           </Text>
         </View>
         {hint ? (
           <Text className="text-[10px] font-label text-accent mb-2">{hint}</Text>
+        ) : null}
+        {hasUnsupportedSelected ? (
+          <Text className="text-[10px] font-label text-on-surface-variant mb-2">
+            已选的不支持项可点按取消
+          </Text>
         ) : null}
         {!canSave ? (
           <Text className="text-[10px] font-label text-accent mb-2">请选满 4 项快捷指令</Text>
@@ -169,13 +190,15 @@ export function CustomCommandSheet(props: {
         showsVerticalScrollIndicator={false}>
         {CUSTOM_COMMAND_OPTIONS.map((option) => {
           const selectedOption = draft.includes(option.id);
+          const supported = quickCommandSupported(option.id, caps, trunkSupported);
           return (
             <Pressable
               key={option.id}
               testID={option.id === 'remoteStart' ? 'custom-command-remoteStart' : undefined}
               onPress={() => toggle(option.id)}
+              disabled={!supported && !selectedOption}
               accessibilityRole="checkbox"
-              accessibilityState={{ checked: selectedOption }}
+              accessibilityState={{ checked: selectedOption, disabled: !supported && !selectedOption }}
               className="basis-[47.5%] flex-grow min-h-[52px] px-2.5 py-2.5 flex-row items-center justify-between gap-2 border active:translate-y-[1px]"
               style={{
                 // 选中卡 = primary-fixed/45（45% ≈ 0x73）底 + primary 边；未选卡 = surface-container-lowest + outline-variant。
@@ -183,6 +206,8 @@ export function CustomCommandSheet(props: {
                   ? `${palette['primary-fixed']}73`
                   : palette['surface-container-lowest'],
                 borderColor: selectedOption ? palette.primary : palette['outline-variant'],
+                // 不支持的已选项仍可点按取消，保持正常不透明度；未选的不支持项才置灰。
+                opacity: supported || selectedOption ? 1 : 0.4,
               }}>
               <View className="flex-row items-center gap-1.5 flex-1 min-w-0">
                 <Text
@@ -206,6 +231,11 @@ export function CustomCommandSheet(props: {
                   {option.badge ? (
                     <View className="mt-0.5">
                       <AppOnlyTag label={option.badge} tone="neutral" />
+                    </View>
+                  ) : null}
+                  {!supported ? (
+                    <View className="mt-0.5">
+                      <AppOnlyTag label="本车不支持" tone="neutral" />
                     </View>
                   ) : null}
                 </View>

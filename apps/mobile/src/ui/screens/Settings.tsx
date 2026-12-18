@@ -12,6 +12,7 @@ import {
   unsupportedReason,
 } from '@xpeng/protocol/src/vehicle-capability';
 import type { LinkState } from '../../core/car';
+import { DEBUG_VEHICLE_PRESETS } from '../../core/debug-seams';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
 import type { UpdateState } from '../../core/update';
@@ -28,15 +29,36 @@ const THEME_OPTIONS: Array<{ key: ThemeMode; label: string }> = [
 
 /**
  * 「模拟车型」选项标签（仅调试接缝展示，不是能力判定；判定仍只经 vehicle-capability 纯函数）。
- * 键限定为 DEBUG_TYPE_CODES，避免与真源漂移；标签含一句该态预期，方便 UX 审计师辨认。
+ * 覆盖 `DEBUG_TYPE_CODES`（5 态演示）与 `DEBUG_VEHICLE_PRESETS`（Spec §3 的 7 款预设车型）
+ * 的并集；标签带公开车型名（P5 / G6 / G9 / P7+ / X9 / M03 老款 / G9L / G3i）方便 UX
+ * 审计师辨认。没来得及写标签的代号由 `debugTypeLabel` 回退显示代号本身，保证选项永远可选。
  */
-const DEBUG_TYPE_LABELS: Record<(typeof DEBUG_TYPE_CODES)[number], string> = {
+const DEBUG_TYPE_LABELS: Record<string, string> = {
   DF: 'DF · P5 已验证',
   DG: 'DG(G3i) · 理论/近场',
   FA: 'FA(G6) · 理论',
   FE: 'FE · 三代不支持',
   DB: 'DB · 硬件不支持',
+  EA: 'EA(G9) · 理论',
+  FC: 'FC(P7+) · 理论',
+  FJ: 'FJ(P7+) · 理论',
+  HE: 'HE(X9) · 理论',
+  DM: 'DM(M03 老款) · 理论',
+  GB: 'GB(G9L) · 理论',
 };
+
+/** 代号 → 标签；未知代号回退显示代号本身。 */
+function debugTypeLabel(code: string): string {
+  return DEBUG_TYPE_LABELS[code] ?? code;
+}
+
+/**
+ * 选择器遍历的代号全集：`DEBUG_TYPE_CODES` ∪ `DEBUG_VEHICLE_PRESETS`，按首次出现顺序去重。
+ * 两边都是只读元组，这里展开成数组再 Set 去重，保证既有 5 个代号与 7 款预设车型都可选。
+ */
+const DEBUG_TYPE_OPTIONS: readonly string[] = Array.from(
+  new Set<string>([...DEBUG_TYPE_CODES.map((code) => code), ...DEBUG_VEHICLE_PRESETS]),
+);
 
 export function SettingsScreen(props: {
   bottomInset: number;
@@ -319,6 +341,9 @@ export function SettingsScreen(props: {
           </View>
           <View className="px-3 py-2.5 border-b border-outline-variant">
             <Text className="text-[11px] font-body text-on-surface-variant">{DIAGNOSTIC_PRIVACY_NOTE}</Text>
+            <Text className="text-[11px] font-body text-on-surface-variant mt-1">
+              导出日志会附带脱敏的车型能力体检快照（云端能力项/状态字段目录，不含任何个人隐私）
+            </Text>
           </View>
           <View className="flex-row gap-2 px-3 py-2.5 border-b border-outline-variant">
             <Keycap
@@ -810,11 +835,11 @@ export function SettingsScreen(props: {
                     active={debugVehicleType === ''}
                     onPress={() => onDebugVehicleTypeChange('')}
                   />
-                  {DEBUG_TYPE_CODES.map((code) => (
+                  {DEBUG_TYPE_OPTIONS.map((code) => (
                     <DebugButton
                       key={code}
                       testID={`debug-type-${code}`}
-                      label={DEBUG_TYPE_LABELS[code]}
+                      label={debugTypeLabel(code)}
                       active={debugVehicleType === code}
                       onPress={() => onDebugVehicleTypeChange(code)}
                     />

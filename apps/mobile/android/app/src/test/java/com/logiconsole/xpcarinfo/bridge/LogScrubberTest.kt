@@ -289,4 +289,105 @@ class LogScrubberTest {
         val auth = "auth stage=hmac ok=true raw=0x1 authState=1 failedReason=0"
         assertEquals(auth, LogScrubber.scrubLine(auth))
     }
+
+    // ---- W7a：JSON 引号坐标 / 新增敏感键 / vin 键值显式哈希 ---------------------------
+
+    @Test
+    fun jsonQuotedCoordinatesAreRedacted() {
+        val json = LogScrubber.scrubLine("""{"latitude":31.23,"longitude":113.12}""")
+        assertFalse("JSON 纬度仍原文：$json", json.contains("31.23"))
+        assertFalse("JSON 经度仍原文：$json", json.contains("113.12"))
+        assertTrue(json, json.contains("latitude=***"))
+        assertTrue(json, json.contains("longitude=***"))
+
+        val lat = LogScrubber.scrubLine("\"lat\": 22.5")
+        assertFalse("引号 lat 仍原文：$lat", lat.contains("22.5"))
+        assertTrue(lat, lat.contains("lat=***"))
+
+        val lon = LogScrubber.scrubLine("\"lon\":-113.1")
+        assertFalse("引号 lon 仍原文：$lon", lon.contains("-113.1"))
+        assertFalse(lon, lon.contains("113.1"))
+        assertTrue(lon, lon.contains("lon=***"))
+
+        // 既有非 JSON 形态零回归。
+        val plain = LogScrubber.scrubLine("lat=22.543096 lon=114.057865")
+        assertFalse(plain, plain.contains("22.543096"))
+        assertFalse(plain, plain.contains("114.057865"))
+        assertTrue(plain, plain.contains("lat=***"))
+        assertTrue(plain, plain.contains("lon=***"))
+    }
+
+    @Test
+    fun newlyAddedSensitiveKeysAreRedactedInKeyValueAndJsonQuotedForms() {
+        val cases = mapOf(
+            "nickName" to "nickname-fixture",
+            "nickname" to "nickname-lower-fixture",
+            "userName" to "username-fixture",
+            "username" to "username-lower-fixture",
+            "clientId" to "clientid-fixture",
+            "deviceId" to "deviceid-fixture",
+            "mac" to "mac-fixture-value",
+            "authDataList" to "authdatalist-fixture",
+        )
+        for ((key, value) in cases) {
+            val plain = LogScrubber.scrubLine("diag: $key=$value tail=ok")
+            assertFalse("$key 的值仍原文：$plain", plain.contains(value))
+            assertTrue("$key 没被擦成 ***：$plain", plain.contains("$key=***"))
+            assertTrue("尾部字段不该被连带擦掉：$plain", plain.contains("tail=ok"))
+
+            val json = LogScrubber.scrubLine("diag: {\"$key\":\"$value\"} tail=ok")
+            assertFalse("$key JSON 值仍原文：$json", json.contains(value))
+            assertTrue("$key JSON 形态没被擦成 ***：$json", json.contains("$key=***"))
+            assertTrue("尾部字段不该被连带擦掉：$json", json.contains("tail=ok"))
+        }
+        // 大小写不敏感。
+        val upper = LogScrubber.scrubLine("""{"CLIENTID":"clientid-upper"}""")
+        assertFalse(upper, upper.contains("clientid-upper"))
+        assertTrue(upper, upper.contains("CLIENTID=***"))
+    }
+
+    @Test
+    fun vinKeyValuesAreHashedUnlessAlreadyScrubbed() {
+        val truncated = "LSJA1234"
+        val plain = LogScrubber.scrubLine("diag: vin=$truncated tail=ok")
+        assertFalse("截断 VIN 仍原文：$plain", plain.contains(truncated))
+        assertTrue(plain, plain.contains("vin:${LogScrubber.vinHash(truncated)}"))
+        assertTrue("尾部字段被误擦：$plain", plain.contains("tail=ok"))
+
+        val json = LogScrubber.scrubLine("diag: {\"vin\":\"$truncated\"} tail=ok")
+        assertFalse("JSON VIN 仍原文：$json", json.contains(truncated))
+        assertTrue(json, json.contains("vin:${LogScrubber.vinHash(truncated)}"))
+        assertTrue("尾部字段被误擦：$json", json.contains("tail=ok"))
+
+        val full = LogScrubber.scrubLine("diag: vin=$vinUpper tail=ok")
+        assertFalse(full, full.contains(vinUpper))
+        assertTrue(full, full.contains("vin:${LogScrubber.vinHash(vinUpper)}"))
+
+        // 已被掩码成 *** 的值视为已脱敏，导出时原样放行，不二次哈希。
+        val masked = LogScrubber.scrubLine("diag: vin=*** tail=ok")
+        assertEquals("diag: vin=*** tail=ok", masked)
+    }
+
+    @Test
+    fun alreadyScrubbedVinAndMacValuesAreLeftUnchanged() {
+        // JS 侧已输出 vin:<8hex> / mac:<8hex>，导出时不得二次哈希。
+        for (line in listOf(
+            "vin:abcd1234",
+            "mac:abcd1234",
+            "vin=-",
+            "vin=abcd1234",
+            "vin=ABCD1234",
+            "mac=abcd1234",
+            "mac=-",
+            "vin=***",
+            "mac=***",
+        )) {
+            assertEquals(line, LogScrubber.scrubLine(line))
+        }
+
+        // 原文/截断的非 hex 值仍按既有规则哈希。
+        val truncated = LogScrubber.scrubLine("vin=京A12345")
+        assertFalse(truncated, truncated.contains("京A12345"))
+        assertTrue(truncated, truncated.startsWith("vin:"))
+    }
 }

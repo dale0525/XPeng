@@ -7,6 +7,9 @@ import android.util.Log
 import com.logiconsole.xpcarinfo.R
 import com.logiconsole.xpcarinfo.widgets.headless.WidgetHeadlessService
 
+/** 与 TS 侧 `StorageKey.widgetPendingConfirm` 逐字一致。 */
+private const val KEY_PENDING_CONFIRM = "widget.pendingConfirm"
+
 /**
  * 组件上按钮的点击入口。
  *
@@ -31,9 +34,29 @@ class WidgetActionReceiver : BroadcastReceiver() {
         // 三档组件各自的 actionPrefix 不同，但处理逻辑一致：取最后一段当指令 id。
         val commandId = action.removePrefix("$prefix.")
         if (commandId.isBlank()) return
-        // 指令白名单：14 项快捷指令 + 手动刷新，其余一律丢弃。
+        // 指令白名单：16 项快捷指令 + 手动刷新，其余一律丢弃。
         if (commandId != WidgetSnapshot.ACTION_REFRESH && !WidgetShortcuts.isKnown(commandId)) {
             Log.w(BaseWidgetProvider.TAG, "drop unknown command=$commandId")
+            return
+        }
+
+        // 尾门是高风险动作，且需 App 内二次确认：不直接下发，写待确认标记并拉起 App，
+        // 由前台消费 `widget.pendingConfirm` 后弹尾门确认抽屉（W5）。绝不启动无界面任务。
+        if (commandId == "tailgateOpen") {
+            context.getSharedPreferences(WidgetSnapshot.PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PENDING_CONFIRM, "tailgateOpen")
+                .apply()
+            WidgetSnapshot.finishWithError(
+                context,
+                commandId,
+                context.getString(R.string.widget_feedback_confirm_in_app),
+            )
+            BaseWidgetProvider.refreshAll(context)
+            val open = Intent(context, com.logiconsole.xpcarinfo.MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(open) }
             return
         }
 

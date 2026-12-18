@@ -82,13 +82,13 @@ class WidgetShortcutsTest {
     }
 
     @Test
-    fun supportsAllFourteenQuickCommands() {
+    fun supportsAllSixteenQuickCommands() {
         val all = listOf(
             "doorLock", "acOn", "tailgateOpen", "flash", "tempPark", "windowVent", "windowClose",
             "shadeOpen", "shadeClose", "horn", "quickCool", "quickWarm", "highTempSterilize",
-            "sentinelOn",
+            "sentinelOn", "defrostFront", "defrostRear",
         )
-        assertEquals(14, all.size)
+        assertEquals(16, all.size)
         for (id in all) {
             // 每一项都必须被认作已知 id（未知 id 会被替换成默认项，那样这个断言会失败）。
             assertTrue(id, WidgetShortcuts.isKnown(id))
@@ -96,5 +96,48 @@ class WidgetShortcutsTest {
         }
         assertFalse(WidgetShortcuts.isKnown("remoteStart"))
         assertTrue(WidgetShortcuts.APP_ONLY_IDS.contains("remoteStart"))
+    }
+
+    @Test
+    fun defrostCommandsAreKnownAndNormalizeToThemselves() {
+        assertTrue(WidgetShortcuts.isKnown("defrostFront"))
+        assertTrue(WidgetShortcuts.isKnown("defrostRear"))
+        assertEquals(
+            listOf("defrostFront", "defrostRear", "doorLock", "acOn"),
+            WidgetShortcuts.normalize(listOf("defrostFront", "defrostRear", "doorLock", "acOn")),
+        )
+    }
+
+    @Test
+    fun defrostCommandsUseDedicatedIconsInsteadOfReusingAcAndWindowVent() {
+        assertEquals(R.drawable.ic_widget_defrost_front, WidgetShortcuts.iconResFor("defrostFront"))
+        assertEquals(R.drawable.ic_widget_defrost_rear, WidgetShortcuts.iconResFor("defrostRear"))
+        // 独立矢量：不能再复用 ac / window_vent 图标（否则组件上两格同形）。
+        assertTrue(WidgetShortcuts.iconResFor("defrostFront") != WidgetShortcuts.iconResFor("acOn"))
+        assertTrue(WidgetShortcuts.iconResFor("defrostRear") != WidgetShortcuts.iconResFor("windowVent"))
+        assertTrue(WidgetShortcuts.iconResFor("defrostFront") != WidgetShortcuts.iconResFor("defrostRear"))
+        assertEquals(null, WidgetShortcuts.iconResFor("notAnId"))
+    }
+
+    @Test
+    fun allPrefersWidgetQuickCommandsKeyOverLegacy() {
+        // 组件专用池存在时优先用它（已过滤 App-only/不支持并补齐）。
+        assertEquals(
+            "[\"defrostFront\",\"acOn\",\"flash\",\"horn\"]",
+            WidgetShortcuts.selectQuickCommandRaw(
+                "[\"defrostFront\",\"acOn\",\"flash\",\"horn\"]",
+                "[\"doorLock\",\"tailgateOpen\",\"flash\",\"acOn\"]",
+            ),
+        )
+        // 组件专用池缺失/空白时回退旧键。
+        assertEquals(
+            "[\"doorLock\",\"tailgateOpen\"]",
+            WidgetShortcuts.selectQuickCommandRaw(null, "[\"doorLock\",\"tailgateOpen\"]"),
+        )
+        assertEquals(
+            "[\"doorLock\"]",
+            WidgetShortcuts.selectQuickCommandRaw("   ", "[\"doorLock\"]"),
+        )
+        assertEquals(null, WidgetShortcuts.selectQuickCommandRaw(null, null))
     }
 }

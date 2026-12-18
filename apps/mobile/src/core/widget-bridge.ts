@@ -21,8 +21,7 @@ import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
-import { bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
-import { bleLink, effectiveBleEnabled } from './ble';
+import { bleLink } from './ble';
 import { CUSTOM_COMMAND_IDS, isAppOnlyCommand, type CustomCommandId } from './quick-commands';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
@@ -102,6 +101,13 @@ async function executeWidgetCommand(
     return { ok: false, reason: 'unsupported', detail: id };
   }
 
+  // 尾门属于高风险动作，且官方要求 App 内二次确认：组件上不直接执行，
+  // 由原生`WidgetActionReceiver`写待确认标记并拉起 App，走到 W5 的尾门确认抽屉。
+  if (id === 'tailgateOpen') {
+    await finish(id, 'error', '请在 App 中确认');
+    return { ok: false, reason: 'unsupported', detail: 'needs-confirm' };
+  }
+
   // 冷启动场景：组件点击会把整个 RN 运行时拉起来，此时 App.tsx 的 useEffect 里
   // 那次 sessionStore.init() 还没跑，状态停在 loading。不主动初始化的话，下面
   // 的「未登录」判断会把每一次点击都拒掉——这是组件「点了没反应」的根因。
@@ -146,7 +152,7 @@ async function executeWidgetCommand(
 
   if (id === 'refresh') return refreshSnapshot();
 
-  const resolved = await resolveCommand(id, vehicle, options);
+  const resolved = await resolveCommand(id, options);
   if ('error' in resolved) {
     await finish(id, 'error', resolved.error);
     return { ok: false, reason: resolved.reason, detail: resolved.detail };
@@ -190,15 +196,31 @@ async function refreshSnapshot(): Promise<WidgetCommandOutcome> {
 }
 
 /**
+ * 读取并清空组件留下的尾门「待确认」标记。
+ *
+ * 组件点尾门时不直接执行（高风险动作需 App 内确认）：原生 `WidgetActionReceiver`
+ * 把 `widget.pendingConfirm='tailgateOpen'` 写进同一个 SharedPreferences("xpeng")。
+ * App 回前台后调用本函数消费一次，非空则清空并返回该值，用来拉起 W5 的尾门确认抽屉。
+ */
+export async function consumeWidgetPendingConfirm(): Promise<'tailgateOpen' | null> {
+  const raw = await native.storageGet(StorageKey.widgetPendingConfirm).catch(() => null);
+  if (!raw) return null;
+  await native.storageSet(StorageKey.widgetPendingConfirm, '').catch(() => {});
+  return raw === 'tailgateOpen' ? 'tailgateOpen' : null;
+}
+
+/**
  * 把快捷指令 id 翻译成一条真实车控指令。
  *
  * 开关类的方向取决于当前状态（锁 → 解锁、未锁 → 锁止），状态未知时**不能盲发**：
  * 旧实现把 `carLink.status == null` 当成「未锁」直接发上锁，冷启动时点一下「中控锁」
  * 反而把已经解锁的车又锁上（或反之），是实打实的误操作。
+ *
+ * `tailgateOpen` 不在此处：高风险动作已在 `executeWidgetCommand` 开头拦截并返回
+ * `needs-confirm`（拉起 App 走确认抽屉），这里不再保留被遮蔽的死分支。
  */
 async function resolveCommand(
-  id: CustomCommandId,
-  vehicle: Vehicle,
+  id: Exclude<CustomCommandId, 'tailgateOpen'>,
   options?: WidgetCommandOptions,
 ): Promise<{ def: CommandDef } | { error: string; reason: 'unsupported' | 'ble-off' | 'failed'; detail: string }> {
   switch (id) {
@@ -238,17 +260,21 @@ async function resolveCommand(
       const def = COMMAND_BY_ID[on ? 'sentinel.off' : 'sentinel.on'];
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'sentinel.on' };
     }
-    case 'tailgateOpen': {
-      if (!bleTrunkSupported(vehicle.vehicleTypeCode)) {
-        return { error: '失败：当前车型不支持蓝牙尾门', reason: 'unsupported', detail: 'tailgate requires BLE trunk' };
-      }
-      if (!effectiveBleEnabled(vehicle)) {
-        return { error: '失败：蓝牙钥匙已关闭，电动尾门需开启后靠近车辆操作', reason: 'ble-off', detail: 'ble key disabled' };
-      }
+    case 'defrostFront': {
       const status = await statusForDirection();
-      const open = (status?.instant?.door?.trunk_ajar_st ?? 0) > 0;
-      const def = COMMAND_BY_ID[open ? 'trunk.close' : 'trunk.open'];
-      return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'trunk.open' };
+      const on = (status?.instant?.hvac?.hvac_defrost ?? 0) > 0;
+      const def = COMMAND_BY_ID[on ? 'hvac.defrostFront.off' : 'hvac.defrostFront.on'];
+      return def
+        ? { def }
+        : { error: '失败：指令缺失', reason: 'unsupported', detail: 'hvac.defrostFront.on' };
+    }
+    case 'defrostRear': {
+      const status = await statusForDirection();
+      const on = (status?.instant?.hvac?.hvac_defrost ?? 0) > 0;
+      const def = COMMAND_BY_ID[on ? 'hvac.defrostRear.off' : 'hvac.defrostRear.on'];
+      return def
+        ? { def }
+        : { error: '失败：指令缺失', reason: 'unsupported', detail: 'hvac.defrostRear.on' };
     }
     case 'remoteStart':
       return { error: '失败：不支持的指令', reason: 'unsupported', detail: id };
@@ -262,7 +288,7 @@ async function resolveCommand(
 }
 
 /** 非开关类快捷指令 → 真实指令 id；与主 App `quick-dispatch.ts` 的静态映射一致。 */
-const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen' | 'remoteStart'>, string> = {
+const STATIC_COMMAND: Record<Exclude<CustomCommandId, 'doorLock' | 'acOn' | 'sentinelOn' | 'tailgateOpen' | 'remoteStart' | 'defrostFront' | 'defrostRear'>, string> = {
   flash: 'light.flash',
   horn: 'light.horn',
   windowClose: 'window.up',
@@ -512,6 +538,10 @@ function successText(id: WidgetCommandId, status: VehicleStatus | null): string 
       return '已开启极速升温';
     case 'highTempSterilize':
       return '已开启高温抑菌';
+    case 'defrostFront':
+      return '前挡除霜指令已下发';
+    case 'defrostRear':
+      return '后挡除霜指令已下发';
     case 'remoteStart':
       return '远程启动';
     case 'refresh':

@@ -3,7 +3,9 @@ import type * as React from 'react';
 import { Pressable, ScrollView, Text, View, type ScrollViewInstance } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { FeedbackBar, Keycap, SheetShell, SpinnerIcon } from '../components';
+import { TrunkConfirmSheet } from './TrunkConfirmSheet';
 import { Icon, type IconName } from '../icons';
 import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner } from '../command-runner';
 import { fiveDoorText, windowPercent } from '../vehicle-summary';
@@ -31,6 +33,7 @@ export function BodySecuritySheet({
   onClose,
   vehicle,
   capabilityTypeCodeOverride = null,
+  caps: capsProp = null,
   status,
   bleKeyEnabled,
   bleContextReady,
@@ -49,6 +52,8 @@ export function BodySecuritySheet({
    * 命令下发仍走 useCommandRunner(vehicle)，切模拟车型只改界面呈现、不改真实车控路由。
    */
   capabilityTypeCodeOverride?: string | null;
+  /** 仅调试接缝：App 按覆盖车型 + function 预设算好的能力表透传；未传时组件自行解析。 */
+  caps?: CloudCapabilities | null;
   status: VehicleStatus | null;
   /** 当前车「本车蓝牙数字钥匙」总开关；null=尚未读到（冷启动占位，不当作已关闭）。 */
   bleKeyEnabled: boolean | null;
@@ -66,6 +71,7 @@ export function BodySecuritySheet({
   const palette = usePalette();
   const scrollRef = useRef<ScrollViewInstance>(null);
   const [securityY, setSecurityY] = useState(0);
+  const [trunkConfirmVisible, setTrunkConfirmVisible] = useState(false);
 
   const d = status?.instant?.door;
   const w = status?.instant?.window;
@@ -86,11 +92,23 @@ export function BodySecuritySheet({
     ext?.soldier_camera_status === undefined ? DASH : sentinelOn ? '哨兵已开启' : '哨兵未开启';
   // 能力判定用 judgeCode：调试接缝可覆盖车型代号；真实下发仍用上面的 vehicle。
   const judgeCode = capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode;
-  const trunkSupported = bleTrunkSupported(judgeCode);
+  // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
+  const caps =
+    capsProp ??
+    resolveCloudCapabilities({
+      vehicleTypeCode: capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode,
+      function: vehicle.function,
+    });
+  const trunkBleCapable = bleTrunkSupported(judgeCode);
+  // 尾门支持 = 蓝牙（二代）或 云端 mqttTrunk 任一；云端-only 不要求蓝牙就绪。
+  const trunkSupported = trunkBleCapable || caps.mqttTrunk;
   // 不再直读模块全局，改由 App 传入（避免拨开关瞬间 React 先重渲染读到旧值）。
   const trunkBleEnabled = bleKeyEnabled !== false;
   // 理论车型不常驻建连，但材料就绪时尾门可单次按需建连。
   const trunkLinkReady = bleConnected || bleContextReady;
+  // 仅无云端通道时才需要蓝牙门禁（云端兜底车型蓝牙关/未就绪仍可点击，由路由兜底云端）。
+  const trunkBlocked =
+    !trunkSupported || (!caps.mqttTrunk && trunkBleCapable && (!trunkBleEnabled || !trunkLinkReady));
   const shade = w?.sky_sun_shade_position === undefined ? DASH : String(w.sky_sun_shade_position);
   const solarText =
     solar?.solarWorkStatus === undefined
@@ -123,6 +141,7 @@ export function BodySecuritySheet({
     remoteFeedback && remoteFeedback.text.length > 0 ? remoteFeedback : localFeedback;
 
   return (
+    <>
     <SheetShell
       visible={visible}
       onClose={onClose}
@@ -163,7 +182,7 @@ export function BodySecuritySheet({
               pending={stateOf(locked ? 'door.unlock' : 'door.lock') === 'pending'}
               onPress={() => void runner.runId(locked ? 'door.unlock' : 'door.lock')}
             />
-            {!trunkLinkReady || !trunkSupported || !trunkBleEnabled ? (
+            {trunkBlocked ? (
               <View className="basis-[48%] flex-grow min-h-[72px] bg-surface-dim border border-dashed border-tertiary-fixed rounded px-3 py-3 justify-between items-start">
                 <Text className="text-[20px] font-icon text-tertiary">{Icon.luggage}</Text>
                 <View>
@@ -177,7 +196,7 @@ export function BodySecuritySheet({
                     style={{ color: palette['on-surface-variant'] }}
                     numberOfLines={1}>
                     {!trunkSupported
-                      ? '当前车型不支持蓝牙尾门'
+                      ? '当前车型不支持电动尾门'
                       : bleKeyEnabled === false
                         ? '蓝牙钥匙已关闭'
                         : '需蓝牙连接'}
@@ -190,7 +209,7 @@ export function BodySecuritySheet({
                 title="电动尾门"
                 note={tailgateOpen ? '已开启 · 点按关闭' : '已关闭 · 点按开启'}
                 pending={stateOf(tailgateOpen ? 'trunk.close' : 'trunk.open') === 'pending'}
-                onPress={() => void runner.runId(tailgateOpen ? 'trunk.close' : 'trunk.open')}
+                onPress={() => setTrunkConfirmVisible(true)}
               />
             )}
             <DoorKeycap
@@ -289,16 +308,25 @@ export function BodySecuritySheet({
           </View>
         </View>
 
-        {!trunkLinkReady ? (
+        {trunkBleCapable && !trunkLinkReady ? (
           <View className="bg-inset border border-outline-variant rounded px-3 py-2.5 flex-row items-start gap-2">
             <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.bluetooth_disabled}</Text>
             <Text className="flex-1 text-[12px] font-body text-on-surface-variant">
-              蓝牙未连接时，电动尾门与直线召唤暂不可用
+              {caps.mqttTrunk
+                ? '蓝牙未连接时，电动尾门将自动走云端兜底；直线召唤暂不可用'
+                : '蓝牙未连接时，电动尾门与直线召唤暂不可用'}
             </Text>
           </View>
         ) : null}
       </ScrollView>
     </SheetShell>
+    <TrunkConfirmSheet
+      visible={trunkConfirmVisible}
+      vehicle={vehicle}
+      status={status}
+      onClose={() => setTrunkConfirmVisible(false)}
+    />
+    </>
   );
 }
 

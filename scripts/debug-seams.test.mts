@@ -1,0 +1,181 @@
+/**
+ * 无真车 Debug Seam 预设（Spec §3）——纯函数单测。
+ *
+ * 只校验预设数据形态与「能演示能力差异」的关键位，并把 function 预设喂给
+ * `resolveCloudCapabilities` 反证其确实产生不同能力（防止预设与判定脱节）。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEBUG_VEHICLE_PRESETS, debugFunctionPreset, debugSimFor } from '../apps/mobile/src/core/debug-seams.ts';
+import { resolveCloudCapabilities } from '../packages/protocol/src/cloud-capability.ts';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const APP = join(ROOT, 'apps/mobile/App.tsx');
+const SEAMS = join(ROOT, 'apps/mobile/src/core/debug-seams.ts');
+
+test('暴露 8 款预设车型代号（顺序固定）', () => {
+  assert.deepEqual([...DEBUG_VEHICLE_PRESETS], ['DF', 'FA', 'EA', 'FC', 'FJ', 'HE', 'DM', 'GB']);
+});
+
+test('预设注释与 Spec §3 对齐：8 个代号 = 7 款车型（P7+ 占 FC/FJ 两个代号）', () => {
+  const source = readFileSync(SEAMS, 'utf8');
+  for (const needle of ['P5=DF', 'G6=FA', 'G9=EA', 'P7+=FC·FJ', 'X9=HE', 'M03 老款=DM', 'G9L=GB']) {
+    assert.ok(source.includes(needle), `debug-seams.ts 注释缺 ${needle}`);
+  }
+  assert.ok(source.includes('7 款预设车型'), '注释未说明与 Spec 7 款车型的对应关系');
+});
+
+test('debugFunctionPreset 只返回布尔值', () => {
+  for (const code of DEBUG_VEHICLE_PRESETS) {
+    const preset = debugFunctionPreset(code);
+    for (const [key, value] of Object.entries(preset)) {
+      assert.equal(typeof value, 'boolean', `${code}.${key} 必须是布尔`);
+    }
+  }
+});
+
+test('P5(DF)：主驾加热/通风 + 副驾加热硬件位为真，方向盘/后视镜为假', () => {
+  const preset = debugFunctionPreset('DF');
+  assert.equal(preset.DRIVER_SEAT_HEAT_HARDWARE, true);
+  assert.equal(preset.DRIVER_SEAT_WIND_HARDWARE, true);
+  assert.equal(preset.PASSENGER_SEAT_HEAT_HARDWARE, true);
+  assert.equal(preset.WHEEL_HEAT, false);
+  assert.equal(preset.FRONT_MIRROR_HEAT, false);
+
+  const caps = resolveCloudCapabilities({ vehicleTypeCode: 'DF', function: preset });
+  assert.equal(caps.driverSeatHeat, true);
+  assert.equal(caps.driverSeatWind, true);
+  assert.equal(caps.passengerSeatHeat, true);
+  assert.equal(caps.steeringHeat, false);
+  assert.equal(caps.mirrorHeat, false);
+  assert.equal(caps.mqttTrunk, false);
+});
+
+test('FC / FJ：全座椅硬件位 + 方向盘 + 后视镜全开', () => {
+  for (const code of ['FC', 'FJ']) {
+    const preset = debugFunctionPreset(code);
+    for (const key of [
+      'DRIVER_SEAT_HEAT_HARDWARE',
+      'DRIVER_SEAT_WIND_HARDWARE',
+      'PASSENGER_SEAT_HEAT_HARDWARE',
+      'PASSENGER_SEAT_WIND_HARDWARE',
+      'WHEEL_HEAT',
+      'FRONT_MIRROR_HEAT',
+    ]) {
+      assert.equal(preset[key], true, `${code}.${key}`);
+    }
+    const caps = resolveCloudCapabilities({ vehicleTypeCode: code, function: preset });
+    assert.equal(caps.steeringHeat, true);
+    assert.equal(caps.mirrorHeat, true);
+  }
+  // 后排只认随包表：FC 全排开放，FJ 后排关闭。
+  assert.equal(resolveCloudCapabilities({ vehicleTypeCode: 'FC', function: debugFunctionPreset('FC') }).backSeatHeat, true);
+  assert.equal(resolveCloudCapabilities({ vehicleTypeCode: 'FJ', function: debugFunctionPreset('FJ') }).backSeatHeat, false);
+});
+
+test('HE：全部功能位为真', () => {
+  const preset = debugFunctionPreset('HE');
+  assert.ok(Object.keys(preset).length > 0);
+  assert.ok(Object.values(preset).every((value) => value === true), 'HE 应全 true');
+});
+
+test('DM：极速三模式位为假', () => {
+  const preset = debugFunctionPreset('DM');
+  assert.equal(preset.OPEN_QUICK_COLD, false);
+  assert.equal(preset.OPEN_QUICK_WARM, false);
+  assert.equal(preset.OPEN_HIGH_TEMP, false);
+  // 随包表 DM 的极速三模式也应为 false。
+  const caps = resolveCloudCapabilities({ vehicleTypeCode: 'DM', function: preset });
+  assert.equal(caps.quickCool, false);
+  assert.equal(caps.quickWarm, false);
+  assert.equal(caps.highTemp, false);
+});
+
+test('debugSimFor：默认 null，已知指令返回约定形态', () => {
+  assert.equal(debugSimFor('door.lock'), null);
+  assert.equal(debugSimFor('unknown.cmd'), null);
+  const trunk = debugSimFor('trunk.open');
+  assert.ok(trunk);
+  assert.equal(trunk.receipt, 'ok');
+  assert.equal(trunk.readbackValue, 1);
+  const reject = debugSimFor('hvac.highTemp');
+  assert.ok(reject);
+  assert.equal(reject.receipt, 'reject');
+  assert.equal(typeof reject.code, 'number');
+  const noChange = debugSimFor('seat.passenger.heat');
+  assert.ok(noChange);
+  assert.equal(noChange.noChange, true);
+});
+
+test('P1-3 App 接线：debugFunctionPreset 注入 capabilityVehicle，caps/trunkSupported 统一走它', () => {
+  const app = readFileSync(APP, 'utf8');
+  // 预设函数真的被 App 引用（不再是零调用点的死函数）。
+  assert.match(app, /import \{ DEBUG_VEHICLE_PRESETS, debugFunctionPreset \} from '\.\/src\/core\/debug-seams';/);
+  assert.match(app, /const debugFunction = typeOverride \? debugFunctionPreset\(typeOverride\) : null;/);
+  assert.match(
+    app,
+    /const capabilityVehicle =[\s\S]{0,160}?vehicleTypeCode: typeOverride, function: debugFunction[\s\S]{0,40}?: vehicle;/,
+    'capabilityVehicle 未注入 debugFunctionPreset 的 function 预设',
+  );
+  // caps / trunkSupported 的派生统一走 capabilityVehicle（不再用真实 vehicle.function）。
+  assert.match(
+    app,
+    /const caps = resolveCloudCapabilities\(\{\s*vehicleTypeCode: capabilityVehicle\?\.vehicleTypeCode \?\? '',\s*function: capabilityVehicle\?\.function,\s*\}\);/,
+    'caps 未走 capabilityVehicle 派生',
+  );
+  assert.match(
+    app,
+    /bleTrunkSupported\(capabilityVehicle\?\.vehicleTypeCode \?\? ''\) \|\| caps\.mqttTrunk;/,
+    'trunkSupported 未走 capabilityVehicle 派生',
+  );
+  // 真实下发仍用真实 vehicle（command-runner 只收真实 vehicle）。
+  assert.match(app, /<ControlScreen[\s\S]{0,120}?vehicle=\{vehicle\}/);
+  // 四个面板都收到 App 解析出的 caps（含 Debug function 预设），保证切换预设时四处能力判定一致。
+  assert.match(app, /<ControlScreen[\s\S]{0,200}?caps=\{caps\}/, 'ControlScreen 未收到 App 的 caps');
+  assert.match(app, /<BodySecuritySheet[\s\S]{0,200}?caps=\{caps\}/, 'BodySecuritySheet 未收到 App 的 caps');
+  assert.match(app, /<ClimateControlSheet[\s\S]{0,220}?caps=\{caps\}/, 'ClimateControlSheet 未收到 App 的 caps');
+  assert.match(app, /<StatusScreen[\s\S]{0,200}?caps=\{caps\}/, 'StatusScreen 未收到 App 的 caps');
+  // 同时保留既有的 capabilityTypeCodeOverride 透传。
+  assert.match(app, /<ControlScreen[\s\S]{0,200}?capabilityTypeCodeOverride=\{typeOverride\}/);
+  assert.match(app, /<BodySecuritySheet[\s\S]{0,200}?capabilityTypeCodeOverride=\{typeOverride\}/);
+  assert.match(app, /<ClimateControlSheet[\s\S]{0,220}?capabilityTypeCodeOverride=\{typeOverride\}/);
+  assert.match(app, /<StatusScreen[\s\S]{0,200}?capabilityTypeCodeOverride=\{typeOverride\}/);
+});
+
+test('P1-6 / P3-4 App 改用 diag 包装，并补 cloudcap 行（每 vin 一次）', () => {
+  const app = readFileSync(APP, 'utf8');
+  assert.match(app, /diagVehicleFunctions\(\{/);
+  assert.match(app, /diagStatusSchema\(\{ vin: schemaVin, status: s \}\)/);
+  assert.match(app, /diagRemoteCapabilities\(/);
+  // 不再有直接 diagLog(xxxLogLine(redactor, ...)) 的三类快照调用。
+  assert.ok(!/diagLog\(\s*(vehicleFunctionsLogLine|statusSchemaLogLine|remoteCapabilitiesLogLine)\(/.test(app));
+  // cloudcap 车型能力概况：切车/能力派生时按 vin 写一条（与界面同一份 caps）。
+  assert.match(app, /cloudCapabilityLogLine, resolveCloudCapabilities/);
+  assert.match(app, /diagLog\(cloudCapabilityLogLine\(/);
+  assert.match(app, /const cloudCapLoggedVins = useRef<Set<string>>\(new Set\(\)\)/);
+  assert.match(app, /if \(cloudCapLoggedVins\.current\.has\(vehicle\.vin\)\) return;/);
+  assert.match(app, /cloudCapLoggedVins\.current\.add\(vehicle\.vin\)/);
+});
+
+test('P3-7 / P3-9 / P3-10 / P2-4 App 壳修正', () => {
+  const app = readFileSync(APP, 'utf8');
+  // P3-7：错字修复，注释不再写「DEBUG_TYPE_CODES 里的 5 个合法代号」。
+  assert.ok(!app.includes('动态渲渲'), 'App.tsx 仍有错字「动态渲渲」');
+  assert.match(app, /动态渲染/);
+  assert.ok(!app.includes('DEBUG_TYPE_CODES 里的 5 个合法代号'), '注释仍停在 5 个合法代号');
+  assert.match(app, /DEBUG_TYPE_CODES ∪ DEBUG_VEHICLE_PRESETS/);
+  // P3-9：未登录/无 vehicle 时只消费标记，不置可见。
+  assert.match(app, /if \(!vehicleRef\.current\) return;\s*setWidgetTrunkConfirmVisible\(true\);/);
+  // P3-10：覆盖派生表达式只留一份（widget effect 与渲染共用 typeOverride）。
+  assert.equal((app.match(/__DEV__ && debugSeams/g) ?? []).length, 1, 'App.tsx 仍有重复的覆盖派生表达式');
+  assert.match(app, /const widgetIds = effectiveWidgetQuickCommands\(quickCommands, caps, trunkSupported\);/);
+  // saveQuickCommands 合并写入配置键 + 组件四项池，只重画一次。
+  assert.match(app, /lastWidgetPoolRef\.current = serialized;/);
+  assert.match(app, /storageSet\(StorageKey\.quickCommands, JSON\.stringify\(ids\)\)/);
+  assert.match(app, /storageSet\(StorageKey\.widgetQuickCommands, serialized\)/);
+  // P2-4：StatusScreen 收到 capabilityTypeCodeOverride。
+  assert.match(app, /<StatusScreen[\s\S]{0,120}?capabilityTypeCodeOverride=\{typeOverride\}/);
+});

@@ -8,6 +8,7 @@
  * NativeWind 在运行时重新解析 class 字符串把 JS 线程拖进死循环。
  */
 import type { ReactNode } from 'react';
+import type * as React from 'react';
 import { useState } from 'react';
 import {
   KeyboardAvoidingView,
@@ -417,6 +418,86 @@ export function HardwareSwitch({
         <View className="w-5 h-full bg-surface-container-low border border-ink" />
       </View>
     </Pressable>
+  );
+}
+
+export function SeatLevelCapsule({
+  value,
+  onChange,
+  disabled = false,
+  pending = false,
+  testID,
+}: {
+  value: 0 | 1 | 2 | 3;
+  onChange: (mode: 0 | 1 | 2 | 3) => void;
+  disabled?: boolean;
+  pending?: boolean;
+  testID?: string;
+}): React.JSX.Element {
+  const palette = usePalette();
+  const scheme = useScheme();
+  const locked = disabled || pending;
+  // 「关（0）」选中态用中性色，不用亮橙 primary：避免把「关闭」误读成高亮开启。
+  // 浅色用深炭底 + 浅字；暗色用微亮中性灰底（键帽自带清晰边框）。
+  const offSelectedBg =
+    scheme === 'dark' ? palette['surface-container-highest'] : palette['inverse-surface'];
+  const offSelectedFg = scheme === 'dark' ? palette['on-surface'] : palette['inverse-on-surface'];
+  const levels: ReadonlyArray<{ value: 0 | 1 | 2 | 3; label: string }> = [
+    { value: 0, label: '关' },
+    { value: 1, label: '1' },
+    { value: 2, label: '2' },
+    { value: 3, label: '3' },
+  ];
+  return (
+    <View testID={testID} className="flex-row items-center gap-1">
+      {levels.map((level) => {
+        const selected = level.value === value;
+        // 只有 1/2/3 选中时才用亮橙 primary；「关」选中退回中性（非强调）态。
+        const background = selected
+          ? level.value === 0
+            ? offSelectedBg
+            : palette.primary
+          : palette['surface-variant'];
+        const foreground = selected
+          ? level.value === 0
+            ? offSelectedFg
+            : palette['on-primary']
+          : palette['on-surface-variant'];
+        return (
+          <Keycap
+            key={level.value}
+            onPress={() => {
+              if (locked) return;
+              onChange(level.value);
+            }}
+            disabled={disabled}
+            accessibilityLabel={selected ? `${level.label}（当前）` : level.label}
+            className="flex-1 min-h-[44px] items-center justify-center rounded"
+            radius={6}
+            style={{
+              backgroundColor: background,
+              opacity: disabled ? 0.45 : pending ? 0.75 : 1,
+            }}>
+            <Text
+              className="text-[13px] font-label"
+              style={{ color: foreground }}
+              numberOfLines={1}
+              maxFontSizeMultiplier={1.15}>
+              {level.label}
+            </Text>
+          </Keycap>
+        );
+      })}
+      {pending ? (
+        <Text
+          className="text-[10px] font-label ml-1"
+          style={{ color: palette['accent-ink'] }}
+          numberOfLines={1}
+          maxFontSizeMultiplier={1.15}>
+          待确认
+        </Text>
+      ) : null}
+    </View>
   );
 }
 

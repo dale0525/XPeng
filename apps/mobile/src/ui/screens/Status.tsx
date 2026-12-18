@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { Text, View } from 'react-native';
-import type { VehicleStatus } from '@xpeng/protocol/src/vehicles';
+import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
+import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { ScreenScroll, SectionLabel } from '../components';
 import { usePalette } from '../../core/theme';
 import {
@@ -367,11 +368,27 @@ function Panel({ children }: { children: ReactNode }) {
 export function StatusScreen({
   status,
   bottomInset,
+  vehicle,
+  capabilityTypeCodeOverride = null,
+  caps: capsProp = null,
 }: {
   status: VehicleStatus | null;
   bottomInset: number;
+  /** 用于按车型能力展开座椅只读展示；未传时回退现有主驾展示。 */
+  vehicle?: Vehicle;
+  /** 仅调试接缝：只覆盖能力判定用的车型代号，不替换真实 vehicle。 */
+  capabilityTypeCodeOverride?: string | null;
+  /** 仅调试接缝：App 按覆盖车型 + function 预设算好的能力表透传；未传时组件自行解析。 */
+  caps?: CloudCapabilities | null;
 }) {
   const palette = usePalette();
+  // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
+  const caps =
+    capsProp ??
+    resolveCloudCapabilities({
+      vehicleTypeCode: capabilityTypeCodeOverride ?? vehicle?.vehicleTypeCode ?? '',
+      function: vehicle?.function,
+    });
   const charge = status?.instant?.charge;
   const odometer = status?.instant?.odometer;
   const tpms = status?.instant?.tpms;
@@ -400,6 +417,62 @@ export function StatusScreen({
   const remoteStart = power?.remote_start_status;
   const sentinel = ext?.soldier_camera_status;
   const sensitivity = ext?.sentinel_mode_sensitivity;
+
+  // 座椅只读展示：按车型能力展开已支持座区；无 vehicle 或无可支持座区时回退现有主驾展示。
+  const seatLevel = (v: number | undefined): string =>
+    v === undefined ? EMPTY : v > 0 ? `${v} 档` : '关';
+  const seatRows: Array<{ label: string; value: string }> = [];
+  if (vehicle) {
+    if (caps.driverSeatHeat)
+      seatRows.push({ label: '主驾加热', value: seatLevel(seat?.driver_seat_heat) });
+    if (caps.driverSeatWind)
+      seatRows.push({ label: '主驾通风', value: seatLevel(seat?.driver_seat_ventilation) });
+    if (caps.passengerSeatHeat)
+      seatRows.push({ label: '副驾加热', value: seatLevel(seat?.passenger_seat_heat) });
+    if (caps.passengerSeatWind)
+      seatRows.push({ label: '副驾通风', value: seatLevel(seat?.passenger_seat_ventilation) });
+    if (caps.backSeatHeat) {
+      seatRows.push({ label: '左后加热', value: seatLevel(seat?.left_rear_seat_heat) });
+      seatRows.push({ label: '右后加热', value: seatLevel(seat?.right_rear_seat_heat) });
+    }
+    if (caps.backSeatWind) {
+      seatRows.push({ label: '左后通风', value: seatLevel(seat?.left_rear_seat_ventilation) });
+      seatRows.push({ label: '右后通风', value: seatLevel(seat?.right_rear_seat_ventilation) });
+    }
+  }
+  if (seatRows.length === 0) {
+    seatRows.push({
+      label: '主驾座椅',
+      value:
+        seat === undefined
+          ? EMPTY
+          : `${seat.driver_seat_heat > 0 ? '加热开' : '加热关'} · ${
+              seat.driver_seat_ventilation > 0 ? '通风开' : '通风关'
+            }`,
+    });
+  }
+  const sysRows: Array<{ label: string; value: string }> = [
+    {
+      label: '远程启动',
+      value: remoteStart === undefined ? EMPTY : remoteStart === 1 ? '运行中' : '未启动',
+    },
+    {
+      label: '哨兵影像',
+      value: sentinel === undefined ? EMPTY : sentinel === 1 ? '开启' : '关闭',
+    },
+    {
+      label: '哨兵灵敏度',
+      value:
+        sensitivity === undefined
+          ? EMPTY
+          : (['低', '中', '高'] as const)[sensitivity - 1] ?? String(sensitivity),
+    },
+    {
+      label: '维修模式',
+      value: ext?.repairMode === undefined ? EMPTY : ext.repairMode === 1 ? '开启' : '关闭',
+    },
+    ...seatRows,
+  ];
 
   return (
     <ScreenScroll bottomInset={bottomInset}>
@@ -547,37 +620,14 @@ export function StatusScreen({
           05 // 低频只读状态
         </SectionLabel>
         <View className="border-t border-outline-variant">
-          <SpecRow
-            label="远程启动"
-            value={remoteStart === undefined ? EMPTY : remoteStart === 1 ? '运行中' : '未启动'}
-          />
-          <SpecRow
-            label="哨兵影像"
-            value={sentinel === undefined ? EMPTY : sentinel === 1 ? '开启' : '关闭'}
-          />
-          <SpecRow
-            label="哨兵灵敏度"
-            value={
-              sensitivity === undefined
-                ? EMPTY
-                : (['低', '中', '高'] as const)[sensitivity - 1] ?? String(sensitivity)
-            }
-          />
-          <SpecRow
-            label="维修模式"
-            value={ext?.repairMode === undefined ? EMPTY : ext.repairMode === 1 ? '开启' : '关闭'}
-          />
-          <SpecRow
-            label="主驾座椅"
-            value={
-              seat === undefined
-                ? EMPTY
-                : `${seat.driver_seat_heat > 0 ? '加热开' : '加热关'} · ${
-                    seat.driver_seat_ventilation > 0 ? '通风开' : '通风关'
-                  }`
-            }
-            last
-          />
+          {sysRows.map((row, index) => (
+            <SpecRow
+              key={row.label}
+              label={row.label}
+              value={row.value}
+              last={index === sysRows.length - 1}
+            />
+          ))}
         </View>
       </View>
     </ScreenScroll>

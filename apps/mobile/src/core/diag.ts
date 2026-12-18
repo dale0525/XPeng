@@ -2,8 +2,10 @@
  * 脱敏诊断日志的 App 侧出口：一个进程级脱敏器 + 统一的落盘入口。
  *
  * 脱敏规则本身在 `@xpeng/protocol/src/diagnostic-log` 里（纯函数、有单测）；这里只做
- * 四件事：持有本次进程的盐、把事件行交给 `xpLog` 写进 `XpengLog`、拼导出文件头、
- * 提供 W4 新增的 4 个明细行出口（cap / fallback / ctl + 明细级别闸门）。
+ * 三件事：持有本次进程的盐、把事件行交给 `xpLog` 写进 `XpengLog`、拼导出文件头；
+ * 另有 W4 的 4 个明细行出口（cap / fallback / ctl + 明细级别闸门）与 W7b 的 7 个
+ * 云控 / 体检快照出口（4 类云控行与 3 类快照行都不受闸门，恒写；闸门只管 BLE 明细
+ * 的 fallback / ctl 两行）。
  *
  * 注意：一次性钥匙材料在服务端 `authDataList` 里实际是 **Base64 编码**，前缀为
  * `base64("XPBKTH")`，不是字面 `XPBKTH`；hex 落盘形态以 `5850424b5448`（hex("XPBKTH")）
@@ -18,10 +20,24 @@
  * 同一约定：Metro 里照常解析依赖，Node 里取不到就退化成静默丢弃。
  */
 import {
+  cloudAckLogLine,
+  cloudCommandLogLine,
+  cloudDiffLogLine,
+  cloudRejectLogLine,
   createRedactor,
   diagnosticFileHeader,
+  remoteCapabilitiesLogLine,
+  statusSchemaLogLine,
+  vehicleFunctionsLogLine,
+  type CloudAckLogInput,
+  type CloudCommandLogInput,
+  type CloudDiffLogInput,
+  type CloudRejectLogInput,
   type DiagnosticRedactor,
+  type RemoteCapabilitiesLogInput,
+  type StatusSchemaLogInput,
   type VehicleDiagnosticInput,
+  type VehicleFunctionsLogInput,
 } from '@xpeng/protocol/src/diagnostic-log.ts';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 
@@ -114,9 +130,12 @@ export function diagLog(line: string): void {
 /**
  * 明细级别闸门：false 时 `diagBleFallback` / `diagBleCommand` 直接 return。
  *
- * `diagBleCapability`（cap 行）**不受此闸门限制**：车型能力概况是切车时就该必写一条的
- * 低频事实，它不随明细开关变化，关掉明细也不该让它消失（否则「这辆车到底被判定成哪档
- * 能力」就无从查起）。默认 true：日志默认开，明细默认跟着走。
+ * 只约束 BLE 明细（fallback / ctl）两行：它们随蓝牙 verbose 开关走。
+ * `diagBleCapability`（cap 行）、4 类云控行与 3 类体检快照行**都不受此闸门限制**：
+ * cap 行是切车就该必写一条的低频事实；云控行服务的是全部车型（含 19 款不在 BLE
+ * 能力表里的云端车型，它们的 bleTier 是 unsupported、会把闸门关掉，复用闸门就等于
+ * 静默吞掉这些车主唯一能提供的云控证据）；快照行是每 vin 每会话一次的事实。
+ * 默认 true：日志默认开，明细默认跟着走。
  */
 let detailEnabled = true;
 export function setDiagDetail(enabled: boolean): void {
@@ -163,6 +182,48 @@ export function diagBleCommand(fields: {
     `ctl cmd=${fields.commandCode} ack=${fields.ackCode} msgId=${msgId} ` +
     `controlId=${controlId} controlState=${controlState}`,
   );
+}
+
+// ---- 云控日志行出口（Issue #11 §1.6）-------------------------------------------------
+//
+// 4 类云控观察行（下发 / 回执 / 拒收 / 回读差异）**不受**明细闸门限制：恒写。
+// 它们不是蓝牙明细，而是全部车型（含 19 款不在 BLE 能力表里的云端车型，其 bleTier 为
+// unsupported → 闸门会被关掉）唯一能提供的云控证据，Spec §1.6 也没要求它们受蓝牙明细
+// 开关约束。事件文本由 protocol 的 `*LogLine(redactor, input)` 构造（构造时已过
+// `redactor.text`），这里再交给 `diagLog`，由 `diagLog` 内的 `redactor.text` 双保险。
+
+export function diagCloudCommand(input: CloudCommandLogInput): void {
+  diagLog(cloudCommandLogLine(redactor, input));
+}
+
+export function diagCloudAck(input: CloudAckLogInput): void {
+  diagLog(cloudAckLogLine(redactor, input));
+}
+
+export function diagCloudReject(input: CloudRejectLogInput): void {
+  diagLog(cloudRejectLogLine(redactor, input));
+}
+
+export function diagCloudDiff(input: CloudDiffLogInput): void {
+  diagLog(cloudDiffLogLine(redactor, input));
+}
+
+// ---- 体检快照行出口（Issue #11 §1.6）-------------------------------------------------
+//
+// 3 类只读体检快照（vehicle.function 全量键值 / 状态字段目录 / 官方远程能力键）**不受**
+// 明细闸门限制：与 `diagBleCapability` 一致，切车即写。调用方（W4）负责按「每 vin 每
+// 会话一次」去重，本层不重复去重。
+
+export function diagVehicleFunctions(input: VehicleFunctionsLogInput): void {
+  diagLog(vehicleFunctionsLogLine(redactor, input));
+}
+
+export function diagStatusSchema(input: StatusSchemaLogInput): void {
+  diagLog(statusSchemaLogLine(redactor, input));
+}
+
+export function diagRemoteCapabilities(input: RemoteCapabilitiesLogInput): void {
+  diagLog(remoteCapabilitiesLogLine(redactor, input));
 }
 
 /**

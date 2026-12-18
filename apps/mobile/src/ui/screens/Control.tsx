@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { bleTrunkSupported, straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
-import type { CustomCommandId } from '../../core/quick-commands';
+import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
+import { effectiveQuickCommands, type CustomCommandId } from '../../core/quick-commands';
 import { usePalette, useScheme } from '../../core/theme';
 import { FeedbackBar, Keycap, ScreenScroll, SpinnerIcon } from '../components';
 import { Icon, type IconName } from '../icons';
@@ -11,6 +12,7 @@ import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner, type CommandOutco
 import { fiveDoorText, windowPercent } from '../vehicle-summary';
 import { quickCommandId } from '../quick-dispatch';
 import { RemoteStartBanner } from '../remote-start-banner';
+import { TrunkConfirmSheet } from './TrunkConfirmSheet';
 import { REMOTE_START_SHOW_LOCK_NOW } from '../../core/remote-start-service';
 import { bannerVisible, formatMMSS } from '../../core/remote-start';
 import { vehicleImageSource } from '../../core/vehicle-image';
@@ -32,6 +34,8 @@ const QUICK_META: Record<CustomCommandId, { label: string; icon: IconName }> = {
   sentinelOn: { label: '哨兵模式', icon: 'shield' },
   horn: { label: '鸣笛', icon: 'volume_up' },
   tailgateOpen: { label: '电动尾门', icon: 'luggage' },
+  defrostFront: { label: '前挡除霜', icon: 'ac_unit' },
+  defrostRear: { label: '后挡除霜', icon: 'heat' },
   tempPark: { label: '开启临停', icon: 'local_parking' },
   remoteStart: { label: '远程启动', icon: 'power_settings_new' },
 };
@@ -56,6 +60,10 @@ export function ControlScreen(props: {
    * 命令下发仍走下面的 useCommandRunner(vehicle)，切模拟车型只改界面呈现、不改真实车控路由。
    */
   capabilityTypeCodeOverride?: string | null;
+  /**
+   * 仅调试接缝：App 按覆盖车型 + function 预设算好的能力表透传；未传时组件按真实 vehicle 解析。
+   */
+  caps?: CloudCapabilities | null;
   status: VehicleStatus | null;
   bottomInset: number;
   /** 当前车「本车蓝牙数字钥匙」总开关；null=尚未读到（冷启动占位）。 */
@@ -80,6 +88,7 @@ export function ControlScreen(props: {
   const {
     vehicle,
     capabilityTypeCodeOverride,
+    caps: capsProp = null,
     status,
     bottomInset,
     bleKeyEnabled,
@@ -105,6 +114,7 @@ export function ControlScreen(props: {
   const bleConnected = useBleConnected();
   const runner = useCommandRunner(vehicle);
   const [temp, setTemp] = useState<number | null>(null);
+  const [trunkConfirmVisible, setTrunkConfirmVisible] = useState(false);
 
   const i = status?.instant;
   const d = i?.door;
@@ -122,10 +132,19 @@ export function ControlScreen(props: {
   const tailgateOpen = (d?.trunk_ajar_st ?? 0) > 0;
   // 能力判定用 judgeCode：调试接缝可覆盖车型代号；真实下发仍用上面的 vehicle。
   const judgeCode = capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode;
+  // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
+  const caps =
+    capsProp ??
+    resolveCloudCapabilities({
+      vehicleTypeCode: capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode,
+      function: vehicle.function,
+    });
   const bleV2 = bleTrunkSupported(judgeCode);
   const summonSupported = straightSummonSupported(judgeCode);
   // 理论车型不常驻建连，但材料就绪时尾门可单次按需建连。
   const trunkLinkReady = bleConnected || bleContextReady;
+  // 尾门支持 = 蓝牙（二代）或 云端 mqttTrunk 任一为真。云端-only 不要求蓝牙就绪。
+  const trunkSupported = bleV2 || caps.mqttTrunk;
   const summonBlocked = bleKeyEnabled === false || !bleConnected;
 
   const remoteTemp = h?.hvac_temp;
@@ -171,25 +190,31 @@ export function ControlScreen(props: {
       tailgateOpen,
       sentinelOn,
       hvacOn: h?.hvac_on === 1,
+      defrostOn: (h?.hvac_defrost ?? 0) > 0,
     });
     return commandId ? runner.stateOf(commandId) : 'idle';
   }
 
   function runQuick(id: CustomCommandId) {
     if (id === 'tailgateOpen') {
-      if (!bleV2) {
+      if (!trunkSupported) {
         onUnsupported('电动尾门');
         return;
       }
-      if (bleKeyEnabled === false) {
-        onUnsupported('电动尾门（蓝牙钥匙已关闭）');
-        return;
+      // 仅无云端通道（!caps.mqttTrunk）时才要求蓝牙条件：有云端兜底的车型蓝牙关/未就绪
+      // 不置灰也不拦截，点击直接确认后由路由自动兜底云端。
+      if (!caps.mqttTrunk && bleV2) {
+        if (bleKeyEnabled === false) {
+          onUnsupported('电动尾门（蓝牙钥匙已关闭）');
+          return;
+        }
+        if (!trunkLinkReady) {
+          onUnsupported('电动尾门（需蓝牙连接）');
+          return;
+        }
       }
-      if (!trunkLinkReady) {
-        onUnsupported('电动尾门（需蓝牙连接）');
-        return;
-      }
-      void runner.runId(tailgateOpen ? 'trunk.close' : 'trunk.open');
+      // 开/关都需二次确认，由确认抽屉按实时状态决定方向。
+      setTrunkConfirmVisible(true);
       return;
     }
     if (id === 'tempPark') {
@@ -201,6 +226,7 @@ export function ControlScreen(props: {
       tailgateOpen,
       sentinelOn,
       hvacOn: h?.hvac_on === 1,
+      defrostOn: (h?.hvac_defrost ?? 0) > 0,
     });
     if (commandId) void runner.runId(commandId);
   }
@@ -225,7 +251,12 @@ export function ControlScreen(props: {
   };
 
   const disabledFor = (id: CustomCommandId): boolean => {
-    if (id === 'tailgateOpen') return !bleV2 || bleKeyEnabled === false || !trunkLinkReady;
+    if (id === 'tailgateOpen') {
+      return (
+        !trunkSupported ||
+        (!caps.mqttTrunk && bleV2 && (bleKeyEnabled === false || !trunkLinkReady))
+      );
+    }
     return false;
   };
 
@@ -246,7 +277,8 @@ export function ControlScreen(props: {
       : null);
 
   return (
-    <ScreenScroll bottomInset={bottomInset}>
+    <>
+      <ScreenScroll bottomInset={bottomInset}>
       {/* 车图展台 */}
       <View className="w-full">
         <View className="w-full" style={{ height: 168 }}>
@@ -329,7 +361,7 @@ export function ControlScreen(props: {
           </Pressable>
         </View>
         <View className="flex-row gap-2">
-          {quickCommands.slice(0, 4).map((id) => {
+          {effectiveQuickCommands(quickCommands, caps, trunkSupported).map(({ id, supported }) => {
             if (id === 'remoteStart') {
               return (
                 <RemoteStartKeycap
@@ -343,7 +375,7 @@ export function ControlScreen(props: {
             }
             const pending = stateFor(id) === 'pending';
             const active = activeFor(id);
-            const disabled = disabledFor(id);
+            const disabled = !supported || disabledFor(id);
             // 中控锁不是「选中态」而是风险指示器：已解锁用 error 红警示，已锁止与未同步
             // 都回到常态铝面板底。其余快捷键保持原有的「已开启 = primary」语义。
             const risk = id === 'doorLock' && unlocked;
@@ -364,7 +396,7 @@ export function ControlScreen(props: {
               return (
                 <Pressable
                   key={id}
-                  onPress={() => runQuick(id)}
+                  onPress={() => (supported ? runQuick(id) : onUnsupported('当前车型不支持'))}
                   accessibilityRole="button"
                   accessibilityLabel={QUICK_META[id].label}
                   testID={`quick-keycap-${id}`}
@@ -539,7 +571,14 @@ export function ControlScreen(props: {
           <FeedbackBar kind={feedback.kind} text={feedback.text} testID="feedback-bar" />
         </View>
       ) : null}
-    </ScreenScroll>
+      </ScreenScroll>
+      <TrunkConfirmSheet
+        visible={trunkConfirmVisible}
+        vehicle={vehicle}
+        status={status}
+        onClose={() => setTrunkConfirmVisible(false)}
+      />
+    </>
   );
 }
 

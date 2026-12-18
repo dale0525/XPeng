@@ -66,6 +66,8 @@ export const LIGHT_COLORS: Record<string, string> = {
   'on-warning-container': '#78350F',
   'remote-start-track': '#DCD8D0',
   'warning-track': '#EED39A',
+  // 橙色小字（「待确认」/「导出诊断日志」）在浅色底上 ≥4.5:1 的可读前景。
+  'accent-ink': '#AE3000',
 };
 
 /**
@@ -131,6 +133,8 @@ export const DARK_COLORS: Record<string, string> = {
   'on-warning-container': '#FDE68A',
   'remote-start-track': '#4A4842',
   'warning-track': '#5C4314',
+  // 橙色小字（「待确认」/「导出诊断日志」）在暗色底上 ≥4.5:1 的可读前景。
+  'accent-ink': '#FF7A45',
 };
 
 /** 转成 NativeWind `vars()` 需要的 `--c-*` 键名。 */

@@ -1,22 +1,65 @@
 /**
  * 车控指令执行的共享状态：pending / success / failed / unconfirmed 与 3 秒反馈。
  *
- * 车控页、空调 Sheet、车身控制 Sheet 都从这里下发，避免三处各写一套超时、
+ * 车控页、空调 Sheet、车身控制 Sheet、尾门确认抽屉都从这里下发，避免各写一套超时、
  * 蓝牙兜底与回读逻辑。
+ *
+ * 自 Issue #11 起，云端有状态回读的指令（尾门 / 前·后除霜 / 座椅）走 §1.3 的通用
+ * 防闪回状态机（reducer 在 `@xpeng/protocol/src/pending-command`）：下发后进入「已下发·
+ * 待确认」乐观态，55 秒窗口内旧状态推送不得把控件冲回旧值，直到读回匹配 / 回执拒收 /
+ * 超时。方向盘 / 后视镜无回读字段，只按回执语义结算。无回读映射的既有指令（门锁 / 窗 /
+ * 空调 / 极速 / 哨兵 / 闪灯）保持旧行为。
+ *
+ * P2-2 / P1-2：`states / pending / feedback` 不再是组件局部状态，而是**按 vin 的模块级
+ * store**（`useSyncExternalStore` 订阅）。同一辆车上挂着的多个 `useCommandRunner(vehicle)`
+ * 实例（车控页 / 空调 / 车身 / 尾门抽屉）共享同一份 pending 与反馈——尾门在抽屉里
+ * pending 时，车控页快捷位查同一 commandId 也能看到「待确认」，超时文案不再落进一个
+ * 已关闭的组件里。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { COMMANDS, TEMP_PARK_COMMAND, setTemperature } from '@xpeng/protocol/src/commands';
-import { sendVehicleCommand, isBleOnlyCommand } from '@xpeng/protocol/src/ble-v2-routing';
-import type { Vehicle } from '@xpeng/protocol/src/vehicles';
+import {
+  bleV2CommandCode,
+  isBleOnlyCommand,
+  sendVehicleCommand,
+} from '@xpeng/protocol/src/ble-v2-routing';
+import { bleFindCarViaBle, bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
+import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
+import {
+  DELAYED_READS_MS,
+  PENDING_WINDOW_MS,
+  createPendingState,
+  displayValueFor,
+  reducePending,
+  type PendingEntry,
+  type PendingEvent,
+  type PendingState,
+  type PendingTransition,
+} from '@xpeng/protocol/src/pending-command';
 import { carLink } from '../core/car';
 import { bleLink, effectiveBleEnabled } from '../core/ble';
+import { diagCloudAck, diagCloudCommand, diagCloudDiff, diagCloudReject } from '../core/diag';
+import { debugSimFor, type DebugCommandSim } from '../core/debug-seams';
 
 export type CommandOutcome = 'idle' | 'pending' | 'success' | 'failed' | 'unconfirmed';
 
 export interface CommandFeedback {
   kind: 'success' | 'failed' | 'unconfirmed';
   text: string;
+}
+
+/** 防闪回规格：一条指令如何判定「真的生效」。 */
+export interface PendingSpec {
+  kind: 'readback' | 'receipt-only';
+  /** 能力名，供日志/反馈。 */
+  capability: string;
+  /** 回读字段路径（receipt-only 无）。 */
+  field?: string;
+  /** 期望值（0/1 或 0–3 档）。 */
+  expected?: number;
+  /** 下发前已知值（除霜共用字段据此降级为纯回执语义）。 */
+  prior?: number;
 }
 
 const DEFS: Record<string, CommandDef> = Object.fromEntries(
@@ -37,55 +80,550 @@ function temperatureCommand(celsius: number): CommandDef {
   };
 }
 
+// ---- 纯逻辑块（Node 单测直接从源码抽出执行，勿在块内引用模块级运行时状态）----------
+
+/** 座椅座区 → 回读字段中段（`driver` / `passenger` / `left_rear` / `right_rear`）。 */
+const SEAT_ZONE_FIELD: Record<string, string> = {
+  driver: 'driver',
+  passenger: 'passenger',
+  leftRear: 'left_rear',
+  rightRear: 'right_rear',
+};
+
+/** 按点路径取数值；任一层缺失或非数值返回 undefined。 */
+function readNestedNumber(status: unknown, field: string): number | undefined {
+  let cur: unknown = status;
+  for (const segment of field.split('.')) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[segment];
+  }
+  return typeof cur === 'number' ? cur : undefined;
+}
+
+/** 构造只含单字段的状态对象（Debug Seam 模拟回读用）。 */
+function statusWithField(field: string, value: number): VehicleStatus {
+  const root: Record<string, unknown> = {};
+  const parts = field.split('.');
+  let cur = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const next: Record<string, unknown> = {};
+    cur[parts[i]] = next;
+    cur = next;
+  }
+  cur[parts[parts.length - 1]] = value;
+  return root as unknown as VehicleStatus;
+}
+
+/** `msgContent` 里取有限数值；缺失或非数值返回 undefined（日志里由 `-` 占位）。 */
+function numberField(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 把一条指令映射为防闪回规格；无映射返回 `null`（保持旧行为）。
+ *
+ * 纯函数（只读 `def` 与传入的当前 `status`），便于 Node 侧静态核对契约。
+ */
+export function pendingSpecFor(def: CommandDef, status: VehicleStatus | null): PendingSpec | null {
+  const id = def.id;
+  if (id === 'trunk.open') {
+    return { kind: 'readback', capability: 'mqttTrunk', field: 'instant.door.trunk_ajar_st', expected: 1 };
+  }
+  if (id === 'trunk.close') {
+    return { kind: 'readback', capability: 'mqttTrunk', field: 'instant.door.trunk_ajar_st', expected: 0 };
+  }
+
+  const defrost = /^hvac\.defrost(Front|Rear)\.(on|off)$/.exec(id);
+  if (defrost) {
+    const on = defrost[2] === 'on';
+    const field = 'instant.hvac.hvac_defrost';
+    const prior = readNestedNumber(status, field);
+    return {
+      kind: 'readback',
+      capability: 'defrost',
+      field,
+      expected: on ? 1 : 0,
+      ...(prior === undefined ? {} : { prior }),
+    };
+  }
+
+  const seat = /^seat\.(driver|passenger|leftRear|rightRear)\.(heat|vent)$/.exec(id);
+  if (seat) {
+    const zone = SEAT_ZONE_FIELD[seat[1]];
+    const kind = seat[2];
+    const field = `instant.seat.${zone}_seat_${kind === 'heat' ? 'heat' : 'ventilation'}`;
+    const expected = typeof def.msgContent?.mode === 'number' ? def.msgContent.mode : undefined;
+    if (expected === undefined) return null;
+    const prior = readNestedNumber(status, field);
+    return {
+      kind: 'readback',
+      capability: kind === 'heat' ? 'seatHeat' : 'seatWind',
+      field,
+      expected,
+      ...(prior === undefined ? {} : { prior }),
+    };
+  }
+
+  if (id === 'mirror.heatOn' || id === 'mirror.heatOff') {
+    return { kind: 'receipt-only', capability: 'mirrorHeat' };
+  }
+  if (id === 'steering.heatOn' || id === 'steering.heatOff') {
+    return { kind: 'receipt-only', capability: 'steeringHeat' };
+  }
+
+  // 门锁 / 窗 / 空调 / 极速 / 哨兵 / 闪灯等保持旧行为。
+  return null;
+}
+
+/**
+ * 某回读字段的 UI 乐观值（contracts.md `pendingField` 契约）。
+ *
+ * 同一 field 可能同时有多条 pending（例如前/后除霜共用 `hvac_defrost`），按 `issuedAt`
+ * 取**最新**一条，避免命中旧指令（P2-3）。命中后复用 protocol 的 `displayValueFor`
+ * （按 key 精确匹配该 entry），不再另写一套语义（P3-1）。
+ */
+export function pendingFieldValue(
+  state: PendingState,
+  field: string,
+  readback: number | undefined,
+): { value: number | undefined; pending: boolean } {
+  let latest: PendingEntry | undefined;
+  for (const entry of Object.values(state.entries)) {
+    if (entry.field !== field || entry.expected === undefined) continue;
+    if (!latest || entry.issuedAt >= latest.issuedAt) latest = entry;
+  }
+  if (!latest) return { value: readback, pending: false };
+  const view = displayValueFor(state, latest.key, field, readback);
+  return { value: view.value, pending: view.pending };
+}
+
+/**
+ * 云控日志里的能力名（`cloudcmd` / `cloudack` / `cloudreject` / `clouddiff` 的 `cap=`）。
+ *
+ * 有防闪回规格的指令直接用规格里的能力名（保证四类行与 `clouddiff` 的 cap 一致）；
+ * 其余旧指令按指令族归并，避免 `cap=-` 这种无法 grep 的空值。
+ */
+export function cloudCapabilityFor(def: CommandDef, spec: PendingSpec | null): string {
+  if (spec) return spec.capability;
+  const id = def.id;
+  if (id.startsWith('door.')) return 'door';
+  if (id.startsWith('window.')) return 'window';
+  if (id === 'shade.open' || id === 'shade.close') return 'shade';
+  if (id === 'hvac.temp') return 'hvacTemp';
+  if (id.startsWith('hvac.')) return 'hvac';
+  if (id.startsWith('light.')) return 'light';
+  if (id.startsWith('sentinel.')) return 'sentinel';
+  if (id === 'temp.park') return 'tempPark';
+  return def.group;
+}
+
+/** 座椅指令的座区 `cmd_type`（`zone=` 日志字段）；非座椅指令返回 undefined。 */
+export function commandZone(def: CommandDef): number | undefined {
+  if (!/^seat\.(driver|passenger|leftRear|rightRear)\.(heat|vent)$/.test(def.id)) return undefined;
+  return numberField(def.msgContent.cmd_type);
+}
+
+/** 从结果错误文案里还原车端/蓝牙回执码（`车辆返回 40101` / `BLE acknowledgement code: 163`）。 */
+export function resultCode(error: string | undefined): number | undefined {
+  if (!error) return undefined;
+  const match = /BLE acknowledgement code:\s*(\d+)/.exec(error) ?? /车辆返回\s*(\d+)/.exec(error);
+  return match ? Number(match[1]) : undefined;
+}
+
+/** Debug Seam 总开关（仅 `__DEV__` 下由 App 同步；Release 折叠无效）。 */
+let debugSeamsEnabled = false;
+export function setCommandRunnerDebugSeams(enabled: boolean): void {
+  debugSeamsEnabled = enabled;
+}
+
 export function useBleConnected(): boolean {
   const [connected, setConnected] = useState(bleLink.uiState.connected);
   useEffect(() => bleLink.subscribe((state) => setConnected(state.connected)), []);
   return connected;
 }
 
-export function useCommandRunner(vehicle: Vehicle) {
-  const [states, setStates] = useState<Record<string, CommandOutcome>>({});
-  const [feedback, setFeedback] = useState<CommandFeedback | null>(null);
-  const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const readTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+// ---- 按 vin 共享的进程级 store（P2-2 / P1-2）------------------------------------------
+//
+// 车控页、空调 Sheet、车身控制 Sheet、尾门确认抽屉各挂一个 `useCommandRunner(vehicle)`，
+// 但它们操作的是同一辆车：pending / 反馈必须共享。这里按 vin 建一份模块级 store，组件
+// 通过 `useSyncExternalStore` 订阅同一份快照；定时器（3 秒回收 / 55 秒超时 / 8·30·56 秒
+// 延迟回读 / Debug Seam 回读）也挂在 store 上，切车与断连时统一清掉。
 
-  useEffect(() => () => {
-    if (clearTimer.current) clearTimeout(clearTimer.current);
-    if (readTimer.current) clearTimeout(readTimer.current);
-  }, []);
+export interface CommandRunnerSnapshot {
+  states: Record<string, CommandOutcome>;
+  feedback: CommandFeedback | null;
+  pending: PendingState;
+}
 
-  const run = useCallback(async (def: CommandDef): Promise<CommandOutcome> => {
-    // 理论车型不常驻建连：只要数字钥匙材料已就绪，就允许触发，由 executePreparedV2
-    // 走一次性连接（BleSession finally 必断），不能因为未持常驻连接就把尾门挡死。
-    if (isBleOnlyCommand(def.id) && !bleLink.uiState.connected && bleLink.contextState.kind !== 'ready') {
-      const text = !effectiveBleEnabled(vehicle)
-        ? '蓝牙钥匙已关闭，该指令需开启蓝牙钥匙后靠近车辆操作'
-        : '蓝牙未连接，该指令需要靠近车辆操作';
-      setFeedback({ kind: 'failed', text });
-      setStates((s) => ({ ...s, [def.id]: 'failed' }));
-      if (clearTimer.current) clearTimeout(clearTimer.current);
-      clearTimer.current = setTimeout(() => {
-        setStates((s) => ({ ...s, [def.id]: 'idle' }));
-        setFeedback(null);
-      }, 3000);
-      return 'failed';
+interface RunnerStore {
+  vin: string;
+  /** 真实车辆（下发用；Debug Seam 只改界面能力判定，绝不换这里）。 */
+  vehicle: Vehicle | null;
+  states: Record<string, CommandOutcome>;
+  feedback: CommandFeedback | null;
+  pending: PendingState;
+  snapshot: CommandRunnerSnapshot;
+  listeners: Set<() => void>;
+  clearTimer: ReturnType<typeof setTimeout> | null;
+  tickTimer: ReturnType<typeof setTimeout> | null;
+  delayedTimers: Array<ReturnType<typeof setTimeout>>;
+  debugTimers: Array<ReturnType<typeof setTimeout>>;
+  wired: boolean;
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => CommandRunnerSnapshot;
+}
+
+const stores = new Map<string, RunnerStore>();
+/** 最近一次有组件挂载的 vin：切车（vin 变化）时用它找回旧车 store 做 reset。 */
+let activeVin: string | null = null;
+
+function emit(store: RunnerStore): void {
+  store.snapshot = { states: store.states, feedback: store.feedback, pending: store.pending };
+  for (const listener of [...store.listeners]) listener();
+}
+
+function clearStoreTimers(store: RunnerStore): void {
+  for (const timer of store.delayedTimers) clearTimeout(timer);
+  store.delayedTimers = [];
+  for (const timer of store.debugTimers) clearTimeout(timer);
+  store.debugTimers = [];
+  if (store.clearTimer) {
+    clearTimeout(store.clearTimer);
+    store.clearTimer = null;
+  }
+  if (store.tickTimer) {
+    clearTimeout(store.tickTimer);
+    store.tickTimer = null;
+  }
+}
+
+/** 清空 pending / 视觉态并撤掉所有定时器（断连、切车）。 */
+function resetStore(store: RunnerStore): void {
+  const { state } = reducePending(store.pending, { type: 'reset' });
+  store.pending = state;
+  clearStoreTimers(store);
+  store.states = {};
+  store.feedback = null;
+  emit(store);
+}
+
+function setStoreState(store: RunnerStore, id: string, outcome: CommandOutcome): void {
+  store.states = { ...store.states, [id]: outcome };
+  emit(store);
+}
+
+function setStoreFeedback(store: RunnerStore, feedback: CommandFeedback | null): void {
+  store.feedback = feedback;
+  emit(store);
+}
+
+/** 3 秒把某条指令的视觉态收回 idle 并清反馈（沿用旧行为）。 */
+function scheduleIdleClear(store: RunnerStore, id: string): void {
+  if (store.clearTimer) clearTimeout(store.clearTimer);
+  store.clearTimer = setTimeout(() => {
+    store.states = { ...store.states, [id]: 'idle' };
+    store.feedback = null;
+    emit(store);
+  }, 3000);
+}
+
+/** 把 reducer 产出的迁移落到 UI（状态 + 反馈 + 3 秒回收），并补 clouddiff 日志。 */
+function applyTransitions(store: RunnerStore, transitions: PendingTransition[]): void {
+  if (!transitions.length) return;
+  for (const t of transitions) {
+    const outcome: CommandOutcome =
+      t.outcome === 'confirmed' ? 'success' : t.outcome === 'failed' ? 'failed' : 'unconfirmed';
+    store.states = { ...store.states, [t.commandId]: outcome };
+    const label = DEFS[t.commandId]?.label;
+    store.feedback = { kind: outcome, text: label ? `${label} · ${t.text}` : t.text };
+    // P0-1：回读档位与期望不一致（例如期望 2 档、车端实际 3 档）时记 clouddiff，
+    // 便于社区按字段纠偏（Spec §1.3 第 4 条 / Key Scenario 4）。
+    if (t.diff) {
+      diagCloudDiff({
+        capability: t.capability,
+        commandId: t.commandId,
+        field: t.diff.field,
+        expect: t.diff.expect,
+        read: t.diff.read,
+        elapsedSec: t.diff.elapsedSec,
+      });
+    }
+  }
+  emit(store);
+  if (store.clearTimer) clearTimeout(store.clearTimer);
+  store.clearTimer = setTimeout(() => {
+    const next = { ...store.states };
+    for (const t of transitions) if (next[t.commandId] !== 'idle') next[t.commandId] = 'idle';
+    store.states = next;
+    store.feedback = null;
+    emit(store);
+  }, 3000);
+}
+
+/** 到最近一个 pendingUntil 时派发 tick，逐条结算超时。 */
+function scheduleTick(store: RunnerStore): void {
+  if (store.tickTimer) {
+    clearTimeout(store.tickTimer);
+    store.tickTimer = null;
+  }
+  const entries = Object.values(store.pending.entries);
+  if (!entries.length) return;
+  const soonest = Math.min(...entries.map((entry) => entry.pendingUntil));
+  const delay = Math.max(0, soonest - Date.now());
+  store.tickTimer = setTimeout(() => {
+    store.tickTimer = null;
+    applyEvent(store, { type: 'tick', now: Date.now() });
+  }, delay);
+}
+
+/** 派发一个 reducer 事件并处理副作用。 */
+function applyEvent(store: RunnerStore, event: PendingEvent): void {
+  const { state, transitions } = reducePending(store.pending, event);
+  store.pending = state;
+  emit(store);
+  applyTransitions(store, transitions);
+  scheduleTick(store);
+}
+
+function clearDelayedTimers(store: RunnerStore): void {
+  for (const timer of store.delayedTimers) clearTimeout(timer);
+  store.delayedTimers = [];
+}
+
+/** 延迟主动回读：8s / 30s / 56s 三次，弥补车端慢推送。 */
+function scheduleDelayedReads(store: RunnerStore): void {
+  clearDelayedTimers(store);
+  for (const ms of DELAYED_READS_MS) {
+    const timer = setTimeout(() => {
+      carLink.readStatus().catch(() => {});
+    }, ms);
+    store.delayedTimers.push(timer);
+  }
+}
+
+/**
+ * 本次下发实际走的是哪条通道（`cloudcmd` 的 `src=` 字段）。
+ *
+ * `sendVehicleCommand` 只回结果、不回传所选分支，这里按与路由同源的判据还原：
+ * - 蓝牙数字钥匙总开关关闭 → 云端；
+ * - 闪灯且车型不支持蓝牙寻车 → 云端（路由直走云端）；
+ * - 指令没有 BLE 命令码（云端专属：除霜 / 座椅 / 后视镜 / 方向盘等）→ 云端；
+ * - 其余蓝牙可执行指令在「链路已连接或材料已就绪」时判为 ble，否则云端。
+ */
+function commandSource(def: CommandDef, vehicle: Vehicle): 'ble' | 'cloud' {
+  if (!effectiveBleEnabled(vehicle)) return 'cloud';
+  if (def.id === 'light.flash' && !bleFindCarViaBle(vehicle.vehicleTypeCode)) return 'cloud';
+  const bleCapable =
+    bleV2CommandCode(def.id) !== undefined ||
+    ((def.id === 'trunk.open' || def.id === 'trunk.close') && bleTrunkSupported(vehicle.vehicleTypeCode));
+  if (!bleCapable) return 'cloud';
+  return bleLink.uiState.connected || bleLink.contextState.kind === 'ready' ? 'ble' : 'cloud';
+}
+
+/**
+ * 一次下发的结果落 `cloudcmd` / `cloudack` /（失败时）`cloudreject` 三类云控观察行（P0-1）。
+ *
+ * 必须在 `sendVehicleCommand` 返回后调用：`msgId` 由 carLink 在组帧时生成，只有返回后
+ * 才拿得到，写进 `cloudcmd` 的 `ref=` 才能与 `cloudack` 的 `ref=` 对上（同一短哈希）。
+ */
+function logCloudOutcome(
+  vehicle: Vehicle | null,
+  def: CommandDef,
+  spec: PendingSpec | null,
+  result: { ok: boolean; msgId: string; error?: string; unconfirmed?: boolean },
+  startedAt: number,
+): void {
+  const capability = cloudCapabilityFor(def, spec);
+  const msgId = result.msgId || undefined;
+  const cmdType = numberField(def.msgContent.cmd_type);
+  const cmdValueRaw = def.msgContent.cmd_value;
+  const cmdValue =
+    typeof cmdValueRaw === 'number' || typeof cmdValueRaw === 'string' ? cmdValueRaw : undefined;
+  const mode = numberField(def.msgContent.mode);
+  const zone = commandZone(def);
+  diagCloudCommand({
+    capability,
+    commandId: def.id,
+    serviceType: def.serviceType,
+    ...(cmdType !== undefined ? { cmdType } : {}),
+    ...(cmdValue !== undefined ? { cmdValue } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(zone !== undefined ? { zone } : {}),
+    source: vehicle ? commandSource(def, vehicle) : 'cloud',
+    ...(msgId ? { msgId } : {}),
+  });
+  const code = resultCode(result.error);
+  diagCloudAck({
+    capability,
+    commandId: def.id,
+    ...(msgId ? { msgId } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ok: result.ok,
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+  });
+  if (!result.ok) {
+    diagCloudReject({
+      capability,
+      commandId: def.id,
+      ...(code !== undefined ? { code } : {}),
+      ...(result.error ? { message: result.error } : {}),
+    });
+  }
+}
+
+/** 每 vin 只接一次 carLink 订阅：状态推送喂 reducer，断连清 pending 与延迟定时器。 */
+function wireStore(store: RunnerStore): void {
+  if (store.wired) return;
+  store.wired = true;
+  // 断连（offline / idle）：reset pending 并清掉 8/30/56 秒延迟回读与超时定时器
+  // （Spec §1.3 第 6 条：切车或断连时 reset 全部 pending 并取消延迟 readStatus 定时器）。
+  carLink.subscribe((link) => {
+    if (link === 'offline' || link === 'idle') resetStore(store);
+  });
+  // 订阅车端状态推送：喂给 reducer 判定回读是否匹配。
+  carLink.subscribeStatus((status) => {
+    applyEvent(store, { type: 'status', status, now: Date.now() });
+  });
+}
+
+function createStore(vin: string): RunnerStore {
+  const pending = createPendingState();
+  const store: RunnerStore = {
+    vin,
+    vehicle: null,
+    states: {},
+    feedback: null,
+    pending,
+    snapshot: { states: {}, feedback: null, pending },
+    listeners: new Set(),
+    clearTimer: null,
+    tickTimer: null,
+    delayedTimers: [],
+    debugTimers: [],
+    wired: false,
+    subscribe: (listener) => {
+      store.listeners.add(listener);
+      return () => {
+        store.listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => store.snapshot,
+  };
+  wireStore(store);
+  return store;
+}
+
+function storeFor(vehicle: Vehicle): RunnerStore {
+  let store = stores.get(vehicle.vin);
+  if (!store) {
+    store = createStore(vehicle.vin);
+    stores.set(vehicle.vin, store);
+  }
+  // 真实下发永远用真实 vehicle（绝不换成模拟车型代号）。
+  store.vehicle = vehicle;
+  return store;
+}
+
+/** 下发一条指令；Debug Seam 命中时走模拟回执/回读（仅 UX 验收，不写真实云控日志）。 */
+async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandOutcome> {
+  const vehicle = store.vehicle;
+  if (!vehicle) return 'failed';
+  const spec = pendingSpecFor(def, carLink.status);
+  const sim: DebugCommandSim | null = __DEV__ && debugSeamsEnabled ? debugSimFor(def.id) : null;
+
+  // ── Debug Seam：跳过真实下发，按 sim 生成回执/回读（仅 UX 验收）──
+  if (sim) {
+    setStoreState(store, def.id, 'pending');
+    bleLink.logUserAction(`command ${def.id} tap (debug sim)`);
+    if (!spec) {
+      if (sim.receipt === 'reject') {
+        setStoreState(store, def.id, 'failed');
+        setStoreFeedback(store, { kind: 'failed', text: `${def.label} · 指令被车辆拒绝（调试模拟）` });
+        scheduleIdleClear(store, def.id);
+        return 'failed';
+      }
+      setStoreState(store, def.id, 'success');
+      setStoreFeedback(store, { kind: 'success', text: `${def.label} · 已下发（调试模拟）` });
+      scheduleIdleClear(store, def.id);
+      return 'success';
     }
 
-    setStates((s) => ({ ...s, [def.id]: 'pending' }));
-    bleLink.logUserAction(`command ${def.id} tap`);
+    const now = Date.now();
+    const entry: PendingEntry = {
+      key: def.id,
+      commandId: def.id,
+      capability: spec.capability,
+      kind: spec.kind,
+      ...(spec.field ? { field: spec.field } : {}),
+      ...(spec.expected !== undefined ? { expected: spec.expected } : {}),
+      ...(spec.prior !== undefined ? { prior: spec.prior } : {}),
+      issuedAt: now,
+      pendingUntil: now + PENDING_WINDOW_MS,
+    };
+    applyEvent(store, { type: 'issued', entry });
+    if (sim.receipt === 'reject') {
+      applyEvent(store, {
+        type: 'receipt',
+        key: def.id,
+        ok: false,
+        code: sim.code,
+        msg: `指令被车辆拒绝（调试模拟${sim.code !== undefined ? ` code=${sim.code}` : ''}）`,
+        now: Date.now(),
+      });
+      return 'failed';
+    }
+    applyEvent(store, { type: 'receipt', key: def.id, ok: true, now: Date.now() });
+    if (!store.pending.entries[def.id]) return 'success'; // receipt-only 已在回执结算
+    if (sim.noChange) return 'pending'; // 永不匹配，交由 55s 超时结算
+    if (sim.readbackValue !== undefined && spec.field) {
+      const timer = setTimeout(() => {
+        applyEvent(store, {
+          type: 'status',
+          status: statusWithField(spec.field as string, sim.readbackValue as number),
+          now: Date.now(),
+        });
+      }, sim.readbackDelayMs ?? 1000);
+      store.debugTimers.push(timer);
+    }
+    return 'pending';
+  }
+
+  // 理论车型不常驻建连：只要数字钥匙材料已就绪，就允许触发，由 executePreparedV2
+  // 走一次性连接（BleSession finally 必断），不能因为未持常驻连接就把尾门挡死。
+  // P3-3：`BLE_ONLY_V2_COMMAND_IDS` 当前为空（尾门已改走云端载荷），本守卫恒为 false，
+  // 保留作未来「纯蓝牙指令」的防御门，行为不变。
+  if (isBleOnlyCommand(def.id) && !bleLink.uiState.connected && bleLink.contextState.kind !== 'ready') {
+    const text = !effectiveBleEnabled(vehicle)
+      ? '蓝牙钥匙已关闭，该指令需开启蓝牙钥匙后靠近车辆操作'
+      : '蓝牙未连接，该指令需要靠近车辆操作';
+    setStoreFeedback(store, { kind: 'failed', text });
+    setStoreState(store, def.id, 'failed');
+    scheduleIdleClear(store, def.id);
+    return 'failed';
+  }
+
+  bleLink.logUserAction(`command ${def.id} tap`);
+  const startedAt = Date.now();
+
+  // ── 无防闪回映射：保持旧行为 ──
+  if (!spec) {
+    setStoreState(store, def.id, 'pending');
     const result = await sendVehicleCommand(vehicle, def, {
       send: (command) => carLink.send(command),
       executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
     });
+    logCloudOutcome(vehicle, def, null, result, startedAt);
     bleLink.logUserAction(
       `command ${def.id} result ok=${result.ok}${result.error ? ` err=${result.error}` : ''}`,
     );
 
     const outcome: CommandOutcome = result.ok
       ? 'success'
-      : result.unconfirmed ? 'unconfirmed' : 'failed';
-    setStates((s) => ({ ...s, [def.id]: outcome }));
-    setFeedback({
+      : result.unconfirmed
+        ? 'unconfirmed'
+        : 'failed';
+    setStoreState(store, def.id, outcome);
+    setStoreFeedback(store, {
       kind: outcome === 'success' ? 'success' : outcome === 'unconfirmed' ? 'unconfirmed' : 'failed',
       text: result.ok
         ? `${def.label} · 已下发`
@@ -93,59 +631,138 @@ export function useCommandRunner(vehicle: Vehicle) {
           ? `${def.label} · 已下发但未确认`
           : `${def.label} · ${result.error ?? '下发失败'}`,
     });
-
-    if (clearTimer.current) clearTimeout(clearTimer.current);
-    clearTimer.current = setTimeout(() => {
-      setStates((s) => ({ ...s, [def.id]: 'idle' }));
-      setFeedback(null);
-    }, 3000);
+    scheduleIdleClear(store, def.id);
 
     carLink.readStatus().catch(() => {});
-    if (readTimer.current) clearTimeout(readTimer.current);
-    readTimer.current = setTimeout(() => {
+    const timer = setTimeout(() => {
       carLink.readStatus().catch(() => {});
     }, 6000);
+    store.delayedTimers.push(timer);
     return outcome;
-  }, [vehicle]);
+  }
 
-  const runId = useCallback((id: string): Promise<CommandOutcome> | null => {
-    const def = DEFS[id];
-    if (!def) return null;
-    return run(def);
-  }, [run]);
+  // ── 有防闪回映射：issued → receipt，readback 期间保持 pending ──
+  setStoreState(store, def.id, 'pending');
+  const now = Date.now();
+  const entry: PendingEntry = {
+    key: def.id,
+    commandId: def.id,
+    capability: spec.capability,
+    kind: spec.kind,
+    ...(spec.field ? { field: spec.field } : {}),
+    ...(spec.expected !== undefined ? { expected: spec.expected } : {}),
+    ...(spec.prior !== undefined ? { prior: spec.prior } : {}),
+    issuedAt: now,
+    pendingUntil: now + PENDING_WINDOW_MS,
+  };
+  applyEvent(store, { type: 'issued', entry });
+  scheduleDelayedReads(store);
+
+  const result = await sendVehicleCommand(vehicle, def, {
+    send: (command) => carLink.send(command),
+    executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
+  });
+  logCloudOutcome(vehicle, def, spec, result, startedAt);
+  bleLink.logUserAction(
+    `command ${def.id} result ok=${result.ok}${result.error ? ` err=${result.error}` : ''}`,
+  );
+  const accepted = result.ok || result.unconfirmed === true;
+  applyEvent(store, {
+    type: 'receipt',
+    key: def.id,
+    ok: accepted,
+    ...(accepted ? {} : { msg: result.error }),
+    now: Date.now(),
+  });
+  if (!accepted) return 'failed';
+  // receipt-only 已在回执结算并移除 pending；有回读的仍在等状态。
+  if (!store.pending.entries[def.id]) return 'success';
+  return 'pending';
+}
+
+/**
+ * 调温：把「算下一档 + 下发 + 3 秒反馈」收敛到一处，车控页与空调 Sheet 共用，
+ * 避免两边各写一套超时与乐观值逻辑后漂移。返回实际下发的目标温度。
+ */
+async function changeTempCommand(store: RunnerStore, base: number, delta: number): Promise<number> {
+  const next = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(base) + delta));
+  const def = temperatureCommand(next);
+  const startedAt = Date.now();
+  setStoreState(store, def.id, 'pending');
+  try {
+    const result = await carLink.send(def);
+    logCloudOutcome(store.vehicle, def, null, result, startedAt);
+    setStoreState(store, def.id, result.ok ? 'success' : 'failed');
+    setStoreFeedback(store, {
+      kind: result.ok ? 'success' : 'failed',
+      text: result.ok ? `目标温度 ${next}°C · 已下发` : `目标温度 ${next}°C · ${result.error ?? '下发失败'}`,
+    });
+    carLink.readStatus().catch(() => {});
+  } catch (error) {
+    setStoreState(store, def.id, 'failed');
+    setStoreFeedback(store, {
+      kind: 'failed',
+      text: error instanceof Error ? error.message : '温度下发失败',
+    });
+  }
+  scheduleIdleClear(store, def.id);
+  return next;
+}
+
+export function useCommandRunner(vehicle: Vehicle) {
+  const store = storeFor(vehicle);
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+
+  // 切车（vin 变化）：旧车的 pending / 定时器 / 视觉态一并清掉，绝不把旧车的乐观态带到新车上。
+  useEffect(() => {
+    if (activeVin !== null && activeVin !== vehicle.vin) {
+      const previous = stores.get(activeVin);
+      if (previous) resetStore(previous);
+    }
+    activeVin = vehicle.vin;
+  }, [vehicle.vin]);
+
+  const run = useCallback((def: CommandDef): Promise<CommandOutcome> => runCommand(store, def), [store]);
+
+  const runId = useCallback(
+    (id: string): Promise<CommandOutcome> | null => {
+      const def = DEFS[id];
+      if (!def) return null;
+      return runCommand(store, def);
+    },
+    [store],
+  );
+
+  const changeTemp = useCallback(
+    (base: number, delta: number): Promise<number> => changeTempCommand(store, base, delta),
+    [store],
+  );
+
+  const stateOf = useCallback(
+    (id: string): CommandOutcome => {
+      const pending = Object.values(snapshot.pending.entries).some(
+        (entry) => entry.commandId === id || entry.key === id,
+      );
+      if (pending) return 'pending';
+      return snapshot.states[id] ?? 'idle';
+    },
+    [snapshot],
+  );
 
   /**
-   * 调温：把「算下一档 + 下发 + 3 秒反馈」收敛到一处，车控页与空调 Sheet 共用，
-   * 避免两边各写一套超时与乐观值逻辑后漂移。返回实际下发的目标温度。
+   * UI 乐观值：某回读字段有 pending 时返回期望值并标记 pending，否则回退真实回读。
+   * 契约见 `contracts.md`：`{ value, pending }`；同 field 多条 pending 取 `issuedAt` 最新者。
    */
-  const changeTemp = useCallback(async (base: number, delta: number): Promise<number> => {
-    const next = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(base) + delta));
-    const def = temperatureCommand(next);
-    setStates((s) => ({ ...s, [def.id]: 'pending' }));
-    try {
-      const result = await carLink.send(def);
-      setStates((s) => ({ ...s, [def.id]: result.ok ? 'success' : 'failed' }));
-      setFeedback({
-        kind: result.ok ? 'success' : 'failed',
-        text: result.ok ? `目标温度 ${next}°C · 已下发` : `目标温度 ${next}°C · ${result.error ?? '下发失败'}`,
-      });
-      carLink.readStatus().catch(() => {});
-    } catch (error) {
-      setStates((s) => ({ ...s, [def.id]: 'failed' }));
-      setFeedback({
-        kind: 'failed',
-        text: error instanceof Error ? error.message : '温度下发失败',
-      });
-    }
-    if (clearTimer.current) clearTimeout(clearTimer.current);
-    clearTimer.current = setTimeout(() => {
-      setStates((s) => ({ ...s, [def.id]: 'idle' }));
-      setFeedback(null);
-    }, 3000);
-    return next;
-  }, []);
+  const pendingField = useCallback(
+    (field: string, readback: number | undefined): { value: number | undefined; pending: boolean } =>
+      pendingFieldValue(snapshot.pending, field, readback),
+    [snapshot],
+  );
 
-  const stateOf = useCallback((id: string): CommandOutcome => states[id] ?? 'idle', [states]);
+  const setFeedback = useCallback(
+    (feedback: CommandFeedback | null): void => setStoreFeedback(store, feedback),
+    [store],
+  );
 
-  return { run, runId, changeTemp, stateOf, feedback, setFeedback };
+  return { run, runId, changeTemp, stateOf, feedback: snapshot.feedback, setFeedback, pendingField };
 }

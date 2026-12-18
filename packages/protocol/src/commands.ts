@@ -1,9 +1,13 @@
 /**
  * Car commands. MQTT entries use documented `service_type` / `msg_content`
  * (docs/research/xpeng-app-teardown.md §5.6). P5 V2 evidenced BLE actions are
- * selected by id in ble-v2-routing.ts. `serviceType: 0` with empty `msgContent`
- * marks a BLE-only command with no MQTT representation; the router refuses to
- * send it over MQTT.
+ * selected by id in ble-v2-routing.ts.
+ *
+ * 云端专属指令 id 规范（W4/W5/W6 共用，不得漂移）：
+ * - 前/后除霜：`hvac.defrostFront.on|off`、`hvac.defrostRear.on|off`（生成器 `defrostCommand`）；
+ * - 后视镜加热：`mirror.heatOn`、`mirror.heatOff`；
+ * - 方向盘加热：`steering.heatOn`、`steering.heatOff`；
+ * - 座椅：`seat.<driver|passenger|leftRear|rightRear>.<heat|vent>`（生成器 `seatCommand`，档位动态）。
  */
 
 import { buildRemoteStartContent } from './remote-start.ts';
@@ -88,23 +92,21 @@ export const COMMANDS: CommandDef[] = [
     serviceType: 9,
     msgContent: { cmd_type: 3 },
   },
-  // BLE-only P5 V2 commands. Both share opcode 0x04; the open/close direction is
-  // carried by the server-issued material, not by a distinct command byte. The MQTT
-  // fields are placeholders: ble-v2-routing rejects these ids outside DF and never
-  // forwards them to carLink.send.
   {
     id: 'trunk.open',
-    label: '打开后备箱',
+    label: '开启尾门',
     group: 'door',
-    serviceType: 0,
-    msgContent: {},
+    serviceType: 9,
+    msgContent: { cmd_type: 2, cmd_value: 1 },
+    confirmField: 'instant.door.trunk_ajar_st',
   },
   {
     id: 'trunk.close',
-    label: '关闭后备箱',
+    label: '关闭尾门',
     group: 'door',
-    serviceType: 0,
-    msgContent: {},
+    serviceType: 9,
+    msgContent: { cmd_type: 2, cmd_value: 3 },
+    confirmField: 'instant.door.trunk_ajar_st',
   },
   {
     id: 'hvac.on',
@@ -146,6 +148,38 @@ export const COMMANDS: CommandDef[] = [
     msgContent: { cmd_type: 9, cmd_value: 1 },
     confirmField: 'instant.hvac.hvac_high_temp_mode',
   },
+  defrostCommand('front', true),
+  defrostCommand('front', false),
+  defrostCommand('rear', true),
+  defrostCommand('rear', false),
+  {
+    id: 'mirror.heatOn',
+    label: '开启后视镜加热',
+    group: 'hvac',
+    serviceType: 3,
+    msgContent: { cmd_type: 15, cmd_value: 1 },
+  },
+  {
+    id: 'mirror.heatOff',
+    label: '关闭后视镜加热',
+    group: 'hvac',
+    serviceType: 3,
+    msgContent: { cmd_type: 15, cmd_value: 0 },
+  },
+  {
+    id: 'steering.heatOn',
+    label: '开启方向盘加热',
+    group: 'hvac',
+    serviceType: 31,
+    msgContent: { cmd_type: 1, cmd_value: 1 },
+  },
+  {
+    id: 'steering.heatOff',
+    label: '关闭方向盘加热',
+    group: 'hvac',
+    serviceType: 31,
+    msgContent: { cmd_type: 1, cmd_value: 0 },
+  },
   {
     id: 'light.flash',
     label: '闪灯',
@@ -184,6 +218,66 @@ export const COMMANDS: CommandDef[] = [
     confirmField: 'instant.ext.soldier_camera_status',
   },
 ];
+
+export type DefrostSide = 'front' | 'rear';
+
+/**
+ * 前/后挡除霜：`st=3`，前 `ct=4`、后 `ct=14`，`cv=1` 开 / `0` 关，
+ * 共用回读字段 `instant.hvac.hvac_defrost`。
+ * id 固定为 `hvac.defrostFront.on|off` / `hvac.defrostRear.on|off`。
+ */
+export function defrostCommand(which: DefrostSide, on: boolean): CommandDef {
+  const front = which === 'front';
+  return {
+    id: `${front ? 'hvac.defrostFront' : 'hvac.defrostRear'}.${on ? 'on' : 'off'}`,
+    label: `${on ? '开启' : '关闭'}${front ? '前挡除霜' : '后挡除霜'}`,
+    group: 'hvac',
+    serviceType: 3,
+    msgContent: { cmd_type: front ? 4 : 14, cmd_value: on ? 1 : 0 },
+    confirmField: 'instant.hvac.hvac_defrost',
+  };
+}
+
+export type SeatZone = 'driver' | 'passenger' | 'leftRear' | 'rightRear';
+export type SeatKind = 'heat' | 'vent';
+export type SeatMode = 0 | 1 | 2 | 3;
+
+const SEAT_ZONE_LABEL: Record<SeatZone, string> = {
+  driver: '主驾',
+  passenger: '副驾',
+  leftRear: '左后',
+  rightRear: '右后',
+};
+
+const SEAT_ZONE_FIELD: Record<SeatZone, string> = {
+  driver: 'driver',
+  passenger: 'passenger',
+  leftRear: 'left_rear',
+  rightRear: 'right_rear',
+};
+
+/**
+ * 座椅加热/通风：`st=30`，`cmd_type` 由车型座区映射给出（见 `seatZoneCmdType`），
+ * `cmd_value=1` 加热 / `2` 通风，`mode=0|1|2|3` 档位。
+ * id 固定为 `seat.<zone>.<heat|vent>`；回读字段为
+ * `instant.seat.<driver|passenger|left_rear|right_rear>_seat_<heat|ventilation>`。
+ */
+export function seatCommand(
+  zone: SeatZone,
+  kind: SeatKind,
+  mode: SeatMode,
+  zoneCmdType: number,
+): CommandDef {
+  const field = SEAT_ZONE_FIELD[zone];
+  return {
+    id: `seat.${zone}.${kind}`,
+    label: `${SEAT_ZONE_LABEL[zone]}座椅${kind === 'heat' ? '加热' : '通风'}`,
+    group: 'hvac',
+    serviceType: 30,
+    msgContent: { cmd_type: zoneCmdType, cmd_value: kind === 'heat' ? 1 : 2, mode },
+    confirmField: `instant.seat.${field}_seat_${kind === 'heat' ? 'heat' : 'ventilation'}`,
+  };
+}
 
 /** 临停：`st=9 / ct=3`，车门区「开启临停」与桌面组件共用同一条真实指令。 */
 export const TEMP_PARK_COMMAND: CommandDef = COMMANDS.find((command) => command.id === 'temp.park')!;

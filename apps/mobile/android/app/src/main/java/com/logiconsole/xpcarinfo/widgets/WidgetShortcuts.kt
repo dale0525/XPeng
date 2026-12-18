@@ -54,6 +54,8 @@ object WidgetShortcuts {
         "quickWarm" to Meta(R.string.widget_label_quick_warm, R.drawable.ic_widget_quick_warm),
         "highTempSterilize" to Meta(R.string.widget_label_sterilize, R.drawable.ic_widget_sterilize),
         "sentinelOn" to Meta(R.string.widget_label_sentinel, R.drawable.ic_widget_sentinel),
+        "defrostFront" to Meta(R.string.widget_label_defrost_front, R.drawable.ic_widget_defrost_front),
+        "defrostRear" to Meta(R.string.widget_label_defrost_rear, R.drawable.ic_widget_defrost_rear),
     )
 
     /** 未配置时的默认四项，与 `quick-commands.ts` 的 `DEFAULT_CUSTOM_COMMAND_IDS` 一致。 */
@@ -64,17 +66,31 @@ object WidgetShortcuts {
 
     const val SLOT_COUNT = 4
 
-    /** 是否是已知的 14 项快捷指令之一：接收器用它做入口白名单校验。 */
+    /** 是否是已知的 16 项快捷指令之一（14 项 + 前后除霜）：接收器用它做入口白名单校验。 */
     fun isKnown(id: String): Boolean = META.containsKey(id)
 
-    /** 读当前配置的四项；未配置、解析失败或不足四项时用默认项补齐。 */
+    /** 指定指令的键帽图标资源 id；未知 id 返回 null。供 JVM 单测断言图标接线。 */
+    internal fun iconResFor(id: String): Int? = META[id]?.iconRes
+
+    /** 读当前配置的四项；优先读组件专用池 `ui.widgetQuickCommands`，缺失时回退 `ui.quickCommands`。 */
     fun all(context: Context): List<Action> {
-        val ids = normalize(parseRaw(readRaw(context)))
+        val raw = selectQuickCommandRaw(
+            readRaw(context, KEY_WIDGET_QUICK_COMMANDS),
+            readRaw(context, KEY_QUICK_COMMANDS),
+        )
+        val ids = normalize(parseRaw(raw))
         return ids.mapIndexed { index, id ->
             val meta = META.getValue(id)
             Action(id, index, meta.labelRes, meta.iconRes)
         }
     }
+
+    /**
+     * 优先用组件专用池（已过滤 App-only/不支持项并补齐）；为空才回退旧键。
+     * 与 Context 无关，便于 JVM 单测直接覆盖「all() 优先读 ui.widgetQuickCommands」这条契约。
+     */
+    internal fun selectQuickCommandRaw(widgetRaw: String?, legacyRaw: String?): String? =
+        if (!widgetRaw.isNullOrBlank()) widgetRaw else legacyRaw
 
     /**
      * 键帽图标：门锁格子在已解锁时换 `lock_open`。
@@ -129,13 +145,15 @@ object WidgetShortcuts {
         "quickWarm" -> R.string.widget_verb_quick_warm
         "highTempSterilize" -> R.string.widget_verb_sterilize
         "sentinelOn" -> R.string.widget_verb_sentinel
+        "defrostFront" -> R.string.widget_verb_defrost_front
+        "defrostRear" -> R.string.widget_verb_defrost_rear
         else -> R.string.widget_verb_refresh
     }
 
-    /** 读 `ui.quickCommands` 原文；读不到按未配置处理。 */
-    private fun readRaw(context: Context): String? = runCatching {
+    /** 读指定键的原文；读不到按未配置处理。 */
+    private fun readRaw(context: Context, key: String): String? = runCatching {
         context.getSharedPreferences(WidgetSnapshot.PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_QUICK_COMMANDS, null)
+            .getString(key, null)
     }.getOrNull()
 
     /** JSON 数组 → 字符串列表；坏数据按「未配置」处理。 */
@@ -168,4 +186,6 @@ object WidgetShortcuts {
     }
 
     private const val KEY_QUICK_COMMANDS = "ui.quickCommands"
+    /** 组件专用四项池（W4 写入）：优先读它，缺失才回退 `ui.quickCommands`。 */
+    internal const val KEY_WIDGET_QUICK_COMMANDS = "ui.widgetQuickCommands"
 }

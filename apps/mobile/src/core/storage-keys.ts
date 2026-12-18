@@ -18,6 +18,10 @@ export const StorageKey = {
   lastRefresh: 'session.lastRefresh',
   theme: 'ui.theme',
   quickCommands: 'ui.quickCommands',
+  /** 桌面组件专用的四项快捷池（已过滤 App-only/不支持项并补齐）；缺失时组件回退 `quickCommands`。 */
+  widgetQuickCommands: 'ui.widgetQuickCommands',
+  /** 组件点「尾门」时留下的待确认标记（'tailgateOpen'）；App 前台读取后拉起确认抽屉并清空。 */
+  widgetPendingConfirm: 'widget.pendingConfirm',
   /**
    * 旧版全局键（单车时代）。**只用于迁移**：读到值就写进当前车的分桶再删除，
    * 保证老用户升级后标定与开关不丢，同时第二辆车不会继承第一辆的值。

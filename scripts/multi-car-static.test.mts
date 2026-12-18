@@ -318,10 +318,14 @@ test('全仓仅以 effectiveBleEnabled/bleV2Supported 表示“是否支持蓝�
   assert.ok(!routing.includes('isP5BleV2Vehicle'), '路由仍用 isP5BleV2Vehicle 判蓝牙');
   assert.match(routing, /effectiveBleEnabled/);
   assert.match(routing, /bleFindCarViaBle/);
-  // 桌面组件读同一个门，尾门按 bleTrunkSupported（6 款二代）。
+  // 桌面组件不再自行判尾门路由：tailgateOpen 在 executeWidgetCommand 开头直接拒绝
+  // （needs-confirm），由原生拉起 App 走确认抽屉；尾门门禁统一在 Control / BodySecuritySheet。
   const widget = read('src/core/widget-bridge.ts');
-  assert.match(widget, /effectiveBleEnabled/);
-  assert.match(widget, /bleTrunkSupported/);
+  const execStart = widget.indexOf('async function executeWidgetCommand(');
+  const execBlock = widget.slice(execStart, widget.indexOf('async function resolveCommand('));
+  assert.match(execBlock, /if \(id === 'tailgateOpen'\)/);
+  assert.match(execBlock, /detail: 'needs-confirm'/);
+  assert.ok(!widget.includes('bleTrunkSupported'), '组件侧仍在自行判尾门能力');
   // ble.ts 的 autoPrepareV2 / switchVehicle 也读同一门，不再按 isP5 判。
   const ble = read('src/core/ble.ts');
   assert.match(ble, /import \{ BleV2ContextService, effectiveBleEnabled/);
@@ -348,25 +352,44 @@ test('尾门入口（车身页 + 桌面组件）走 bleTrunkSupported + effectiv
   const body = read('src/ui/screens/BodySecuritySheet.tsx');
   assert.ok(!body.includes('isP5BleV2Vehicle'), '车身页仍用 isP5BleV2Vehicle 判尾门');
   assert.match(body, /import \{ bleTrunkSupported \} from '@xpeng\/protocol\/src\/vehicle-capability'/);
-  assert.match(body, /const trunkSupported = bleTrunkSupported\(judgeCode\);/);
+  assert.match(body, /import \{ resolveCloudCapabilities, type CloudCapabilities \} from '@xpeng\/protocol\/src\/cloud-capability'/);
+  // 尾门门禁 = 蓝牙能力(二代) 或 云端 mqttTrunk 任一；DF(P5) 的 mqttTrunk 能力表恒 false，仍仅 BLE。
+  assert.match(body, /const trunkBleCapable = bleTrunkSupported\(judgeCode\);/);
+  assert.match(body, /const trunkSupported = trunkBleCapable \|\| caps\.mqttTrunk;/);
   // P1-2：尾门总开关值改由 App 传入，不再在读 render 时直读模块全局。
   assert.ok(!body.includes('effectiveBleEnabled'), '车身页仍在直读 effectiveBleEnabled 模块全局');
   assert.match(body, /const trunkBleEnabled = bleKeyEnabled !== false;/);
   // P1-1：理论车型不常驻，尾门用「连接或材料就绪」触发单次按需建连。
   assert.match(body, /const trunkLinkReady = bleConnected \|\| bleContextReady;/);
-  assert.match(body, /!trunkLinkReady \|\| !trunkSupported \|\| !trunkBleEnabled/);
+  // 仅无云端通道（!caps.mqttTrunk）时才附加蓝牙门禁；云端兜底车型蓝牙关/未就绪不置灰。
+  assert.match(
+    body,
+    /const trunkBlocked =\s*!trunkSupported \|\| \(!caps\.mqttTrunk && trunkBleCapable && \(!trunkBleEnabled \|\| !trunkLinkReady\)\);/,
+  );
   // 三种原因文案：车型不支持 > 开关关闭 > 未连接。
-  assert.match(body, /当前车型不支持蓝牙尾门/);
+  assert.match(body, /当前车型不支持电动尾门/);
   assert.match(body, /蓝牙钥匙已关闭/);
   assert.match(body, /需蓝牙连接/);
   assert.ok(!body.includes('仅 DF 车型'), '车身页仍有「仅 DF 车型」旧文案');
 
-  // 桌面组件尾门同样经 bleTrunkSupported + effectiveBleEnabled，并区分两种禁用原因。
+  // 桌面组件尾门：在解析前直接拒绝（needs-confirm），由原生拉起 App 走确认抽屉；
+  // resolveCommand 不再保留被拦截遮蔽的 tailgateOpen 死分支（W6 删除）。
   const widget = read('src/core/widget-bridge.ts');
-  assert.match(widget, /bleTrunkSupported\(vehicle\.vehicleTypeCode\)/);
-  assert.match(widget, /effectiveBleEnabled\(vehicle\)/);
-  assert.match(widget, /当前车型不支持蓝牙尾门/);
-  assert.match(widget, /蓝牙钥匙已关闭/);
+  const execStart = widget.indexOf('async function executeWidgetCommand(');
+  const resolveStart = widget.indexOf('async function resolveCommand(');
+  const resolveEnd = widget.indexOf('async function statusForDirection(');
+  assert.ok(execStart > 0 && resolveStart > execStart, 'widget-bridge 结构变了');
+  assert.ok(resolveEnd > resolveStart, 'resolveCommand 边界变了');
+  const execBlock = widget.slice(execStart, resolveStart);
+  const rejectAt = execBlock.indexOf("if (id === 'tailgateOpen')");
+  const resolveCallAt = execBlock.indexOf('const resolved = await resolveCommand(');
+  assert.ok(rejectAt > 0, 'executeWidgetCommand 缺 tailgateOpen 前置拒绝');
+  assert.ok(resolveCallAt > rejectAt, 'tailgateOpen 拒绝必须在 resolveCommand 之前');
+  assert.match(execBlock, /detail: 'needs-confirm'/, 'tailgateOpen 拒绝未标明 needs-confirm');
+  assert.ok(
+    !widget.slice(resolveStart, resolveEnd).includes("case 'tailgateOpen'"),
+    'resolveCommand 仍含被拦截遮蔽的 tailgateOpen 死分支',
+  );
 });
 
 test('车控页能力判定用 judgeCode（可覆盖），真实下发仍用 vehicle', () => {
@@ -484,9 +507,10 @@ test('P2-2 exitSummon 有车型防御', () => {
 
 test('P2-3 路由先判车型不支持再判总开关', () => {
   const routing = readFileSync(join(ROOT, 'packages/protocol/src/ble-v2-routing.ts'), 'utf8');
-  const unsupportedAt = routing.indexOf('if (bleOnly && !bleTrunkSupported(vehicle.vehicleTypeCode))');
+  // 尾门四分支：既不支持蓝牙也不支持云端时必须在任何总开关判断之前明确拒绝。
+  const unsupportedAt = routing.indexOf('if (!bleSupported && !mqttTrunk)');
   const disabledAt = routing.indexOf('if (!effectiveBleEnabled(vehicle))');
-  assert.ok(unsupportedAt > 0, '路由缺少「车型不支持蓝牙尾门」前置判断');
+  assert.ok(unsupportedAt > 0, '路由缺少「车型不支持云端尾门」前置判断');
   assert.ok(disabledAt > unsupportedAt, '车型不支持必须早于总开关判断');
 });
 

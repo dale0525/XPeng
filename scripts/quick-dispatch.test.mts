@@ -11,6 +11,7 @@ const base: QuickState = {
   tailgateOpen: false,
   sentinelOn: false,
   hvacOn: false,
+  defrostOn: false,
 };
 
 test('AC quick key toggles on and off with current hvac state', () => {
@@ -36,4 +37,11 @@ test('temp park and static commands map to their real ids', () => {
 test('remoteStart maps to the sentinel id instead of a static command', () => {
   assert.equal(REMOTE_START_COMMAND_ID, 'remote.start');
   assert.equal(quickCommandId('remoteStart', base), REMOTE_START_COMMAND_ID);
+});
+
+test('defrost front/rear toggle on and off with defrostOn state', () => {
+  assert.equal(quickCommandId('defrostFront', { ...base, defrostOn: false }), 'hvac.defrostFront.on');
+  assert.equal(quickCommandId('defrostFront', { ...base, defrostOn: true }), 'hvac.defrostFront.off');
+  assert.equal(quickCommandId('defrostRear', { ...base, defrostOn: false }), 'hvac.defrostRear.on');
+  assert.equal(quickCommandId('defrostRear', { ...base, defrostOn: true }), 'hvac.defrostRear.off');
 });

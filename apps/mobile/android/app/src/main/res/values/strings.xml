@@ -6,4 +6,12 @@
     <string name="watch_gateway_channel_desc">保持小鹏友与小米手表的通信</string>
     <string name="watch_gateway_notification_title">手表遥控已开启</string>
     <string name="watch_gateway_notification_text">保持与小米手表的连接</string>
+
+    <!-- 桌面组件：前后挡除霜键帽标签与动作动词（快捷池新增 defrostFront/defrostRear）。 -->
+    <string name="widget_label_defrost_front">前挡除霜</string>
+    <string name="widget_label_defrost_rear">后挡除霜</string>
+    <string name="widget_verb_defrost_front">前挡除霜</string>
+    <string name="widget_verb_defrost_rear">后挡除霜</string>
+    <!-- 组件点尾门时的反馈：不在组件直接下发，拉起 App 二次确认。 -->
+    <string name="widget_feedback_confirm_in_app">请在 App 中确认</string>
 </resources>
