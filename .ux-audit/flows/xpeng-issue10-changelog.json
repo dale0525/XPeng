@@ -1,0 +1,197 @@
+{
+  "name": "xpeng-issue10-changelog",
+  "description": "Issue #10「发现新版本」跨版本更新日志弹窗代表性冒烟：经设置页调试接缝注入预置更新数据，验证跨版本折叠(跨度数量/默认折叠/可展开/超上限末尾提示)与下载失败(中文错误+重试转下载中)两条关键路径。单版本/空·仅对比旧版/下载中三态已由验收报告逐帧截图验证(见 report 及 evidence)。前置：App 已登录且已载入车辆(设置页 08 // 关于客户端 可达)，调试接缝已开启(设置 →08 // 关于客户端→3 秒内连点「当前版本」5 次出现「08 // 模拟更新数据」)。注意：注入按钮文案同时出现在注入区说明里，文本 target 会命中不可点的说明节点，故按触底态坐标点击；弹窗用系统返回键关闭。在 AVD xp19 1080x2340(393dp×851dp) 实测通过。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "等待 App 就绪",
+      "action": "wait",
+      "ms": 1500
+    },
+    {
+      "name": "进入设置页",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "等待设置页渲染",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "上滑到设置列表底部 1",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "上滑到设置列表底部 2",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "上滑到设置列表底部 3",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "上滑到设置列表底部 4",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "上滑到设置列表底部 5",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "上滑到设置列表底部 6",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 1000
+    },
+    {
+      "name": "等待调试区落定",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "断言模拟更新数据调试区可见",
+      "action": "assert",
+      "expect": {
+        "text": "模拟更新数据"
+      }
+    },
+    {
+      "name": "打开跨版本折叠态(触底坐标)",
+      "action": "click",
+      "x": 378,
+      "y": 1828
+    },
+    {
+      "name": "等待折叠弹窗",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "断言版本跨度数量信息",
+      "action": "assert",
+      "expect": {
+        "text": "包含 5 个版本更新"
+      }
+    },
+    {
+      "name": "滚动弹窗露出旧版与超上限提示",
+      "action": "swipe",
+      "x": 540,
+      "y": 1200,
+      "direction": "up",
+      "amount": 700
+    },
+    {
+      "name": "等待滚动落定",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "断言超上限末尾提示",
+      "action": "assert",
+      "expect": {
+        "text": "更早版本记录请前往 GitHub Releases 查看"
+      }
+    },
+    {
+      "name": "展开被折叠的旧版本 v0.13.1",
+      "action": "click",
+      "target": "v0.13.1"
+    },
+    {
+      "name": "等待展开",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "断言展开后正文出现",
+      "action": "assert",
+      "expect": {
+        "text": "修复部分机型在深浅色切换时的状态栏图标反色异常"
+      }
+    },
+    {
+      "name": "关闭折叠态(返回键)",
+      "action": "press",
+      "key": "Back"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 350
+    },
+    {
+      "name": "打开下载失败态(触底坐标)",
+      "action": "click",
+      "x": 378,
+      "y": 1930
+    },
+    {
+      "name": "等待失败弹窗",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "断言中文错误条",
+      "action": "assert",
+      "expect": {
+        "text": "网络不可达"
+      }
+    },
+    {
+      "name": "断言主按钮切为重试下载",
+      "action": "assert",
+      "expect": {
+        "visible": "重试下载"
+      }
+    },
+    {
+      "name": "点重试转入下载中(日志上下文不丢)",
+      "action": "click",
+      "target": "重试下载"
+    },
+    {
+      "name": "等待重试后转入下载/安装中",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "断言重试后日志上下文仍在(不丢失)",
+      "action": "assert",
+      "expect": {
+        "text": "新增 跨版本更新日志弹窗"
+      }
+    },
+    {
+      "name": "关闭(返回键)",
+      "action": "press",
+      "key": "Back"
+    }
+  ]
+}
