@@ -2,7 +2,7 @@ import type * as React from 'react';
 import { useEffect, useState } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
+import { bleTrunkSupported, straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
 import type { CustomCommandId } from '../../core/quick-commands';
 import { usePalette, useScheme } from '../../core/theme';
 import { FeedbackBar, Keycap, ScreenScroll, SpinnerIcon } from '../components';
@@ -51,8 +51,17 @@ export interface RemoteFeedbackView {
 
 export function ControlScreen(props: {
   vehicle: Vehicle;
+  /**
+   * 仅调试接缝：只覆盖「能力判定用的车型代号」（召唤/尾门显隐与置灰），不替换真实 vehicle。
+   * 命令下发仍走下面的 useCommandRunner(vehicle)，切模拟车型只改界面呈现、不改真实车控路由。
+   */
+  capabilityTypeCodeOverride?: string | null;
   status: VehicleStatus | null;
   bottomInset: number;
+  /** 当前车「本车蓝牙数字钥匙」总开关；null=尚未读到（冷启动占位）。 */
+  bleKeyEnabled: boolean | null;
+  /** 数字钥匙材料是否已准备好（可触发单次按需建连，即使未持常驻连接）。 */
+  bleContextReady: boolean;
   quickCommands: readonly CustomCommandId[];
   onCustomize: () => void;
   onUnsupported: (label: string) => void;
@@ -70,8 +79,11 @@ export function ControlScreen(props: {
 }): React.JSX.Element {
   const {
     vehicle,
+    capabilityTypeCodeOverride,
     status,
     bottomInset,
+    bleKeyEnabled,
+    bleContextReady,
     quickCommands,
     onCustomize,
     onUnsupported,
@@ -108,8 +120,13 @@ export function ControlScreen(props: {
   const locked = lockSt === 1;
   const unlocked = lockSt === 0;
   const tailgateOpen = (d?.trunk_ajar_st ?? 0) > 0;
-  const bleV2 = isP5BleV2Vehicle(vehicle);
-  const summonBlocked = !bleConnected;
+  // 能力判定用 judgeCode：调试接缝可覆盖车型代号；真实下发仍用上面的 vehicle。
+  const judgeCode = capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode;
+  const bleV2 = bleTrunkSupported(judgeCode);
+  const summonSupported = straightSummonSupported(judgeCode);
+  // 理论车型不常驻建连，但材料就绪时尾门可单次按需建连。
+  const trunkLinkReady = bleConnected || bleContextReady;
+  const summonBlocked = bleKeyEnabled === false || !bleConnected;
 
   const remoteTemp = h?.hvac_temp;
   // 远端目标温度变化（含弹窗重开后的新快照）时清掉本地乐观值，避免卡在旧预设。
@@ -164,7 +181,11 @@ export function ControlScreen(props: {
         onUnsupported('电动尾门');
         return;
       }
-      if (!bleConnected) {
+      if (bleKeyEnabled === false) {
+        onUnsupported('电动尾门（蓝牙钥匙已关闭）');
+        return;
+      }
+      if (!trunkLinkReady) {
         onUnsupported('电动尾门（需蓝牙连接）');
         return;
       }
@@ -204,7 +225,7 @@ export function ControlScreen(props: {
   };
 
   const disabledFor = (id: CustomCommandId): boolean => {
-    if (id === 'tailgateOpen') return !bleV2 || !bleConnected;
+    if (id === 'tailgateOpen') return !bleV2 || bleKeyEnabled === false || !trunkLinkReady;
     return false;
   };
 
@@ -464,13 +485,19 @@ export function ControlScreen(props: {
       <View className="mt-4 border-t border-b border-outline-variant">
         <View className="flex-row border-b border-outline-variant">
           <FeatureCell icon="videocam" label="远程查看" onPress={openRemoteView} rightBorder />
-          <FeatureCell
-            icon="swap_vert"
-            label="直线召唤·蓝牙"
-            inactive={summonBlocked}
-            onPress={() => (summonBlocked ? onUnsupported('蓝牙未连接') : onSummon())}
-            rightBorder
-          />
+          {summonSupported ? (
+            <FeatureCell
+              icon="swap_vert"
+              label="直线召唤·蓝牙"
+              inactive={summonBlocked}
+              onPress={() => {
+                if (bleKeyEnabled === false) onUnsupported('直线召唤（蓝牙钥匙已关闭）');
+                else if (summonBlocked) onUnsupported('直线召唤（需蓝牙连接）');
+                else onSummon();
+              }}
+              rightBorder
+            />
+          ) : null}
           <FeatureCell
             icon="ev_station"
             label="连接充电桩·蓝牙"

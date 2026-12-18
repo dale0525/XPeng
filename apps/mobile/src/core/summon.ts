@@ -15,8 +15,10 @@
  */
 import { NativeModules } from 'react-native';
 import { toHex } from '@xpeng/protocol/src/bytes';
+import { straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
 import { RpaSession, type SummonDirection } from './summon-session';
 import { bleLink } from './ble';
+import { diagLog } from './diag';
 
 export type { SummonDirection };
 
@@ -66,6 +68,20 @@ const session = new RpaSession({
 });
 
 /**
+ * 直线召唤的车型硬门禁（仅 P5/DF）。
+ *
+ * UI 隐藏只是第一道保险：sheet 可能被其它路径打开，逻辑层必须再挡一次。非 DF 直接
+ * 抛错并落一条脱敏诊断（不泄露任何敏感信息，只记车型代号）。
+ */
+function assertSummonSupported(): void {
+  const code = bleLink.currentTypeCode() ?? '';
+  if (!straightSummonSupported(code)) {
+    diagLog(`summon.blocked typeCode=${code || 'unknown'}`);
+    throw new Error(`当前车型不支持直线召唤（typeCode=${code || '未准备'}）`);
+  }
+}
+
+/**
  * 进入召唤态。按钮按下时调用一次。
  *
  * 失败必须让界面看到真实原因（材料被拒、握手失败、车端回非 200），
@@ -74,6 +90,7 @@ const session = new RpaSession({
 export async function enterSummon(onInterrupted: (message: string) => void): Promise<SummonResult> {
   onInterrupt = onInterrupted;
   try {
+    assertSummonSupported();
     await session.enter();
     return { ok: true, activated: true };
   } catch (error) {
@@ -107,6 +124,8 @@ export async function haltSummon(): Promise<SummonResult> {
 
 /** 退出召唤态：停心跳、按心跳节奏连发退出帧。界面关闭前调用。 */
 export async function exitSummon(): Promise<void> {
+  // 车型防御：只有支持直线召唤的车型才存在有效的召唤会话，其余（含切车后新车）直接返回。
+  if (!straightSummonSupported(bleLink.currentTypeCode() ?? '')) return;
   onInterrupt = null;
   await session.exit();
 }

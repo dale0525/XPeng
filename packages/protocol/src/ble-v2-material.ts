@@ -9,6 +9,13 @@ export interface BleV2Material {
   cardNo: string;
   message: string;
   verifyCode: BleV2VerifyCode;
+  /**
+   * 归还这条材料到队首（幂等：重复调用只生效一次）。
+   *
+   * 只应在「一帧写帧都没发出去」时调用：连接没建起来/握手未开始。一旦向车端发出过
+   * 任何写帧就绝不能归还——同一材质被重放是安全红线。
+   */
+  release(): void;
 }
 
 interface MaterialQueue {
@@ -66,7 +73,23 @@ export class BleV2MaterialService {
           this.consumed.set(key, consumed);
         }
         consumed.add(message);
-        return { cardNo: queue.cardNo, message, verifyCode: { ...queue.verifyCode } };
+        let released = false;
+        return {
+          cardNo: queue.cardNo,
+          message,
+          verifyCode: { ...queue.verifyCode },
+          // 幂等归还：只把这条放回队首一次。调用方（executeV2）只会在零写帧时调它。
+          // P2-1：reset（切号/重登）后再归还旧材料会把旧消息塞进新队列——必须校验
+          // 代次与队列实例，并把消息从 consumed 里移除以允许后续重新取用。
+          release: () => {
+            if (released) return;
+            released = true;
+            if (generation !== this.generation) return;
+            if (this.queues.get(key) !== queue) return;
+            queue.messages.unshift(message);
+            this.consumed.get(key)?.delete(message);
+          },
+        };
       }
     }
   }

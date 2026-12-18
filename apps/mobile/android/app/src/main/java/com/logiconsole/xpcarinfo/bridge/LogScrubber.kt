@@ -14,6 +14,7 @@ import java.security.SecureRandom
  * 直接发到微信 / 公开 Issue，一旦泄漏就没有补救。所以出口必须能独立兜住，哪怕上游全错。
  *
  * 规则（与 `@xpeng/protocol/src/diagnostic-log` 的 JS 侧兜底保持一致）：
+ * - 一次性钥匙材料：`XPBKTH` 前缀的 base64 整段 → `XPBKTH:***`；`ki=`/`ed=`/`sn=` 引出的 hex 值抹掉；
  * - MAC（`:` 或 `-` 分隔）→ `mac:<8 位 hex>`；17 位 VIN（大小写不敏感）→ `vin:<8 位 hex>`；
  * - BLE 原始帧 `tx 12B a1b2…` → `tx 12B [redacted]`（方向与字节数留着，帧内容一个不留）；
  * - `Bearer …`、裸 JWT、多段 `Cookie:` / `Set-Cookie:`（整段擦到行尾，不在第一个 `;` 截断）；
@@ -60,6 +61,20 @@ object LogScrubber {
     private val HEX = "0123456789abcdef".toCharArray()
 
     private val IGNORE_CASE = RegexOption.IGNORE_CASE
+
+    // ③ 一次性钥匙材料：服务端 `authDataList` 里实际是 **Base64 编码**，其前缀是
+    //    `base64("XPBKTH")`（8 个字符），而非字面 `XPBKTH`。三种落盘形态都要整段
+    //    抹成 `XPBKTH:***`：字面 `XPBKTH`、Base64 前缀 `base64("XPBKTH")`、
+    //    hex 前缀 `5850424b5448`（= hex("XPBKTH")）。
+    //    必须在 VIN/MAC 等形状擦除**之前**先擦：材料串本身可能就是一大段 hex/base64，
+    //    交给通用规则逐段处理只会把它拆散，而不是整段消失。
+    private val XPBKTH = Regex("""XPBKTH[A-Za-z0-9+/=_-]*""")
+    private val XPBKTH_B64 = Regex("""(?:WFBCS1RI|WFBLS1RI)[A-Za-z0-9+/=_-]*""")
+    private val XPBKTH_HEX = Regex("""5850424[bB]5448[0-9A-Fa-f]*""")
+    // ④ 预签帧三字节段：`ki=`/`ed=`/`sn=` 引出的 hex 值（KI/ED/SN 各 16B）抹掉，只留键名。
+    //    同样排在 VIN/MAC 之前。支持 JSON 引号形态 `{"ki":"0011…"}` / `ed='aabb…'`。
+    //    `\b` 前缀保证 `0000ed28…` 这类 UUID 里的 `ed` 不会被误撞。
+    private val PRESIGN = Regex("""\b(ki|ed|sn)["']?\s*[:=]\s*["']?[0-9A-Fa-f]+["']?""", IGNORE_CASE)
 
     // ① 多段 Cookie / Set-Cookie：值里天然带 `;`，必须擦到行尾，不能在第一个分号截断。
     private val COOKIE = Regex("""\b(set-cookie|setCookie|cookie)\b\s*[:=][^\r\n]*""", IGNORE_CASE)
@@ -108,10 +123,16 @@ object LogScrubber {
     )
     private val COORD = Regex("""\b(lat|latitude|lon|lng|longitude)\s*[:=]\s*-?\d+(?:\.\d+)?""", IGNORE_CASE)
 
-    /** 单行脱敏。顺序有意义：先擦整段（Cookie / Bearer / JWT / 键值），再擦标识形状。 */
+    /** 单行脱敏。顺序有意义：先擦材料段（XPBKTH / KI-ED-SN），再擦整段（Cookie / Bearer /
+     *  JWT / 键值），最后擦标识形状（帧 / VIN / MAC / 手机号 / 车牌 / 坐标）。 */
     fun scrubLine(line: String): String {
         if (line.isEmpty()) return line
         var out = line
+        // 材料段必须最先擦，且必须在 VIN/MAC 之前：整段 hex/base64 材料不能被形状规则拆散。
+        out = XPBKTH.replace(out, "XPBKTH:***")
+        out = XPBKTH_B64.replace(out, "XPBKTH:***")
+        out = XPBKTH_HEX.replace(out, "XPBKTH:***")
+        out = PRESIGN.replace(out) { "${it.groupValues[1]}=***" }
         out = COOKIE.replace(out) { "${it.groupValues[1]}=***" }
         out = BEARER.replace(out, "Bearer ***")
         out = JWT.replace(out, "jwt:***")

@@ -1,0 +1,23 @@
+{
+  "name": "xpeng-issue12-ble-capability-baseline",
+  "description": "XPeng Issue #12 蓝牙数字钥匙多车型能力分级 · DF(P5)基线可复跑冒烟（真机 DF 态）：车控页『直线召唤·蓝牙』入口与电动尾门键帽存在；设置页『03.5 // 蓝牙数字钥匙』卡片（本车总开关 + 蓝牙优先控车说明）与『04 // 靠近自动解闭锁』区块可见。五态(DF/DG/FA/FE/DB)切换及车控/设置显隐禁用态矩阵由 debug 接缝『模拟车型』驱动，完整逐态证据见 ~/.ux-audit/xpeng-issue12-evidence/。前置：debug 接缝已开启（StorageKey.debug.seams=1）方可复现非 DF 态。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 冷启动就绪", "action": "wait", "ms": 2200 },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待车控渲染", "action": "wait", "ms": 900 },
+    { "name": "断言 DF 直线召唤蓝牙入口可见", "action": "assert", "expect": { "visible": "直线召唤·蓝牙" } },
+    { "name": "进入设置", "action": "click", "target": "设置" },
+    { "name": "等待设置渲染", "action": "wait", "ms": 900 },
+    { "name": "上滑到蓝牙数字钥匙区1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 650 },
+    { "name": "上滑到蓝牙数字钥匙区2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 650 },
+    { "name": "上滑到蓝牙数字钥匙区3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 650 },
+    { "name": "断言蓝牙数字钥匙区块标题", "action": "assert", "expect": { "visible": "蓝牙数字钥匙" } },
+    { "name": "断言本车蓝牙数字钥匙总开关", "action": "assert", "expect": { "visible": "本车蓝牙数字钥匙" } },
+    { "name": "断言蓝牙优先控车说明", "action": "assert", "expect": { "visible": "蓝牙优先控车" } },
+    { "name": "断言靠近自动解闭锁区块", "action": "assert", "expect": { "visible": "靠近自动解闭锁" } }
+  ]
+}
