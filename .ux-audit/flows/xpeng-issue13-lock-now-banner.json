@@ -1,0 +1,24 @@
+{
+  "name": "xpeng-issue13-lock-now-banner",
+  "description": "XPeng 小鹏友 Issue #13 v0.16.0 远程启动倒计时横幅「立即锁车」键帽取证（Android 原生，截图型）。前置：设置→08 关于客户端版本行 5 连击开启『08 远程启动调试』。经本地模拟接缝注入 120s 常规态，回车控截取含「立即锁车」键帽的横幅（零网络/零蓝牙/零实车发令；严禁点击 remote-start-lock-now）。注入后横幅逐秒刷新，Android uiautomator 在动画期 dump 会超时，故仅截图取证不做可访问性断言；运行后需等待窗口自然归零再执行其它需 dump 的步骤。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 就绪", "action": "wait", "ms": 800 },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待车控渲染", "action": "wait", "ms": 500 },
+    { "name": "进入设置", "action": "click", "target": "设置" },
+    { "name": "等待设置渲染", "action": "wait", "ms": 700 },
+    { "name": "上滑到调试区1", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
+    { "name": "上滑到调试区2", "action": "swipe", "x": 540, "y": 1750, "direction": "up", "amount": 1100 },
+    { "name": "等待调试区", "action": "wait", "ms": 400 },
+    { "name": "清空模拟(复位)", "action": "click", "target": "debug-rs-clear" },
+    { "name": "等待", "action": "wait", "ms": 300 },
+    { "name": "注入常规120s", "action": "click", "target": "debug-rs-start-120" },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待横幅渲染", "action": "wait", "ms": 600 },
+    { "name": "截图含立即锁车的常规横幅", "action": "wait", "ms": 250, "screenshot": "viewport" }
+  ]
+}

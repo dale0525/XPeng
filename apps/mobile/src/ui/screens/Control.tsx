@@ -236,7 +236,8 @@ export function ControlScreen(props: {
     return QUICK_META[id].icon;
   };
 
-  // 横幅的「立即锁车」只在联调开关打开时出现；默认 null 不渲染按钮。
+  // 横幅的「立即锁车」只在联调开关打开时出现；键帽显隐由 showLockNow 显式门控，
+  // 回调缺失时键帽置为禁用，避免出现可点却无动作的键帽。
   const lockNow = REMOTE_START_SHOW_LOCK_NOW ? () => void runner.runId('door.lock') : null;
   const feedback =
     remoteFeedback ??
@@ -309,6 +310,7 @@ export function ControlScreen(props: {
           <RemoteStartBanner
             remainingSec={remoteStart.remainingSec}
             tone={remoteStart.phase}
+            showLockNow={REMOTE_START_SHOW_LOCK_NOW}
             onLockNow={lockNow}
             lockNowBusy={runner.stateOf('door.lock') === 'pending'}
           />

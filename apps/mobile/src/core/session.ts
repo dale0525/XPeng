@@ -123,12 +123,20 @@ class SessionStore {
    *
    * 服务端密钥池按 deviceId 只认最近一次下发，并发取池会使先发出的签名失效，
    * 因此全部业务请求必须串行经过这条队列。
+   *
+   * `opts.retryOnExpired === false` 时禁用内建续期重试，把 12010101 原样抛给调用方：
+   * 远程启动服务层需要自己控制「最多刷新一次 + 重试一次」，避免内层续期与服务层
+   * `refreshNow` 叠乘成两次续期。此时队列仍照常串行。
    */
-  call<T = any>(path: string, body?: unknown): Promise<T> {
-    return this.requestQueue.run(() => this.callNow<T>(path, body));
+  call<T = any>(path: string, body?: unknown, opts?: { retryOnExpired?: boolean }): Promise<T> {
+    return this.requestQueue.run(() => this.callNow<T>(path, body, opts));
   }
 
-  private async callNow<T = any>(path: string, body?: unknown): Promise<T> {
+  private async callNow<T = any>(
+    path: string,
+    body?: unknown,
+    opts?: { retryOnExpired?: boolean },
+  ): Promise<T> {
     const s = this.state;
     if (s.kind !== 'active') throw new Error('未登录');
     try {
@@ -141,6 +149,7 @@ class SessionStore {
       return r.json.data as T;
     } catch (e) {
       if (e instanceof ApiError && e.code === CODE_TOKEN_EXPIRED) {
+        if (opts?.retryOnExpired === false) throw e;
         xpLog('call', `code=${e.code} desc=${e.desc} -> refresh and retry once`);
         const renewed = await this.refreshNowUnqueued(s.session);
         const r = await this.api.call(path, {

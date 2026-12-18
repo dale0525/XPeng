@@ -70,3 +70,29 @@ adb -s <host:port> shell dumpsys package com.logiconsole.xpcarinfo | grep -E "ve
 
 重发同一版本要先删远端 tag（本地与远端都删），否则 push tag 会被拒。发版属于发布动作，
 需用户明确授权。
+
+## 发版前必须手写 CHANGELOG.md
+
+`CHANGELOG.md`（仓库根目录）是更新日志与 GitHub Release 正文的**唯一真源**。CI 已不再用
+`generate_release_notes` 自动拼接 PR 笔记，而是从 `CHANGELOG.md` 严格提取当前 tag 版本的
+正文写进 Release。因此**每次打 tag 前必须先把本版本一节写好并提交**，否则发布会被阻断。
+
+操作步骤：
+
+1. 定位上一正式版：
+   ```bash
+   git describe --tags --abbrev=0 --first-parent
+   ```
+2. 梳理自上一正式版以来的**用户可见**变化，过滤 `ci/chore/test/build/docs/refactor`
+   等纯内部提交，手写本版本面向车主的中文说明（`### 新增 / ### 修复 / ### 优化` + `- ` 列表）。
+3. 把本版本一节写进 `CHANGELOG.md`（按版本号倒序放在最上面，标题固定
+   `## v<X.Y.Z> — <YYYY-MM-DD>`），并提交。
+4. 确认无误后再打 `vX.Y.Z` tag 触发发版。
+5. CI 在 `Extract changelog` 步骤提取正文：**缺节/空节/仅分组标题会非 0 退出、阻断发布**，
+   并在日志里打印中文修复指引——按提示补齐 `CHANGELOG.md` 后重跑即可（重跑同 tag 幂等覆盖）。
+
+本地想先验证能否提取，可手动跑：
+
+```bash
+node --experimental-strip-types scripts/extract-changelog.mts <version> CHANGELOG.md
+```

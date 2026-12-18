@@ -8,10 +8,18 @@ import { Icon } from '../apps/mobile/src/ui/icons.ts';
 const UI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'apps/mobile/src/ui');
 
 function collectUiSources(): string[] {
-  const files = [join(UI_DIR, 'components.tsx')];
-  for (const name of readdirSync(join(UI_DIR, 'screens'))) {
-    if (name.endsWith('.tsx')) files.push(join(UI_DIR, 'screens', name));
-  }
+  // 递归收集 src/ui 下全部 .tsx（含顶层组件，如 update-changelog-modal.tsx、atoms.tsx 等），
+  // 否则顶层组件的 Icon.xxx 拼写没有静态守卫。App.tsx 在 apps/mobile 根、不在 src/ui 下，
+  // 天然不纳入扫描，避免把调试/入口代码误报。
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.tsx')) files.push(full);
+    }
+  };
+  walk(UI_DIR);
   return files;
 }
 

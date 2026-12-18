@@ -15,6 +15,8 @@ import type { LinkState } from '../../core/car';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
 import type { UpdateState } from '../../core/update';
+import type { ReleasesWindow } from '../../core/changelog-types';
+import type { DebugUpdateName } from '../update-changelog-modal';
 import { HairlineRow, HardwareSwitch, Keycap, ScreenScroll, SectionLabel, SpinnerIcon } from '../components';
 import { usePalette } from '../../core/theme';
 
@@ -56,6 +58,10 @@ export function SettingsScreen(props: {
   update: UpdateState;
   onCheckUpdate: () => void;
   onDownload: () => void;
+  /** 当前可用版本的完整窗口（含跨度与各版日志），用于「关于客户端」驻留盒与打开弹窗。 */
+  updateWindow: ReleasesWindow | null;
+  /** 重新打开跨版本更新日志弹窗（由 App 维护可见性）。 */
+  onOpenChangelog: () => void;
   proximityEnabled: boolean;
   onProximityChange: (enabled: boolean) => void;
   /** 当前车已生效的「本车蓝牙数字钥匙」总开关值（W2 席 App.tsx 传入）；null=尚未读到。 */
@@ -92,6 +98,8 @@ export function SettingsScreen(props: {
   onDebugVehicleTypeChange: (code: string) => void;
   onDebugRemoteStart: (kind: 'start-120' | 'start-25' | 'end' | 'clear') => void;
   onDebugOnline: (mode: 'online' | 'offline' | 'auto') => void;
+  /** 注入预置更新数据 fixture，驱动弹窗各态显示（仅调试分区）。 */
+  onDebugUpdateFixture: (name: DebugUpdateName) => void;
   /** 调试接缝的在线门禁覆盖：null = 按真实链路。 */
   mockOnline: boolean | null;
   /** 小米手表 Watch Gateway 的开关与可用性。 */
@@ -118,6 +126,8 @@ export function SettingsScreen(props: {
     update,
     onCheckUpdate,
     onDownload,
+    updateWindow,
+    onOpenChangelog,
     proximityEnabled,
     onProximityChange,
     bleKeyEnabled,
@@ -145,6 +155,7 @@ export function SettingsScreen(props: {
     onDebugVehicleTypeChange,
     onDebugRemoteStart,
     onDebugOnline,
+    onDebugUpdateFixture,
     mockOnline,
     watchGatewayEnabled,
     watchGatewayAvailable,
@@ -197,6 +208,31 @@ export function SettingsScreen(props: {
   const proximityOpen = proximityAutoUnlockSupported(typeCode);
   // 近场开关仅在「车型开放近场」且「本车蓝牙钥匙总开关开启」时可用；总开关关闭时整区置灰但保留可见。
   const nearFieldDisabled = !proximityOpen || !bleKeyEnabled;
+  // 「关于客户端」驻留盒：仅当有可用新版本窗口且处于 available/下载中/安装中时展示。
+  const latestVersion = updateWindow?.latest.version ?? null;
+  const showResident =
+    latestVersion !== null &&
+    (update.kind === 'available' ||
+      update.kind === 'downloading' ||
+      update.kind === 'installing');
+  const residentDate = updateWindow?.latest.date ?? null;
+  const residentCount = updateWindow?.releases.length ?? 0;
+  const residentSubtitle =
+    residentCount <= 1
+      ? residentDate
+        ? `发布于 ${residentDate}`
+        : ''
+      : `包含 ${residentCount} 个版本更新${residentDate ? ` · 发布于 ${residentDate}` : ''}`;
+  const residentPercent =
+    update.kind === 'downloading' && update.total > 0
+      ? Math.min(100, Math.round((update.done / update.total) * 100))
+      : 0;
+  const residentBarWidth =
+    update.kind === 'installing'
+      ? '100%'
+      : update.kind === 'downloading' && update.total > 0
+        ? `${residentPercent}%`
+        : '30%';
 
   return (
     <ScreenScroll bottomInset={bottomInset}>
@@ -586,31 +622,120 @@ export function SettingsScreen(props: {
               }
             />
           </Pressable>
-          <View className="flex-row items-center justify-between gap-3 px-3 py-2.5">
-            <View className="flex-1">
-              <Text className="text-[12px] font-body text-on-surface-variant">
-                {updateStatusText(update)}
-              </Text>
-              {update.kind === 'downloading' ? (
-                <View className="mt-2 h-1.5 bg-surface-dim border border-outline-variant overflow-hidden">
-                  <View
-                    className="h-full bg-accent"
-                    style={{
-                      width:
-                        update.total > 0
-                          ? `${Math.min(100, Math.round((update.done / update.total) * 100))}%`
-                          : '30%',
-                    }}
-                  />
+          {showResident && updateWindow ? (
+            <View className="p-4" style={{ gap: 14 }}>
+              <View className="bg-primary-container border border-primary/30 p-3" style={{ gap: 6 }}>
+                <View className="flex-row items-center" style={{ gap: 8 }}>
+                  <Text className="bg-primary text-on-primary text-[10px] leading-[12px] font-label font-bold px-1.5 py-0.5">
+                    NEW
+                  </Text>
+                  <Text className="text-[15px] leading-[20px] font-body font-semibold text-on-surface">
+                    {`发现新版本 v${latestVersion}`}
+                  </Text>
                 </View>
-              ) : null}
+                {residentSubtitle ? (
+                  <Text className="text-[12px] leading-[16px] font-body text-on-surface-variant">
+                    {residentSubtitle}
+                  </Text>
+                ) : null}
+                {update.kind === 'downloading' || update.kind === 'installing' ? (
+                  <View className="mt-1" style={{ gap: 4 }}>
+                    <View
+                      className="w-full h-1.5 rounded overflow-hidden"
+                      style={{
+                        backgroundColor: palette['surface-container-highest'],
+                        borderWidth: 1,
+                        borderColor: palette['outline-variant'],
+                      }}>
+                      <View
+                        className="h-full rounded"
+                        style={{ width: residentBarWidth, backgroundColor: palette.primary }}
+                      />
+                    </View>
+                    <Text className="text-[10px] leading-[12px] font-label text-on-surface-variant tabular-nums">
+                      {update.kind === 'installing' ? '正在唤起系统安装器…' : `下载中 ${residentPercent}%`}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <View className="flex-row" style={{ gap: 12 }}>
+                <Pressable
+                  testID="settings-view-changelog"
+                  onPress={onOpenChangelog}
+                  accessibilityRole="button"
+                  accessibilityLabel="查看更新日志"
+                  className="flex-1 min-h-[44px] px-3 items-center justify-center"
+                  style={{
+                    backgroundColor: palette['surface-container-high'],
+                    borderWidth: 1,
+                    borderColor: palette['on-surface'],
+                    borderBottomWidth: 3,
+                    borderBottomColor: palette['on-surface'],
+                  }}>
+                  <Text className="text-[13px] font-label font-semibold text-on-surface">查看更新日志</Text>
+                </Pressable>
+                {update.kind === 'downloading' || update.kind === 'installing' ? (
+                  <View
+                    testID="settings-update-busy"
+                    className="flex-1 min-h-[44px] px-3 flex-row items-center justify-center"
+                    style={{
+                      gap: 6,
+                      backgroundColor: palette['primary-container'],
+                      borderWidth: 1,
+                      borderColor: palette.primary,
+                      opacity: 0.8,
+                    }}>
+                    <SpinnerIcon size={14} color={palette['on-primary-container']} />
+                    <Text className="text-[13px] font-label font-semibold text-on-primary-container">
+                      {update.kind === 'installing' ? '正在安装…' : '下载中…'}
+                    </Text>
+                  </View>
+                ) : (
+                  <Pressable
+                    testID="settings-update-now"
+                    onPress={onDownload}
+                    accessibilityRole="button"
+                    accessibilityLabel="立即更新"
+                    className="flex-1 min-h-[44px] px-3 items-center justify-center"
+                    style={{
+                      backgroundColor: palette.primary,
+                      borderWidth: 1,
+                      borderColor: palette['on-surface'],
+                      borderBottomWidth: 3,
+                      borderBottomColor: palette['on-surface'],
+                    }}>
+                    <Text className="text-[13px] font-label font-semibold text-on-primary">立即更新</Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
-            <UpdateButton
-              update={update}
-              onCheck={onCheckUpdate}
-              onDownload={onDownload}
-            />
-          </View>
+          ) : (
+            <View className="flex-row items-center justify-between gap-3 px-3 py-2.5">
+              <View className="flex-1">
+                <Text className="text-[12px] font-body text-on-surface-variant">
+                  {updateStatusText(update)}
+                </Text>
+                {update.kind === 'downloading' ? (
+                  <View className="mt-2 h-1.5 bg-surface-dim border border-outline-variant overflow-hidden">
+                    <View
+                      className="h-full bg-accent"
+                      style={{
+                        width:
+                          update.total > 0
+                            ? `${Math.min(100, Math.round((update.done / update.total) * 100))}%`
+                            : '30%',
+                      }}
+                    />
+                  </View>
+                ) : null}
+              </View>
+              <UpdateButton
+                update={update}
+                onCheck={onCheckUpdate}
+                onDownload={onDownload}
+              />
+            </View>
+          )}
         </Card>
       </Section>
 
@@ -695,6 +820,42 @@ export function SettingsScreen(props: {
                     />
                   ))}
                 </View>
+              </View>
+            </Card>
+          </Section>
+          <Section title="08 // 模拟更新数据">
+            <Card>
+              <View className="px-3 py-2.5 border-b border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  注入预置更新数据，驱动「发现新版本」弹窗各态（零网络）：单版本 / 跨版本折叠 / 空日志 / 下载中 / 下载失败。
+                </Text>
+              </View>
+              <View className="flex-row flex-wrap gap-2 px-3 py-2.5">
+                <DebugButton
+                  testID="debug-update-fixture-single"
+                  label="单版本"
+                  onPress={() => onDebugUpdateFixture('single')}
+                />
+                <DebugButton
+                  testID="debug-update-fixture-folding"
+                  label="跨版本折叠"
+                  onPress={() => onDebugUpdateFixture('folding')}
+                />
+                <DebugButton
+                  testID="debug-update-fixture-empty-old"
+                  label="空 / 仅对比旧版"
+                  onPress={() => onDebugUpdateFixture('empty-old')}
+                />
+                <DebugButton
+                  testID="debug-update-fixture-downloading"
+                  label="下载中"
+                  onPress={() => onDebugUpdateFixture('downloading')}
+                />
+                <DebugButton
+                  testID="debug-update-fixture-failed"
+                  label="下载失败"
+                  onPress={() => onDebugUpdateFixture('failed')}
+                />
               </View>
             </Card>
           </Section>

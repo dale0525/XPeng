@@ -8,9 +8,11 @@
  */
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { parseReleases, type ReleasesWindow } from './changelog-types';
 
 const REPO = 'dale0525/XPeng';
 const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`;
+const API_RELEASES = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
 
 const Updater = NativeModules.XpengUpdater as {
   versionInfo(): Promise<{ versionName: string; versionCode: number; abi: string }>;
@@ -48,7 +50,7 @@ export type UpdateState =
   | { kind: 'idle' }
   | { kind: 'checking' }
   | { kind: 'current'; version: string }
-  | { kind: 'available'; release: ReleaseInfo; asset: ReleaseAsset }
+  | { kind: 'available'; release: ReleaseInfo; asset: ReleaseAsset; window: ReleasesWindow }
   | { kind: 'downloading'; release: ReleaseInfo; asset: ReleaseAsset; done: number; total: number }
   | { kind: 'installing'; release: ReleaseInfo }
   | { kind: 'failed'; message: string };
@@ -75,6 +77,40 @@ export async function fetchLatestRelease(): Promise<ReleaseInfo> {
       .filter((a) => a.name && a.browser_download_url)
       .map((a) => ({ name: a.name as string, url: a.browser_download_url as string })),
   };
+}
+
+/**
+ * 单次拉取 release 主列表并解析出 `(installedVersion, latest]` 窗口，同时把最新版
+ * 的 assets 拼成与下载链路兼容的 `ReleaseInfo`。仍只发一次请求（per_page=100），
+ * 不额外消耗 API 配额。没有更高正式版时返回 null。
+ */
+export interface ReleasesFetchResult {
+  window: ReleasesWindow;
+  latest: ReleaseInfo;
+}
+
+export async function fetchReleasesWindow(
+  installedVersion: string,
+): Promise<ReleasesFetchResult | null> {
+  const raw = await Updater.fetchText(API_RELEASES);
+  const window = parseReleases(raw, installedVersion);
+  if (!window) return null;
+  // parseReleases 已丢弃不合格项；这里从同一次响应里取最新版 assets，不再请求。
+  const items = JSON.parse(raw) as Array<{
+    tag_name?: string;
+    body?: string;
+    assets?: Array<{ name?: string; browser_download_url?: string }>;
+  }>;
+  const item = items.find((r) => r && r.tag_name === window.latest.tag);
+  const latest: ReleaseInfo = {
+    tag: window.latest.tag,
+    version: window.latest.version,
+    notes: window.latest.notes,
+    assets: (item?.assets ?? [])
+      .filter((a) => a.name && a.browser_download_url)
+      .map((a) => ({ name: a.name as string, url: a.browser_download_url as string })),
+  };
+  return { window, latest };
 }
 
 /**
@@ -160,12 +196,18 @@ export function useUpdater() {
     if (!version) return;
     setState({ kind: 'checking' });
     try {
-      const release = await fetchLatestRelease();
-      if (!isNewer(release.version, version.versionName)) {
+      const result = await fetchReleasesWindow(version.versionName);
+      if (!result) {
         setState({ kind: 'current', version: version.versionName });
         return;
       }
-      setState({ kind: 'available', release, asset: pickAsset(release, version.abi) });
+      const { window, latest } = result;
+      setState({
+        kind: 'available',
+        release: latest,
+        asset: pickAsset(latest, version.abi),
+        window,
+      });
     } catch (e) {
       setState({ kind: 'failed', message: describeError(e) });
     }

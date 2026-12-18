@@ -106,6 +106,11 @@ class CarLink {
     return this.runtime.lastStatus;
   }
 
+  /** 当前链路指向的车辆 VIN；空串表示尚未选中/已断开。供下发前切车校验。 */
+  get vin(): string {
+    return this.runtime.vin;
+  }
+
   /** 最近一次读状态的往返耗时（毫秒）。 */
   get latencyMs(): number | null {
     return this.runtime.rtt;
