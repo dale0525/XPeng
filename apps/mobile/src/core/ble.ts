@@ -1270,6 +1270,10 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
         void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
         // 同上：云端锁成功也要立刻清缓存并进入沉降窗，否则会连续重复下发。
         markActionLockSettling('lock');
+        // 云端兜底成功也是操作成功：executeV2 失败时留下的 operationError 不清，
+        // uiState() 会恒返回 phase:'error'，走远后蓝牙状态一直显示「异常」。
+        operationError = undefined;
+        publishState();
         return;
       }
       void bridge.logProximity('action=lock cloud fallback failed');
