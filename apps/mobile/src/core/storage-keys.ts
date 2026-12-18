@@ -39,8 +39,15 @@ export const StorageKey = {
   debugRemoteStartMock: 'debug.remoteStartMock',
   /** 调试接缝的在线门禁覆盖：'1' 强制在线 / '0' 强制离线 / 未设置 = 按真实链路。 */
   debugRemoteStartOnline: 'debug.remoteStartOnline',
+  /**
+   * 调试接缝的「模拟车型」覆盖（仅 UX 验收用）：只改「能力判定用的车型代号」，
+   * 不伪造车控链路。值必须是 `DEBUG_TYPE_CODES` 之一，其它一律当作无覆盖。
+   */
+  debugVehicleTypeOverride: 'debug.vehicleTypeCode',
   /** 小米手表 Watch Gateway 的开关；缺省视为关闭，显式开启后才拉起前台服务。 */
   watchGateway: 'ui.watchGateway',
+  /** 按车分桶的「本车蓝牙数字钥匙」总开关基键；完整键见 `bleKeyEnabledKey`。 */
+  bleKeyEnabled: 'ui.bleKeyEnabled',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */
@@ -79,6 +86,18 @@ export function proximityPrefKey(kind: ProximityPrefKind, vin: string | null | u
  */
 export function remoteStartExpiresAtKey(vin: string | null | undefined): string {
   const base = StorageKey.remoteStartExpiresAt;
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 「本车蓝牙数字钥匙」总开关的存储键，按车分桶（与 `proximityPrefKey` 同风格）。
+ *
+ * vin 为空时退回基础键：冷启动早于车辆列表时只能读写这个“不知道哪辆车”的桶，
+ * 避免凭空给某个 vin 建桶。
+ */
+export function bleKeyEnabledKey(vin: string | null | undefined): string {
+  const base = StorageKey.bleKeyEnabled;
   const id = typeof vin === 'string' ? vin.trim() : '';
   return id ? `${base}.${id}` : base;
 }

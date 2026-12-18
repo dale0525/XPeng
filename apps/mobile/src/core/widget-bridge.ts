@@ -21,8 +21,8 @@ import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import type { CommandDef } from '@xpeng/protocol/src/commands';
 import { sendVehicleCommand } from '@xpeng/protocol/src/ble-v2-routing';
-import { isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
-import { bleLink } from './ble';
+import { bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleLink, effectiveBleEnabled } from './ble';
 import { CUSTOM_COMMAND_IDS, isAppOnlyCommand, type CustomCommandId } from './quick-commands';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
@@ -32,7 +32,7 @@ export type WidgetCommandId = CustomCommandId | 'refresh';
 
 export type WidgetCommandOutcome =
   | { ok: true }
-  | { ok: false; reason: 'anonymous' | 'no-vehicle' | 'unsupported' | 'failed'; detail: string };
+  | { ok: false; reason: 'anonymous' | 'no-vehicle' | 'unsupported' | 'ble-off' | 'failed'; detail: string };
 
 /**
  * 显式覆盖开关类动作的方向。
@@ -119,6 +119,12 @@ async function executeWidgetCommand(
     return { ok: false, reason: 'no-vehicle', detail: '没有可用车辆' };
   }
 
+  // P0-2：冷启动无界面任务没有 App.tsx 的切车流程，协议层总开关/车型代号都是缺省值。
+  // 先按本车 vin 读回存储到单一门，避免关闭蓝牙后组件/手表仍走 BLE。手表复用本函数。
+  await bleLink.syncVehicleBleFlag(vehicle).catch((e) => {
+    xpLog('widget', `sync ble flag failed: ${errText(e)}`, 'w');
+  });
+
   // 无界面任务里没有界面去驱动连接：先确保在线，否则 carLink.send 会直接返回「连接未就绪」。
   if (carLink.linkState !== 'online') {
     const uid = (sessionStore.current as { session: { uid: number } }).session.uid;
@@ -194,7 +200,7 @@ async function resolveCommand(
   id: CustomCommandId,
   vehicle: Vehicle,
   options?: WidgetCommandOptions,
-): Promise<{ def: CommandDef } | { error: string; reason: 'unsupported' | 'failed'; detail: string }> {
+): Promise<{ def: CommandDef } | { error: string; reason: 'unsupported' | 'ble-off' | 'failed'; detail: string }> {
   switch (id) {
     case 'doorLock': {
       if (options?.doorDirection) {
@@ -233,8 +239,11 @@ async function resolveCommand(
       return def ? { def } : { error: '失败：指令缺失', reason: 'unsupported', detail: 'sentinel.on' };
     }
     case 'tailgateOpen': {
-      if (!isP5BleV2Vehicle(vehicle)) {
-        return { error: '失败：尾门仅 DF 车型支持', reason: 'unsupported', detail: 'tailgate requires BLE V2' };
+      if (!bleTrunkSupported(vehicle.vehicleTypeCode)) {
+        return { error: '失败：当前车型不支持蓝牙尾门', reason: 'unsupported', detail: 'tailgate requires BLE trunk' };
+      }
+      if (!effectiveBleEnabled(vehicle)) {
+        return { error: '失败：蓝牙钥匙已关闭，电动尾门需开启后靠近车辆操作', reason: 'ble-off', detail: 'ble key disabled' };
       }
       const status = await statusForDirection();
       const open = (status?.instant?.door?.trunk_ajar_st ?? 0) > 0;

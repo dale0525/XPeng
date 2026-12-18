@@ -5,6 +5,12 @@ import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { DIAGNOSTIC_PRIVACY_NOTE } from '@xpeng/protocol/src/diagnostic-log';
+import {
+  bleTier,
+  DEBUG_TYPE_CODES,
+  proximityAutoUnlockSupported,
+  unsupportedReason,
+} from '@xpeng/protocol/src/vehicle-capability';
 import type { LinkState } from '../../core/car';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
@@ -18,10 +24,25 @@ const THEME_OPTIONS: Array<{ key: ThemeMode; label: string }> = [
   { key: 'dark', label: '深色' },
 ];
 
+/**
+ * 「模拟车型」选项标签（仅调试接缝展示，不是能力判定；判定仍只经 vehicle-capability 纯函数）。
+ * 键限定为 DEBUG_TYPE_CODES，避免与真源漂移；标签含一句该态预期，方便 UX 审计师辨认。
+ */
+const DEBUG_TYPE_LABELS: Record<(typeof DEBUG_TYPE_CODES)[number], string> = {
+  DF: 'DF · P5 已验证',
+  DG: 'DG(G3i) · 理论/近场',
+  FA: 'FA(G6) · 理论',
+  FE: 'FE · 三代不支持',
+  DB: 'DB · 硬件不支持',
+};
+
 export function SettingsScreen(props: {
   bottomInset: number;
   session: Extract<SessionState, { kind: 'active' }>['session'];
+  /** 真实车辆信息（车型名/车牌/VIN/里程等继续用它显示）。 */
   vehicle: Vehicle;
+  /** 能力判定专用的车型载体（仅调试接缝会换掉 vehicleTypeCode；关闭时与 vehicle 相同）。 */
+  capabilityVehicle: Vehicle;
   profile: UserProfile | null;
   linkState: LinkState;
   latencyMs: number | null;
@@ -37,8 +58,10 @@ export function SettingsScreen(props: {
   onDownload: () => void;
   proximityEnabled: boolean;
   onProximityChange: (enabled: boolean) => void;
-  /** 当前车是否支持 BLE V2（数字钥匙）。不支持时「靠近自动解闭锁」整块只读。 */
-  bleSupported: boolean;
+  /** 当前车已生效的「本车蓝牙数字钥匙」总开关值（W2 席 App.tsx 传入）；null=尚未读到。 */
+  bleKeyEnabled: boolean | null;
+  /** 落盘并即时生效的总开关回调（W2 席 App.tsx 传入）。 */
+  onBleKeyChange: (on: boolean) => void;
   thresholds: { nearRssi: number; calibrated: boolean };
   onRecalibrate: () => void;
   verboseLog: boolean;
@@ -63,6 +86,10 @@ export function SettingsScreen(props: {
   /** 调试接缝总开关（默认 false，release 下不可见也不渲染调试分区）。 */
   debugSeams: boolean;
   onToggleDebugSeams: () => void;
+  /** 调试接缝「模拟车型」当前值（'' = 不覆盖）。 */
+  debugVehicleType: string;
+  /** 选择模拟车型：'' 表示不覆盖。 */
+  onDebugVehicleTypeChange: (code: string) => void;
   onDebugRemoteStart: (kind: 'start-120' | 'start-25' | 'end' | 'clear') => void;
   onDebugOnline: (mode: 'online' | 'offline' | 'auto') => void;
   /** 调试接缝的在线门禁覆盖：null = 按真实链路。 */
@@ -77,6 +104,7 @@ export function SettingsScreen(props: {
     bottomInset,
     session,
     vehicle,
+    capabilityVehicle,
     profile,
     linkState,
     latencyMs,
@@ -92,7 +120,8 @@ export function SettingsScreen(props: {
     onDownload,
     proximityEnabled,
     onProximityChange,
-    bleSupported,
+    bleKeyEnabled,
+    onBleKeyChange,
     thresholds,
     onRecalibrate,
     verboseLog,
@@ -112,6 +141,8 @@ export function SettingsScreen(props: {
     onClearLog,
     debugSeams,
     onToggleDebugSeams,
+    debugVehicleType,
+    onDebugVehicleTypeChange,
     onDebugRemoteStart,
     onDebugOnline,
     mockOnline,
@@ -157,6 +188,15 @@ export function SettingsScreen(props: {
           ? '未连接'
           : '—';
   const online = linkState === 'online';
+
+  // 三态能力判定只经由 vehicle-capability 的纯函数，UI 层不出现任何车型码硬编码。
+  // 用 capabilityVehicle：调试接缝下换掉车型代号，否则就是同一个真实 vehicle。
+  const typeCode = capabilityVehicle.vehicleTypeCode;
+  const bleKeyTier = bleTier(typeCode);
+  const bleKeyUnsupportedReason = unsupportedReason(typeCode);
+  const proximityOpen = proximityAutoUnlockSupported(typeCode);
+  // 近场开关仅在「车型开放近场」且「本车蓝牙钥匙总开关开启」时可用；总开关关闭时整区置灰但保留可见。
+  const nearFieldDisabled = !proximityOpen || !bleKeyEnabled;
 
   return (
     <ScreenScroll bottomInset={bottomInset}>
@@ -275,23 +315,122 @@ export function SettingsScreen(props: {
         </Card>
       </Section>
 
-      <Section title="04 // 靠近自动解闭锁">
+      {/*
+        本车蓝牙数字钥匙（三态能力矩阵）：verified/DF、theoretical/5 款二代、unsupported/其余代。
+        判定只经 bleTier / unsupportedReason 两个纯函数，UI 层不写任何车型码。
+      */}
+      <Section title="03.5 // 蓝牙数字钥匙">
         <Card>
-          {!bleSupported ? (
-            // 非 DF 车型没有 BLE V2 数字钥匙，判距无从谈起。不禁用开关的话，用户拨开
-            // 只会看到「功能开着但什么都不发生」——那比直接说“不支持”更让人迷惑。
-            <View className="px-3 py-3 border-b border-outline-variant">
+          {bleKeyTier === 'verified' ? (
+            <>
+              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
+                <HardwareSwitch
+                  value={bleKeyEnabled ?? false}
+                  onChange={onBleKeyChange}
+                  accessibilityLabel="本车蓝牙数字钥匙"
+                />
+              </View>
+              <View className="px-3 py-2.5 border-t border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  蓝牙优先控车，失败自动改走云端网络。
+                </Text>
+              </View>
+            </>
+          ) : null}
+
+          {bleKeyTier === 'theoretical' ? (
+            <>
+              {/* 轻提示条：长文案必须允许换行，容器沿用 surface-container-low，最小高度 44px 交互标准。 */}
+              <View className="px-3 py-3 border-b border-outline-variant bg-surface-container-low min-h-[44px]">
+                <Text className="text-[11px] font-body text-on-surface-variant">
+                  当前车型为理论兼容（未实车验证）。若蓝牙控车异常，可导出诊断日志反馈开发者，或随时关闭本车蓝牙改走纯云端。
+                </Text>
+              </View>
+              <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
+                <HardwareSwitch
+                  value={bleKeyEnabled ?? false}
+                  onChange={onBleKeyChange}
+                  accessibilityLabel="本车蓝牙数字钥匙"
+                />
+              </View>
+              {bleKeyEnabled === false ? (
+                <View className="px-3 py-2.5 border-b border-outline-variant">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    已关闭：车控全部走云端；电动尾门等仅蓝牙能力不可用
+                  </Text>
+                </View>
+              ) : null}
+              {/* 日志导出复用小按钮入口：03 卡片已有「分享诊断日志/保存到下载目录」大按钮，
+                  这里只放文字链式入口，避免同屏重复两个大按钮。 */}
+              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+                <View className="flex-1 pr-3">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    蓝牙控车异常时可导出脱敏诊断日志反馈开发者
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={onShareLog}
+                  disabled={logBusy}
+                  accessibilityRole="button"
+                  accessibilityLabel="导出日志反馈"
+                  style={logBusy ? { opacity: 0.4 } : undefined}
+                  className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
+                  <Text className="text-[11px] font-label text-on-surface">导出日志反馈</Text>
+                  <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
+                </Pressable>
+              </View>
+            </>
+          ) : null}
+
+          {bleKeyTier === 'unsupported' ? (
+            <View className="px-3 py-3">
               <Text className="text-[12px] font-body text-on-surface-variant">
-                当前车型不支持蓝牙数字钥匙，靠近自动解闭锁不可用（云端车控不受影响）。
+                {bleKeyUnsupportedReason === 'legacy-hardware'
+                  ? '当前车型蓝牙数字钥匙暂不受支持（硬件方案不支持，车控将通过云端网络执行）'
+                  : '当前车型蓝牙数字钥匙暂不受支持（车控将通过云端网络执行）'}
               </Text>
             </View>
           ) : null}
+        </Card>
+      </Section>
+
+      <Section title="04 // 靠近自动解闭锁">
+        <Card>
+          {bleKeyTier === 'unsupported' ? (
+            // 硬件/其它代车型不支持蓝牙数字钥匙：只给一条明确说明，不再与「已关闭」重复双横幅。
+            <View className="px-3 py-3 border-b border-outline-variant">
+              <Text className="text-[12px] font-body text-on-surface-variant">
+                当前车型不支持蓝牙数字钥匙，靠近自动解闭锁不可用
+              </Text>
+            </View>
+          ) : (
+            <>
+              {!proximityOpen ? (
+                // 仅 DF/DG 开放近场自动解闭锁；P7i/G9/G6/老款 X9 等暂未验证，明确提示并置灰开关。
+                <View className="px-3 py-3 border-b border-outline-variant">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    当前车型靠近自动解闭锁暂未开放（待实车验证后支持）
+                  </Text>
+                </View>
+              ) : null}
+              {bleKeyEnabled === false ? (
+                // 总开关关闭：整区保留可见但置灰，提示改走纯云端而非静默失败。
+                <View className="px-3 py-3 border-b border-outline-variant">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    蓝牙钥匙已关闭
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          )}
           <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
             <Text className="text-[14px] font-body text-on-surface">靠近自动解闭锁</Text>
             <HardwareSwitch
               value={proximityEnabled}
               onChange={onProximityChange}
-              disabled={!bleSupported}
+              disabled={nearFieldDisabled}
               accessibilityLabel="靠近自动解闭锁"
             />
           </View>
@@ -304,8 +443,8 @@ export function SettingsScreen(props: {
             </View>
             <Pressable
               onPress={() => (bluetoothReady ? onRecalibrate() : onUnsupported('蓝牙未连接'))}
-              disabled={!bleSupported}
-              style={!bleSupported ? { opacity: 0.4 } : undefined}
+              disabled={nearFieldDisabled}
+              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
               className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
               <Text className="text-[11px] font-label text-on-surface">重新标定</Text>
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
@@ -320,8 +459,8 @@ export function SettingsScreen(props: {
             </View>
             <Pressable
               onPress={onEditSuppression}
-              disabled={!bleSupported}
-              style={!bleSupported ? { opacity: 0.4 } : undefined}
+              disabled={nearFieldDisabled}
+              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
               className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
               <Text className="text-[11px] font-label text-on-surface">设置例外</Text>
               <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
@@ -533,6 +672,28 @@ export function SettingsScreen(props: {
                     active={mockOnline === null}
                     onPress={() => onDebugOnline('auto')}
                   />
+                </View>
+              </View>
+              <View className="px-3 py-2.5 border-t border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  模拟车型（仅调试：只改能力判定的车型代号，不发假帧、不 mock BLE；关闭调试或 Release 包即失效）
+                </Text>
+                <View className="flex-row flex-wrap gap-2 mt-2">
+                  <DebugButton
+                    testID="debug-type-none"
+                    label="不覆盖"
+                    active={debugVehicleType === ''}
+                    onPress={() => onDebugVehicleTypeChange('')}
+                  />
+                  {DEBUG_TYPE_CODES.map((code) => (
+                    <DebugButton
+                      key={code}
+                      testID={`debug-type-${code}`}
+                      label={DEBUG_TYPE_LABELS[code]}
+                      active={debugVehicleType === code}
+                      onPress={() => onDebugVehicleTypeChange(code)}
+                    />
+                  ))}
                 </View>
               </View>
             </Card>

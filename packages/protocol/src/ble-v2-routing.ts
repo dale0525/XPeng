@@ -1,5 +1,6 @@
 import type { CommandDef } from './commands.ts';
-import { isP5BleV2Vehicle } from './ble-v2-context.ts';
+import { effectiveBleEnabled } from './ble-v2-context.ts';
+import { bleFindCarViaBle, bleTrunkSupported } from './vehicle-capability.ts';
 
 /** Commands with no MQTT representation; direction lives in the server-issued BLE material. */
 export const BLE_ONLY_V2_COMMAND_IDS = ['trunk.open', 'trunk.close'] as const;
@@ -58,19 +59,39 @@ export async function sendVehicleCommand(
     executePreparedV2(vin: string, commandCode: number): Promise<{ code: number }>;
   },
 ): Promise<SendResult> {
-  const commandCode = isP5BleV2Vehicle(vehicle) ? bleV2CommandCode(def.id) : undefined;
+  const bleOnly = BLE_ONLY_V2_COMMAND_IDS.includes(def.id as typeof BLE_ONLY_V2_COMMAND_IDS[number]);
+  // 车型根本不支持蓝牙尾门：先判「不支持」再判总开关，避免给 unsupported 车型报「已关闭」。
+  if (bleOnly && !bleTrunkSupported(vehicle.vehicleTypeCode)) {
+    return { ok: false, msgId: '', error: '当前车型不支持蓝牙尾门: ' + def.id };
+  }
+  // 本车蓝牙数字钥匙总开关关闭：可云端执行的指令直走云端；纯蓝牙能力无云端兜底，
+  // 明确告知「蓝牙钥匙已关闭」而不是静默失败（界面据此呈现禁用/说明态）。
+  if (!effectiveBleEnabled(vehicle)) {
+    if (bleOnly) {
+      return { ok: false, msgId: '', error: '蓝牙钥匙已关闭，该指令需开启蓝牙钥匙后靠近车辆操作: ' + def.id };
+    }
+    return links.send(def);
+  }
+  // 闪灯缺陷修复：DF/DG 的 `isSupportBleFindCar` 为 false，蓝牙寻车走不通。
+  // 现实现会先发一条注定不支持的 BLE 帧、烧掉一条一次性材料再回退云端；这里直走云端。
+  if (def.id === 'light.flash' && !bleFindCarViaBle(vehicle.vehicleTypeCode)) {
+    return links.send(def);
+  }
+  const commandCode = bleV2CommandCode(def.id);
   if (commandCode === undefined) {
-    if (BLE_ONLY_V2_COMMAND_IDS.includes(def.id as typeof BLE_ONLY_V2_COMMAND_IDS[number])) {
-      return { ok: false, msgId: '', error: 'P5 BLE-only command has no evidenced MQTT fallback: ' + def.id };
+    if (bleOnly) {
+      return { ok: false, msgId: '', error: 'BLE-only command has no evidenced MQTT fallback: ' + def.id };
     }
     return links.send(def);
   }
   const ble = await sendOverBle(vehicle, commandCode, links);
   // 蓝牙已把指令送达车端（含 163：车已动作但语义未定），不再重复下发。
   if (ble.ok || ble.unconfirmed) return ble;
-  // 尾门没有云端表达，失败就是失败。车不在范围内时要把原因说清：那不是「连了一下
-  // 没成」，而是这台车此刻根本没在广播，用户需要知道「靠近车辆才能用」。
-  if (BLE_ONLY_V2_COMMAND_IDS.includes(def.id as typeof BLE_ONLY_V2_COMMAND_IDS[number])) {
+  // 尾门（`BLE_ONLY_V2_COMMAND_IDS`）边界：协议里没有云端表达，失败就是失败，
+  // **绝不回头走云端**（我方无云端尾门载荷，已与产品经理确认）。车不在范围内时
+  // 要把原因说清：那不是「连了一下没成」，而是这台车此刻根本没在广播。
+  // 后来者请勿「顺手补个回退」——那会把一次失败变成一次无从验证的云端尝试。
+  if (bleOnly) {
     return ble.outOfRange ? { ...ble, error: '车辆不在蓝牙范围内，该指令只能靠近车辆操作' } : ble;
   }
   const cloud = await links.send(def);

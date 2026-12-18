@@ -5,7 +5,8 @@ import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protoc
 import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
-import { BleV2ContextService, isP5BleV2Vehicle } from '@xpeng/protocol/src/ble-v2-context';
+import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag } from '@xpeng/protocol/src/ble-v2-context';
+import { bleV2Supported, bleTier, capabilityOf, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
@@ -15,8 +16,13 @@ import {
 import { sessionStore } from './session';
 import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } from './ble-connect';
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
-import { diagLog, redactor } from './diag';
-import { nativeTimeoutScheduler } from './native';
+import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
+import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
+import { bleKeyEnabledKey } from './storage-keys';
+
+// W3 会从本模块直接调用这两个签名锁定的导出；effectiveBleEnabled 的单一裁决在协议层，
+// 这里原样转出，保证 App/组件/路由拿到的是同一个门。
+export { effectiveBleEnabled };
 
 type BlePermissions = BleConnectPermissions;
 interface BleDevice { mac: string; name: string | null; rssi: number }
@@ -57,6 +63,8 @@ interface BleNative {
   readLinkRssi(mac: string): Promise<void>;
   startLinkRssiProbe(mac: string, intervalMs: number): Promise<void>;
   stopLinkRssiProbe(): Promise<void>;
+  /** 明细诊断日志开关（W4 原生新增）。缺省实现可缺省，调用侧用可选链。 */
+  setDiagnosticsVerbose(enabled: boolean): void;
 }
 
 const bridge = NativeModules.XpengBle as BleNative;
@@ -78,11 +86,16 @@ const wifiBridge = NativeModules.XpengWifiLocation as WifiLocationNative;
 class NativeBleTransport implements BleTransport {
   private mac = '';
   private emitter = new NativeEventEmitter(NativeModules.XpengBle);
+  /** 累计发出的写帧数；executeV2 用它判断「本次操作是否一帧都没发出去」。 */
+  writesSent = 0;
   async connect(mac: string) {
     this.mac = mac.toUpperCase();
     await connectPreparedBle(bridge, mac);
   }
-  write(data: Uint8Array) { return bridge.write(this.mac, toHex(data)); }
+  write(data: Uint8Array) {
+    this.writesSent += 1;
+    return bridge.write(this.mac, toHex(data));
+  }
   disconnect() { return bridge.disconnect(this.mac); }
   onData(callback: (data: Uint8Array) => void) {
     const sub = this.emitter.addListener('xpeng-ble-data', (value) => {
@@ -116,6 +129,14 @@ export interface BleV2CommandOptions {
  * `hold()` 之前由 `prepareV2` 写入；切换车辆/账号时随 `hold` 一起更新。
  */
 let holdTarget: { vin: string; keyMac: string; mac: string } | undefined;
+
+/**
+ * 当前车的车型代码（由 `switchVehicle` 写入）。
+ *
+ * 供「仅 P5」的功能门禁（直线召唤）在只有 vin/mac 的会话层也能拿到车型判据，
+ * 也供 `bleLink.currentTypeCode()` 对外暴露。
+ */
+let currentVehicleTypeCode: string | null = null;
 
 /**
  * 每条重鉴权取一条新材料并生成独立挑战。材料一次性：`take()` 消耗后不归还，
@@ -191,7 +212,8 @@ function logKeepAliveFailure(stage: string, error: unknown): void {
   void bridge.logProximity(`keepalive start failed (${stage}): ${redactor.text(message)}`);
 }
 
-const link = new BleLink(new NativeBleTransport(), authMaterialFor, {
+const transport = new NativeBleTransport();
+const link = new BleLink(transport, authMaterialFor, {
   timers: nativeTimers,
   // 握手/指令回执超时也必须原生计时：后台 JS setTimeout 停摆会让 execute() 永久挂起。
   timeouts: nativeTimeoutScheduler,
@@ -402,6 +424,80 @@ async function execute(options: BleCommandOptions) {
   }
 }
 
+/** 读某车「本车蓝牙数字钥匙」开关的原始存储值；读失败/无 vin 按缺省（null=开）。 */
+async function readBleKeyFlag(vin: string | null | undefined): Promise<string | null> {
+  if (!vin) return null;
+  try {
+    return await native.storageGet(bleKeyEnabledKey(vin));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把指定车的总开关存储读回协议层单一门，并同步车型代号。
+ *
+ * 桌面小组件 / 手表网关在冷启动（HeadlessJsTask）时会拉起独立 JS 运行时，
+ * `App.tsx` 的切车流程还没跑过，协议层 `bleKeyEnabledRaw` 与 `currentVehicleTypeCode`
+ * 都是缺省值——不先同步就会绕过「本车蓝牙钥匙已关闭」，继续走 `autoPrepareV2` 建连。
+ * 拿到 vehicle 后、`resolveCommand` 前先调用它即可（手表复用同一条 `runWidgetCommand`）。
+ */
+async function syncVehicleBleFlag(vehicle: Vehicle): Promise<void> {
+  currentVehicleTypeCode = vehicle.vehicleTypeCode;
+  setBleKeyEnabledFlag(await readBleKeyFlag(vehicle.vin));
+}
+
+/**
+ * 关闭总开关时把 BLE 运行态全部停掉（复用切车里「非手册车型→停用 BLE」的既有停用路径）。
+ *
+ * 只停**运行态**：不写靠近自动解闭锁的持久值（用户再开回来自动恢复），也不改当前车的
+ * 总开关存储（那是调用方刚写完的）。
+ */
+async function disableBleRuntime(): Promise<void> {
+  // P0-1：先作废车辆代次并清空常驻目标/上下文，堵住 setForeground(true) 与在途 prepareV2 复活连接。
+  vehicleGeneration += 1;
+  holdTarget = undefined;
+  setContextState({ kind: 'idle' });
+  operationAbort?.abort(new Error('BLE key disabled'));
+  // 先停近场运行态：停扫描、取消运行态开关（不动持久值）。
+  await setProximityEnabled(false).catch(() => {});
+  proximityEnabled = false;
+  // 再断原生资源：hold 连接、保活服务、连接态探针、重试计时器。
+  await bridge.cancelKeepAliveTimers().catch(() => {});
+  await bridge.cancelSuppressionTimer().catch(() => {});
+  await bridge.stopLinkRssiProbe().catch(() => {});
+  await bridge.stopProximityScan('ble key disabled').catch(() => {});
+  await link.release().catch(() => {});
+  await bridge.stopKeepAlive().catch(() => {});
+}
+
+/**
+ * 拨「本车蓝牙数字钥匙」总开关：写存储并立刻应用。
+ *
+ * 关闭时必须在一次调用内同步生效：释放 hold 连接、停扫描、停近场运行态；主 App 与
+ * 桌面组件通过同一个 `effectiveBleEnabled` 门自动改走云端。开启只需重新允许，下一次
+ * 操作自然建连，不主动拉起后台服务。
+ */
+export async function setBleKeyEnabled(vin: string, on: boolean): Promise<void> {
+  const value = on ? '1' : '0';
+  // P1-2：先同步单一门再写存储，避免拨开关瞬间 React 先重渲染却读到旧值。
+  setBleKeyEnabledFlag(value);
+  await native.storageSet(bleKeyEnabledKey(vin), value).catch(() => {});
+  if (!on) await disableBleRuntime();
+}
+
+/** BLE 回退到云端的原因归类（供脱敏诊断日志的 `fallback` 行）。 */
+function bleFallbackReason(error: unknown): 'outOfRange' | 'connectTimeout' | 'handshake' | 'ack' | 'materials' | 'disabled' {
+  const name = error instanceof Error ? error.name : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  if (name === 'BleOutOfRangeError' || /不在蓝牙范围内/.test(msg)) return 'outOfRange';
+  if (/蓝牙钥匙已关闭/.test(msg)) return 'disabled';
+  if (/material|getXpKeyAuthData|getVerifyCode|no unused/i.test(msg)) return 'materials';
+  if (/timeout/i.test(msg)) return operationStage === 'connecting' ? 'connectTimeout' : 'handshake';
+  if (/acknowledgement code/i.test(msg)) return 'ack';
+  return 'handshake';
+}
+
 async function executeV2(options: BleV2CommandOptions) {
   const account = activeAccount();
   if (operationActive) throw new Error('BLE operation already running');
@@ -412,13 +508,18 @@ async function executeV2(options: BleV2CommandOptions) {
   const controller = new AbortController();
   operationAbort = controller;
   const generation = accountGeneration;
+  const startedAt = Date.now();
+  let material: Awaited<ReturnType<typeof materials.take>> | undefined;
+  // 本次操作开始前累计的写帧数；只有与结束时相等（= 本次一帧都没发）才允许归还材料。
+  let writesBefore: number | undefined;
   try {
-    const material = await materials.take(account, options.vin);
+    material = await materials.take(account, options.vin);
     if (generation !== accountGeneration) throw new Error('BLE V2 account changed during request');
     const appN = randomBytes(4);
     let verifyRandom: number;
     do { verifyRandom = readBe(randomBytes(4), 0, 4); } while (verifyRandom === 0xffffffff);
-    return await link.execute({
+    writesBefore = transport.writesSent;
+    const ack = await link.execute({
       mac: options.mac,
       keyMac: options.keyMac,
       commandCode: options.commandCode,
@@ -430,7 +531,19 @@ async function executeV2(options: BleV2CommandOptions) {
       expectCommandAck: options.expectCommandAck,
       frame: buildV2Command(base64Decode(material.message), options.commandCode, options.messageId),
     });
+    // ack 之后落一条控车回执诊断（等 0x70 时才带 msgId；RPA 激活无 0x70，省略）。
+    diagBleCommand({
+      commandCode: options.commandCode,
+      ackCode: ack.code,
+      ...(options.expectCommandAck === false ? {} : { msgId: '0x70' }),
+    });
+    return ack;
   } catch (error) {
+    // 只有「本次一帧写帧都没发出去」才把材料归还队首；一旦发过写帧绝不归还（防重放）。
+    if (material && (writesBefore === undefined || transport.writesSent === writesBefore)) {
+      material.release();
+    }
+    diagBleFallback({ reason: bleFallbackReason(error), elapsedMs: Date.now() - startedAt });
     operationError = error instanceof Error ? error.message : String(error);
     operationStage = undefined;
     publishState();
@@ -542,7 +655,10 @@ async function prepareV2(vin: string) {
     if (vehicleChainStale(vehicleGen, generation)) {
       throw new Error('BLE V2 vehicle switched during preparation');
     }
-    if (shouldHoldLinkAfterPrepare({
+    // P1-1：只有已实车验证（verified/DF）在准备阶段主动常驻；理论车型（含 DG）交给
+    // 近场两态机按需建连，其余理论车型单次命令一次性连接（BleSession finally 必断）。
+    const holdEligible = bleTier(currentVehicleTypeCode ?? '') === 'verified';
+    if (holdEligible && shouldHoldLinkAfterPrepare({
       proximityEnabled,
       foreground: appForeground,
       suppressed: suppressedNow !== null,
@@ -593,12 +709,32 @@ async function prepareV2(vin: string) {
 async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   // 代次先行：切车期间旧车的异步回调（物料拉取、建链、认证）落地时必须能认出自己过期。
   vehicleGeneration += 1;
+  currentVehicleTypeCode = vehicle?.vehicleTypeCode ?? null;
+  // 总开关：切车即读回该车存储里的原始值（缺省/读失败=开），同步进协议层单一门。
+  setBleKeyEnabledFlag(await readBleKeyFlag(vehicle?.vin ?? null));
+  const code = vehicle?.vehicleTypeCode ?? '';
+  const tier = bleTier(code);
+  // 明细诊断日志：5 款 theoretical 车型默认开，DF 沿用既有 verbose，unsupported 关。
+  const verbose = tier === 'theoretical' ? true : tier === 'verified' ? verboseLog : false;
+  setDiagDetail(verbose);
+  xpSetBleDiagnosticsVerbose(verbose);
+  const capability = capabilityOf(code);
+  if (capability) {
+    diagBleCapability({
+      typeCode: code,
+      bleKeyVersion: capability.bleKeyVersion,
+      bleMtu: capability.bleMtu,
+      isSupportBleFindCar: capability.isSupportBleFindCar,
+      isSupportMqttTrunk: capability.isSupportMqttTrunk,
+      tier,
+    });
+  }
   diagLog(
     blePrepareLogLine(redactor, {
       phase: 'switch',
       vin: holdTarget?.vin ?? proximityVin ?? null,
       mac: holdTarget?.mac ?? proximityMac ?? null,
-      result: `to=${redactor.hash(vehicle?.vin)} supported=${vehicle && isP5BleV2Vehicle(vehicle) ? 'true' : 'false'}`,
+      result: `to=${redactor.hash(vehicle?.vin)} supported=${vehicle ? bleV2Supported(vehicle.vehicleTypeCode) : 'false'}`,
     }),
   );
   operationAbort?.abort(new Error('BLE V2 vehicle switched during operation'));
@@ -651,14 +787,15 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   await link.release().catch(() => {});
   await bridge.stopKeepAlive().catch(() => {});
 
-  // 新车不支持 BLE V2 时保持完全停用：绝不把上一辆车的蓝牙留着去控新车（云端照旧可用）。
-  if (!vehicle || !isP5BleV2Vehicle(vehicle)) {
-    diagLog('ble switched to non-ble-v2 vehicle, bluetooth disabled');
+  // 新车「本车蓝牙数字钥匙」未生效（unsupported 车型或用户关闭）时保持完全停用：
+  // 绝不把上一辆车的蓝牙留着去控新车（云端照旧可用）。
+  if (!vehicle || !effectiveBleEnabled(vehicle)) {
+    diagLog('ble switched to non-ble-v2 or ble-disabled vehicle, bluetooth disabled');
   }
 }
 
 async function autoPrepareV2(vehicle: Vehicle): Promise<void> {
-  if (!isP5BleV2Vehicle(vehicle)) return;
+  if (!effectiveBleEnabled(vehicle)) return;
   await prepareV2(vehicle.vin);
 }
 
@@ -711,12 +848,31 @@ async function vehicleInBleRange(mac: string): Promise<boolean> {
  * 车就在旁边，没必要多扫一轮。
  */
 async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true) {
+  const startedAt = Date.now();
   const context = contexts.get(activeAccount(), vin);
   if (!context) throw new Error('BLE V2 vehicle context is not prepared');
+  // 门为 false（总开关关闭）：不允许走蓝牙。落一条 disabled 回退诊断后抛错，路由随之走云端。
+  if (currentVehicleTypeCode && !effectiveBleEnabled({ vehicleTypeCode: currentVehicleTypeCode })) {
+    diagBleFallback({ reason: 'disabled', elapsedMs: Date.now() - startedAt });
+    throw new Error('蓝牙钥匙已关闭');
+  }
+  // 新 P1-2：理论车型跳过 holdLink（全仓唯一 requestPermissions 点），新装 App 永不弹权限。
+  // 前台点击车控时在这里补申请一次；后台/无界面（appForeground=false）不弹窗，保持静默回退。
+  if (appForeground) {
+    const granted = await bridge.permissionStatus().then((status) => status.granted).catch(() => false);
+    if (!granted) await bridge.requestPermissions().catch(() => {});
+  }
+  // 车根本不在广播：蓝牙这条路当前走不通，直接回退云端（终点落一条 outOfRange 诊断）。
   if (!link.connected && !(await vehicleInBleRange(context.mac))) {
+    diagBleFallback({ reason: 'outOfRange', elapsedMs: Date.now() - startedAt });
     throw new BleOutOfRangeError('车辆不在蓝牙范围内');
   }
-  return executeV2({ ...context, commandCode, expectCommandAck });
+  const ack = await executeV2({ ...context, commandCode, expectCommandAck });
+  // 车端回了非 200 且非 163（163 = 已动作但语义未定）：落一条 ack 回退诊断。
+  if (ack.code !== 200 && ack.code !== 163) {
+    diagBleFallback({ reason: 'ack', elapsedMs: Date.now() - startedAt });
+  }
+  return ack;
 }
 
 /** Automatic preparation is HTTP-only; radio control remains an explicit call. */
@@ -1693,6 +1849,11 @@ function logUserAction(message: string): void {
  * 持久化由设置页负责；这里只做运行态。
  */
 async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void> {
+  // P0-3：开启必须同时满足「车型开放近场」与「本车蓝牙总开关开着」；关闭无条件放行。
+  if (enabled) {
+    const typeCode = currentVehicleTypeCode ?? '';
+    if (!proximityAutoUnlockSupported(typeCode) || !effectiveBleEnabled({ vehicleTypeCode: typeCode })) return;
+  }
   proximityEnabled = enabled;
   if (!enabled) {
     proximityMac = undefined;
@@ -1914,6 +2075,11 @@ async function setForeground(foreground: boolean): Promise<void> {
     }
     await bridge.cancelSuppressionTimer().catch(() => {});
     if (vehicleChainStale(vehicleGen, accountGen)) return;
+    // P0-1：总开关关闭时切前台绝不能复活常驻连接与保活服务。
+    if (currentVehicleTypeCode && !effectiveBleEnabled({ vehicleTypeCode: currentVehicleTypeCode })) return;
+    // 新 P1-1：只有已实车验证（verified/DF）才允许前台常驻。理论车型 prepareV2 虽写了
+    // holdTarget，但绝不能因切一次前后台就 syncKeepAlive()+holdLink 复活占槽。
+    if (bleTier(currentVehicleTypeCode ?? '') !== 'verified') return;
     syncKeepAlive();
     if (holdTarget) {
       await holdLink(holdTarget.mac);
@@ -2065,6 +2231,7 @@ export const bleLink = {
   },
   prepareV2,
   autoPrepareV2,
+  syncVehicleBleFlag,
   /** 切车：清空上一辆车的扫描/连接/判距/标定状态，并按新车能力决定是否停用 BLE。 */
   switchVehicle,
   executePreparedV2,
@@ -2092,8 +2259,14 @@ export const bleLink = {
   setVehicleNotInPark(notInPark: boolean | null) {
     vehicleNotInPark = notInPark === null ? null : { notInPark, at: Date.now() };
   },
-  /** 详细日志开关（运行时值）；落盘由设置页负责。 */
-  setVerboseLog(enabled: boolean) { verboseLog = enabled; },
+  /** 详细日志开关（运行时值）；落盘由设置页负责。verified（P5/DF）时联动原生明细诊断。 */
+  setVerboseLog(enabled: boolean) {
+    verboseLog = enabled;
+    if (bleTier(currentVehicleTypeCode ?? '') === 'verified') {
+      setDiagDetail(enabled);
+      xpSetBleDiagnosticsVerbose(enabled);
+    }
+  },
   /** 更新车辆锁状态；传 null 表示不知道，判距器维持原值。 */
   setVehicleLocked(locked: boolean | null) {
     vehicleLocked = locked === null ? null : { locked, at: Date.now() };
@@ -2156,6 +2329,8 @@ export const bleLink = {
   get proximityEnabled() { return proximityEnabled; },
   /** 已准备好的车辆 VIN（`prepareV2` 成功后才非空）。召唤会话靠它取 V2 车控上下文。 */
   currentVin: () => holdTarget?.vin ?? null,
+  /** 当前车的车型代码（`switchVehicle` 写入）；直线召唤「仅 P5」门禁靠它。 */
+  currentTypeCode: () => currentVehicleTypeCode,
   /** 已准备车辆的 BLE 地址：原生按 MAC 管理链路，写帧必须指明走哪一条。 */
   currentMac: () => holdTarget?.mac ?? null,
   executeV2,

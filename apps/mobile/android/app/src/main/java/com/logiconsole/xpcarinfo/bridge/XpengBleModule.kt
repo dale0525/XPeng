@@ -65,6 +65,17 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private val kaTimers = mutableListOf<KaTimer>()
 
     /**
+     * 明细日志总闸（默认 false）：gatt / auth / msgid 三类明细行只有它为 true 时才落。
+     * 由 JS 按车辆开关通过 [setDiagnosticsVerbose] 设置；`@Volatile` 保证导出线程能读到最新值。
+     */
+    @Volatile private var diagnosticsVerbose = false
+
+    /** msgId 观察表（去重 + 频次）：`msgId → count` 与已知集合，导出时汇总，绝不逐包写。 */
+    private val msgIdLock = Any()
+    private val msgIdCounts = HashMap<Int, Int>()
+    private val msgIdSeen = HashSet<Int>()
+
+    /**
      * 抑制条件（WiFi / 坐标）的复查计时器。
      *
      * 抑制必须在扫描之前判定，否则人待在抑制区里也要白跑判距；但抑制条件会自己变化
@@ -97,6 +108,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         var pendingReadHandle: Int? = null
         var connecting: Promise? = null
         var deadline: Runnable? = null
+        /** gatt 明细行所需快照：服务/特征 UUID 列表、实际协商 MTU、CCCD 期望类型。 */
+        var servicesSummary: String = "-"
+        var negotiatedMtu: Int = -1
+        var cccdKind: String = "-"
         /**
          * 133 之后的延迟重连。必须可取消：close() 之后它若照旧执行，会建出一条
          * `connecting == null` 的链路，CCCD 永远不写、deadline 也没人重新 arm，
@@ -106,6 +121,12 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         var serviceId = vehicleServiceId
         var writeId = vehicleWriteId
         var readId = vehicleReadId
+        /**
+         * 这条链路是否是车辆数字钥匙 GATT 链路。充电桩用 `connectProfile` 显式 profile
+         * 建链，收到的字节不是车辆 10B 定长记录，不能在 `incoming` 里交给 observeIncoming
+         * 按 auth/msgid 解析（否则会把充电桩字节误当 car_n/0x0800 污染观测）。
+         */
+        var vehicleDigitalKey = true
         var attemptsLeft = 0
         val writes = ArrayDeque<Write>()
         var writing = false
@@ -201,6 +222,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 @Suppress("DEPRECATION") g.writeCharacteristic(wr)
             }
             if (!started) close("Characteristic write failed to start")
+            else if (diagnosticsVerbose) observeAuthWrite(bytes)
         }
 
         /**
@@ -254,6 +276,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     return@post
                 }
                 if (!g.setCharacteristicNotification(rd, true)) { close("Notification registration failed"); return@post }
+                // gatt 明细行快照：服务/特征 UUID 列表 + CCCD 期望类型（成功与否在 onDescriptorWrite 定）。
+                servicesSummary = describeGatt(g)
+                cccdKind = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) "indicate" else "notify"
                 // Official HCI: requestMtu(160) -> 247, then CCCD 0x0200 (indicate).
                 // The car packs the three 0x0082 verify fragments into one 30-byte
                 // indication, which the default 23-byte MTU cannot carry.
@@ -265,6 +290,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { handler.post {
                 if (g !== gatt || connecting == null) return@post
                 if (status != BluetoothGatt.GATT_SUCCESS) { close("MTU negotiation failed: $status"); return@post }
+                // 取实际协商后的 MTU（不是请求值 160）：真正能承载多少字节以回调为准。
+                negotiatedMtu = mtu
                 val desc = ccDescriptor; val value = cccdValue
                 if (desc == null || value == null) { close("CCCD state missing"); return@post }
                 val started = if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS else {
@@ -276,6 +303,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { handler.post {
                 if (g !== gatt || connecting == null) return@post
                 if (descriptor != ccDescriptor && descriptor.uuid != cccdId) return@post
+                if (diagnosticsVerbose) {
+                    val ok = status == BluetoothGatt.GATT_SUCCESS
+                    XpengLog.log("ble", "gatt services=$servicesSummary mtu=$negotiatedMtu cccd=${if (ok) cccdKind else "fail"}")
+                }
                 if (status != BluetoothGatt.GATT_SUCCESS) close("CCCD write failed: $status") else {
                     clearDeadline(); val p = connecting; connecting = null; p?.resolve(null)
                 }
@@ -316,6 +347,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             if (g !== gatt || uuid != readId) return@post
             // 原始帧不进日志：一帧 20~30 B 的十六进制既没人看得懂，又是蓝牙明文。只留方向与长度。
                 XpengLog.log("ble", "rx ${value.size}B [redacted]")
+            // 明细行：握手 auth 阶段观察 + msgId 去重频次（绝不逐包写，见 observeIncoming）。
+            // 仅限车辆数字钥匙链路：充电桩 connectProfile 的字节不是车辆 10B 定长记录，
+            // 交给 observeIncoming 会被误解析成 car_n / 0x0800，污染 auth/msgid 观测。
+            if (diagnosticsVerbose && vehicleDigitalKey) observeIncoming(value)
             emit("xpeng-ble-data", Arguments.createMap().apply {
                 putString("mac", g.device.address); putString("hex", value.joinToString("") { "%02x".format(it.toInt() and 255) })
             })
@@ -412,6 +447,120 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     }
     @ReactMethod fun addListener(name: String) {}
     @ReactMethod fun removeListeners(count: Double) {}
+
+    /**
+     * 设置明细日志级别（gatt / auth / msgid 三类行判闸）。
+     *
+     * 只改一个模块字段，主线程写、导出线程读，`@Volatile` 足够；不引入额外同步。
+     */
+    @ReactMethod fun setDiagnosticsVerbose(enabled: Boolean) { diagnosticsVerbose = enabled }
+
+    // ---- W4 明细诊断行（gatt / auth / msgid） -------------------------------------------
+
+    /** 把当前 GATT 发现结果铺成一行可 grep 的 `uuid/uuid props=…` 列表（UUID 原文保留，不是隐私）。 */
+    private fun describeGatt(g: BluetoothGatt): String {
+        val items = ArrayList<String>()
+        for (s in g.services) {
+            for (c in s.characteristics) {
+                items.add("${s.uuid}/${c.uuid} props=${characteristicProps(c.properties)}")
+            }
+        }
+        return if (items.isEmpty()) "-" else items.joinToString(",")
+    }
+
+    /** BluetoothGattCharacteristic 的 properties 位 → 可读名（顺序固定，便于跨次 diff）。 */
+    private fun characteristicProps(props: Int): String {
+        val names = ArrayList<String>()
+        if (props and BluetoothGattCharacteristic.PROPERTY_READ != 0) names.add("READ")
+        if (props and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) names.add("WRITE")
+        if (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) names.add("WRITE_NO_RESPONSE")
+        if (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) names.add("NOTIFY")
+        if (props and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) names.add("INDICATE")
+        return if (names.isEmpty()) "-" else names.joinToString(",")
+    }
+
+    private fun msgIdHex(id: Int): String = "0x" + id.toString(16).padStart(2, '0')
+
+    /**
+     * 接收帧处的明细观察：auth 阶段（握手回执）+ msgId 去重/频次。
+     *
+     * 上行（车→机）走 10 字节定长记录：msgId 为前 2 字节大端、payload 8 字节。一条 BLE
+     * 通知里可串多条，逐条拆。msgId 只在**首次出现**时落一行 `msgid new=…`，之后仅累加
+     * 计数（导出时汇总）——绝不逐包写，否则一次车控刷几十行、把日志滚掉。
+     */
+    private fun observeIncoming(bytes: ByteArray) {
+        // 握手开头的 4 字节短包即 car_n（auth0 回应），落一条 car_n 阶段行。
+        if (bytes.size == 4) {
+            XpengLog.log("ble", "auth stage=car_n ok=true authState=- failedReason=-")
+        }
+        var i = 0
+        while (i + 10 <= bytes.size) {
+            val id = ((bytes[i].toInt() and 0xff) shl 8) or (bytes[i + 1].toInt() and 0xff)
+            // 0x0800 是 auth1(ef0110) 的回执，第 3 字节是**位域**（非枚举）：
+            //   bit0-1 = authState（==0b01 即正常），bit2-7 = failedReason（高 6 位）。
+            //   实证：0x01 -> authState=1 reason=0（成功）；0x0e -> authState=2 reason=3；
+            //   0x06 -> authState=2 reason=1。
+            if (id == 0x0800) {
+                val raw = bytes[i + 2].toInt() and 0xff
+                val authState = raw and 0x03
+                val failedReason = (raw shr 2) and 0x3f
+                val ok = authState == 0x01
+                XpengLog.log("ble", "auth stage=hmac ok=$ok raw=0x${raw.toString(16)} authState=$authState failedReason=$failedReason")
+            }
+            recordMsgId(id)
+            i += 10
+        }
+    }
+
+    /** msgId 去重 + 频次：新 id 落一行 `msgid new=… seen=0`，计数进 map 供导出汇总。 */
+    private fun recordMsgId(id: Int) {
+        val isNew = synchronized(msgIdLock) {
+            val added = msgIdSeen.add(id)
+            msgIdCounts[id] = (msgIdCounts[id] ?: 0) + 1
+            added
+        }
+        if (isNew) XpengLog.log("ble", "msgid new=${msgIdHex(id)} seen=0")
+    }
+
+    /**
+     * 出站帧的 auth 阶段观察（appN → hmac → verify）。
+     *
+     * 只认三种确定的帧头：`ef 01 04`（appN）、`ef 01 10`（auth1/hmac）、`ed 11 … type=00`
+     * （verify）。TBox 帧 `[channel, flag, bodyLen, lenHi, lenLo, crc0..3, type, …]` 的 type
+     * 在第 10 字节（偏移 9）；命令帧同样是 ed11 但 type 是命令码≠0，故不会误报成 verify。
+     * 出站只能证明「发出去了」，真正成败由 0x0800 回执行给出。
+     */
+    private fun observeAuthWrite(bytes: ByteArray) {
+        if (bytes.size < 3) return
+        val b0 = bytes[0].toInt() and 0xff
+        val b1 = bytes[1].toInt() and 0xff
+        val b2 = bytes[2].toInt() and 0xff
+        val stage = when {
+            b0 == 0xef && b1 == 0x01 && b2 == 0x04 -> "appn"
+            b0 == 0xef && b1 == 0x01 && b2 == 0x10 -> "hmac"
+            b0 == 0xed && b1 == 0x11 && bytes.size > 9 && (bytes[9].toInt() and 0xff) == 0x00 -> "verify"
+            else -> return
+        }
+        // 出站只能证明「发出去了」：true 的成败只由 0x0800 回执行给出。hmac 阶段不要记
+        // ok=true（那会把「已发出」误当成「已成功」），改记发送态 sent=true。
+        if (stage == "hmac") {
+            XpengLog.log("ble", "auth stage=hmac sent=true authState=- failedReason=-")
+        } else {
+            XpengLog.log("ble", "auth stage=$stage ok=true authState=- failedReason=-")
+        }
+    }
+
+    /** 导出时的 msgId 汇总行（超过 40 项截断并标 `+N more`）。无观察数据时返回 null。 */
+    private fun msgIdSummaryLine(): String? {
+        val snapshot = synchronized(msgIdLock) {
+            msgIdCounts.entries.sortedBy { it.key }.map { it.key to it.value }
+        }
+        if (snapshot.isEmpty()) return null
+        val capped = snapshot.take(40)
+        val body = capped.joinToString(",") { "${msgIdHex(it.first)}:${it.second}" }
+        val more = snapshot.size - capped.size
+        return "msgid table=$body" + (if (more > 0) " +$more more" else "")
+    }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(type: Int, result: ScanResult) { handler.post {
@@ -562,6 +711,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             p.reject("E_PROFILE", "Profile needs a service UUID or both characteristic handles"); return@post
         }
         val link = openLink(mac, p) ?: return@post
+        // 充电桩显式 profile：标记为非车辆数字钥匙链路，`incoming` 不再按车辆记录解析。
+        link.vehicleDigitalKey = false
         link.serviceId = service ?: vehicleServiceId
         link.writeId = write ?: vehicleWriteId
         link.readId = read ?: vehicleReadId
@@ -997,6 +1148,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         sb.appendLine("# android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("# device: ${Build.MANUFACTURER} ${Build.MODEL}")
         headerText.trim().lines().filter { it.isNotBlank() }.forEach { sb.appendLine(it) }
+        // msgId 汇总：导出时落一行（去重频次表，超过 40 项截断打 +N more）。
+        // 放在头部而非正文：正文是异步滚写的日志文件快照，保证导出这一份一定带上当前汇总。
+        msgIdSummaryLine()?.let { sb.appendLine(it) }
         sb.appendLine("=== end of header ===")
         return sb.toString()
     }

@@ -1,4 +1,5 @@
 import type { BleV2MaterialCall } from './ble-v2-material.ts';
+import { bleV2Supported } from './vehicle-capability.ts';
 
 export interface BleV2Context {
   vin: string;
@@ -7,8 +8,45 @@ export interface BleV2Context {
   messageId: number;
 }
 
+/**
+ * 仅表示「这辆车是 P5（DF）」。
+ *
+ * 本期它已**不再是**「是否支持蓝牙数字钥匙」的判据——那件事交给
+ * `effectiveBleEnabled` / `bleV2Supported`。这里只保留给「仅 P5」的功能
+ * （直线召唤的专属路径等）。别再拿它去当蓝牙支持门。
+ */
 export function isP5BleV2Vehicle(vehicle: { vehicleTypeCode: string }): boolean {
   return vehicle.vehicleTypeCode === 'DF';
+}
+
+/**
+ * 「本车蓝牙数字钥匙」总开关的纯裁决：tier 决定是否支持，存储原始值决定是否被关。
+ *
+ * - `unsupported` 车型恒 false，且根本不看存储；
+ * - 只有字面量 `'0'` 表示用户关闭；`null`/`undefined`（未存过）、`'1'`、空串、读失败
+ *   一律取缺省「开」（P5 存储里没有该键 → 缺省开 → 零回归）。
+ */
+export function resolveBleKeyEnabled(typeCode: string, storedFlag: string | null | undefined): boolean {
+  if (!bleV2Supported(typeCode)) return false;
+  return storedFlag !== '0';
+}
+
+/**
+ * 当前车「本车蓝牙数字钥匙」总开关的原始存储值（模块级运行时镜像）。
+ *
+ * 存储读取是异步的，而路由/组件的判据需要同步；由 `ble.ts` 在切车、拨开关时把
+ * 该车存储里的原始值同步写入这里，`effectiveBleEnabled` 据此裁决。缺省 null = 未存过 = 开。
+ */
+let bleKeyEnabledRaw: string | null = null;
+
+/** 更新当前车开关的原始存储值；null/undefined 归一为 null（缺省开）。 */
+export function setBleKeyEnabledFlag(raw: string | null | undefined): void {
+  bleKeyEnabledRaw = typeof raw === 'string' ? raw : null;
+}
+
+/** 本车蓝牙数字钥匙是否生效（= bleV2Supported(code) && storedFlag !== '0'）。 */
+export function effectiveBleEnabled(vehicle: { vehicleTypeCode: string }): boolean {
+  return resolveBleKeyEnabled(vehicle.vehicleTypeCode, bleKeyEnabledRaw);
 }
 
 const infoPath = '/digital-key/v2/key/ble/getBleInfo';

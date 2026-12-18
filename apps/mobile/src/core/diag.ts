@@ -2,21 +2,98 @@
  * 脱敏诊断日志的 App 侧出口：一个进程级脱敏器 + 统一的落盘入口。
  *
  * 脱敏规则本身在 `@xpeng/protocol/src/diagnostic-log` 里（纯函数、有单测）；这里只做
- * 三件事：持有本次进程的盐、把事件行交给 `xpLog` 写进 `XpengLog`、拼导出文件头。
+ * 四件事：持有本次进程的盐、把事件行交给 `xpLog` 写进 `XpengLog`、拼导出文件头、
+ * 提供 W4 新增的 4 个明细行出口（cap / fallback / ctl + 明细级别闸门）。
+ *
+ * 注意：一次性钥匙材料在服务端 `authDataList` 里实际是 **Base64 编码**，前缀为
+ * `base64("XPBKTH")`，不是字面 `XPBKTH`；hex 落盘形态以 `5850424b5448`（hex("XPBKTH")）
+ * 起头。因此 `scrubMaterials` 三种形态都要整段抹掉，别再把 `XPBKTH` 当成唯一实际形态。
  *
  * 为什么盐是进程级的：同一次会话里「车 A」与「车 B」的哈希必须稳定可区分，用户把
  * 日志发出来时才看得出是哪两辆车在切；重启后换盐，日志之间就无法反查同一辆车。
+ *
+ * 为什么不在模块顶层静态 import `./native`：`native.ts` 依赖 react-native，静态 import
+ * 会让本文件无法被 Node 单测直接加载（`scripts/diagnostic-log.test.mts` 要直接跑这里
+ * 的 4 个函数）。落盘出口改为惰性取（见 `nativeDiagSink`），与 `remote-start-store.ts`
+ * 同一约定：Metro 里照常解析依赖，Node 里取不到就退化成静默丢弃。
  */
 import {
   createRedactor,
   diagnosticFileHeader,
   type DiagnosticRedactor,
   type VehicleDiagnosticInput,
-} from '@xpeng/protocol/src/diagnostic-log';
+} from '@xpeng/protocol/src/diagnostic-log.ts';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { xpLog } from './native';
 
-export const redactor: DiagnosticRedactor = createRedactor();
+type DiagSink = (tag: string, line: string) => void;
+
+/**
+ * 默认落盘出口：惰性 `require('./native').xpLog`。
+ *
+ * 取不到（Node 单测环境）就返回 null，`diagLog` 静默丢弃——诊断日志绝不能因为拿不到
+ * 原生门面而抛错、进而影响业务链路。
+ */
+function nativeDiagSink(): DiagSink | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('./native') as { xpLog?: DiagSink } | undefined;
+    return mod && typeof mod.xpLog === 'function' ? mod.xpLog : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 测试专用：把落盘出口换成收集器（传 null 复原）。
+ *
+ * 生产代码永不调用。存在的唯一理由：这 4 个函数的输出格式与「明细闸门」必须被单测
+ * 逐行核对，而 `xpLog` 在 Node 里不存在。
+ */
+let sinkOverride: DiagSink | null = null;
+export function setDiagSink(sink: DiagSink | null): void {
+  sinkOverride = sink;
+}
+
+/**
+ * 材料段预擦：`XPBKTH` 前缀的 base64 材料串，以及 `ki=`/`ed=`/`sn=` 引出的预签帧
+ * 十六进制值（KI/ED/SN 三字节段）。
+ *
+ * 必须在底层 `redactor.text` 做 VIN/MAC 等「形状」擦除**之前**先整段抹掉：材料串本身
+ * 可能是一长串 hex/base64，交给通用规则逐段处理只会把它拆散而不是整段变成
+ * `XPBKTH:***`。这条与原生 `LogScrubber` 的规则一一对应——写日志时和导出时两道防线
+ * 口径必须一致。
+ */
+function scrubMaterials(text: string): string {
+  let out = text;
+  // 材料串的三种实际落盘形态，整段抹成 XPBKTH:***（顺序在最前）：
+  // 1) 字面 XPBKTH 前缀；2) 真实 Base64 前缀 base64("XPBKTH")（8 个字符）；
+  // 3) hex 落盘前缀 5850424b5448（XPBKTH 的十六进制）。
+  out = out.replace(/XPBKTH[A-Za-z0-9+/=_-]*/g, 'XPBKTH:***');
+  out = out.replace(/(?:WFBCS1RI|WFBLS1RI)[A-Za-z0-9+/=_-]*/g, 'XPBKTH:***');
+  out = out.replace(/5850424[bB]5448[0-9A-Fa-f]*/g, 'XPBKTH:***');
+  // 预签帧三字节段：KI/ED/SN 的 hex 值（32 hex = 16B）。支持 JSON 引号形态
+  // （`{"ki":"0011…"}`、`ed='aabb…'`）。`\b` 前缀保证 `0000ed28…` 这类 UUID 的 `ed` 不被误伤。
+  out = out.replace(/\b(ki|ed|sn)["']?\s*[:=]\s*["']?[0-9A-Fa-f]+["']?/gi, '$1=***');
+  return out;
+}
+
+const baseRedactor = createRedactor();
+
+/**
+ * 进程级脱敏器：在底层 redactor 之上补一道材料段预擦。
+ *
+ * 其余方法（hash/topic/plateNo/cardNoTail/mobile）原样委托；`text` 先 `scrubMaterials`
+ * 再交给底层做 VIN/MAC/帧/坐标等形状擦除。
+ */
+export const redactor: DiagnosticRedactor = {
+  salt: baseRedactor.salt,
+  hash: baseRedactor.hash,
+  topic: baseRedactor.topic,
+  plateNo: baseRedactor.plateNo,
+  cardNoTail: baseRedactor.cardNoTail,
+  mobile: baseRedactor.mobile,
+  text: (text: string) => baseRedactor.text(scrubMaterials(text)),
+};
 
 /**
  * 写一条脱敏诊断日志。
@@ -29,7 +106,63 @@ export const redactor: DiagnosticRedactor = createRedactor();
  * 让一次疏忽不再等于一次泄漏事故。
  */
 export function diagLog(line: string): void {
-  xpLog('diag', redactor.text(line));
+  const text = redactor.text(line);
+  const sink = sinkOverride ?? nativeDiagSink();
+  if (sink) sink('diag', text);
+}
+
+/**
+ * 明细级别闸门：false 时 `diagBleFallback` / `diagBleCommand` 直接 return。
+ *
+ * `diagBleCapability`（cap 行）**不受此闸门限制**：车型能力概况是切车时就该必写一条的
+ * 低频事实，它不随明细开关变化，关掉明细也不该让它消失（否则「这辆车到底被判定成哪档
+ * 能力」就无从查起）。默认 true：日志默认开，明细默认跟着走。
+ */
+let detailEnabled = true;
+export function setDiagDetail(enabled: boolean): void {
+  detailEnabled = enabled;
+}
+
+/** cap 行：车型蓝牙能力概况（切车必写一条，不受明细闸门限制）。 */
+export function diagBleCapability(fields: {
+  typeCode: string; bleKeyVersion: number; bleMtu: number;
+  isSupportBleFindCar: boolean; isSupportMqttTrunk: boolean;
+  tier: 'verified' | 'theoretical' | 'unsupported';
+}): void {
+  diagLog(
+    `cap typeCode=${fields.typeCode} bleKeyVersion=${fields.bleKeyVersion} ` +
+    `mtu=${fields.bleMtu} findCar=${fields.isSupportBleFindCar} ` +
+    `mqttTrunk=${fields.isSupportMqttTrunk} tier=${fields.tier}`,
+  );
+}
+
+/** fallback 行：蓝牙失败回退云端的原因与耗时（受明细闸门）。 */
+export function diagBleFallback(fields: {
+  reason: 'outOfRange' | 'connectTimeout' | 'handshake' | 'ack' | 'materials' | 'disabled';
+  elapsedMs: number;
+}): void {
+  if (!detailEnabled) return;
+  diagLog(`fallback reason=${fields.reason} elapsedMs=${fields.elapsedMs}`);
+}
+
+/**
+ * ctl 行：一次车控回执的编号概况（受明细闸门）。
+ *
+ * 缺失字段一律写 `-` 占位，绝不把 `undefined` 落进日志——`grep 'ctl '` 的排查脚本要能
+ * 稳定按列切分。
+ */
+export function diagBleCommand(fields: {
+  commandCode: number; ackCode: number; msgId?: string;
+  controlId?: number; controlState?: number;
+}): void {
+  if (!detailEnabled) return;
+  const msgId = fields.msgId ?? '-';
+  const controlId = fields.controlId ?? '-';
+  const controlState = fields.controlState ?? '-';
+  diagLog(
+    `ctl cmd=${fields.commandCode} ack=${fields.ackCode} msgId=${msgId} ` +
+    `controlId=${controlId} controlState=${controlState}`,
+  );
 }
 
 /**

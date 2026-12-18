@@ -61,6 +61,11 @@ export class BleSession {
   private disconnected?: Error;
   private readonly onStage?: (stage: BleStage) => void;
   private readonly timeouts: TimeoutScheduler;
+  /** 本次操作已向车端发出的写帧计数（execute/authenticate 开头清零）。只读暴露给调用方。 */
+  private writesSentCount = 0;
+
+  /** 本次/最近一次操作已发出去的写帧数；用于「零写帧才归还材料」的判据。 */
+  get writesSent(): number { return this.writesSentCount; }
 
   constructor(
     transport: BleTransport,
@@ -109,6 +114,7 @@ export class BleSession {
       this.fail(new Error('BLE response timeout'));
     });
     // Install the waiter first: a notification may precede onCharacteristicWrite.
+    this.writesSentCount += 1;
     const sent = this.transport.write(frame).catch((error: Error) => { this.fail(error); throw error; });
     const [, data] = await Promise.all([sent, response]);
     return data;
@@ -125,6 +131,7 @@ export class BleSession {
     if (this.active) throw new Error('BLE operation already running');
     options.signal?.throwIfAborted();
     if (options.appN.length !== 4) throw new Error('BLE app nonce must be four bytes');
+    this.writesSentCount = 0;
     // 非法 V2 材料必须在建连前就失败：不要让一次注定失败的握手去动蓝牙。
     this.createAuthCipher(options);
     this.active = true;
@@ -156,6 +163,7 @@ export class BleSession {
       if (options.expectCommandAck === false) {
         // Fire-and-forget: write the frame and return once the write is acknowledged.
         // No server ACK is waited for — RPA activation has none.
+        this.writesSentCount += 1;
         await this.transport.write(options.frame);
         return { commandCode: options.commandCode, code: 200 };
       }
@@ -190,6 +198,7 @@ export class BleSession {
     if (this.active) throw new Error('BLE operation already running');
     options.signal?.throwIfAborted();
     if (options.appN.length !== 4) throw new Error('BLE app nonce must be four bytes');
+    this.writesSentCount = 0;
     // 常驻模式握手不建连（连接已由 BleLink 持有），但仍先校验材料。
     this.createAuthCipher(options);
     this.active = true;

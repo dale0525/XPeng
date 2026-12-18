@@ -205,4 +205,88 @@ class LogScrubberTest {
         }
         assertTrue(clean, clean.contains("diag switchVehicle from=vin:"))
     }
+
+    // ---- W4 材料红线 + 明细行放行 ------------------------------------------------------
+
+    @Test
+    fun xpbkthMaterialIsErasedToPlaceholder() {
+        // XPBKTH 前缀的 base64 材料无论作为字段值还是裸串，整段抹成 XPBKTH:***。
+        val b64 = "XPBKTH" + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
+        val asValue = LogScrubber.scrubLine("diag material=$b64 tail=ok")
+        assertFalse("XPBKTH 材料仍原文：$asValue", asValue.contains(b64))
+        assertTrue(asValue, asValue.contains("XPBKTH:***"))
+        assertTrue("尾部字段被误擦：$asValue", asValue.contains("tail=ok"))
+
+        val bare = LogScrubber.scrubLine("copy $b64 end")
+        assertFalse("裸 XPBKTH 材料仍原文：$bare", bare.contains(b64))
+        assertTrue(bare, bare.contains("XPBKTH:***"))
+    }
+
+    @Test
+    fun presignKiEdSnMaterialValuesAreErased() {
+        // 预签帧三字节段 KI/ED/SN 以 hex 出现、且被键名引出时只抹值、留键名。
+        val hex = "00112233445566778899aabbccddeeff"
+        for (key in listOf("ki", "ed", "sn")) {
+            val line = LogScrubber.scrubLine("frame $key=$hex tail=ok")
+            assertFalse("$key 材料仍原文：$line", line.contains(hex))
+            assertTrue("$key 未擦成 ***：$line", line.contains("$key=***"))
+            assertTrue("尾部字段被误擦：$line", line.contains("tail=ok"))
+        }
+    }
+
+    @Test
+    fun gattDiscoveryLineSurvivesUntouched() {
+        // 反向证据：gatt 行里的 UUID / props / mtu / cccd 是排障所需元数据，绝不能被误伤。
+        val line = "ble: gatt services=0000ed28-abab-406d-832d-7ad799b479f7/" +
+            "0000ed28-abab-9c8c-2801-b1a015e46d6c props=WRITE,WRITE_NO_RESPONSE mtu=247 cccd=indicate"
+        assertEquals(line, LogScrubber.scrubLine(line))
+    }
+
+    @Test
+    fun authStageLineSurvivesUntouched() {
+        val line = "ble: auth stage=verify ok=true authState=0 failedReason=0"
+        assertEquals(line, LogScrubber.scrubLine(line))
+    }
+
+    @Test
+    fun realBase64MaterialAndQuotedPresignAreErased() {
+        // 真实落盘形态：服务端 authDataList 里是 Base64("XPBKTH" + 20B)，前缀为真实 base64 前缀（测试内动态计算）。
+        val payload = ByteArray(20) { (it + 1).toByte() }
+        val base64Marker = java.util.Base64.getEncoder()
+            .encodeToString("XPBKTH".toByteArray(Charsets.UTF_8))
+        val b64 = java.util.Base64.getEncoder()
+            .encodeToString("XPBKTH".toByteArray(Charsets.UTF_8) + payload)
+        assertTrue("样本应以真实 Base64 前缀开始：$b64", b64.startsWith(base64Marker))
+        val out = LogScrubber.scrubLine("diag material=$b64 tail=ok")
+        assertFalse("Base64 材料仍原文：$out", out.contains(b64))
+        assertTrue(out, out.contains("XPBKTH:***"))
+        assertTrue("尾部字段被误擦：$out", out.contains("tail=ok"))
+
+        // JSON 引号形态：{"ki":"…"} 与 ed='…'（单引号）。
+        val ki = "00112233445566778899aabbccddeeff"
+        val ed = "aabbccddeeff00112233445566778899"
+        val sn = "0123456789abcdef0123456789abcdef"
+        val json = LogScrubber.scrubLine("payload={\"ki\":\"$ki\",\"ed\":\"$ed\",\"sn\":\"$sn\"}")
+        for (raw in listOf(ki, ed, sn)) {
+            assertFalse("JSON 引号材料仍原文「$raw」：$json", json.contains(raw))
+        }
+        assertTrue(json, json.contains("ki=***"))
+        assertTrue(json, json.contains("ed=***"))
+        assertTrue(json, json.contains("sn=***"))
+
+        // hex 落盘前缀 5850424b5448 起头的长 hex 串整段抹掉。
+        val hexMaterial = "5850424b5448" + "00112233445566778899aabb"
+        val hexOut = LogScrubber.scrubLine("raw=$hexMaterial tail=ok")
+        assertFalse("hex 材料仍原文：$hexOut", hexOut.contains(hexMaterial))
+        assertTrue(hexOut, hexOut.contains("XPBKTH:***"))
+    }
+
+    @Test
+    fun materialPresignPositiveLinesSurviveUntouched() {
+        // 反向证据：gatt 元数据（UUID/props/mtu/cccd）与 auth 阶段行不得被误擦。
+        val gatt = "gatt services=0000ed28-abab-406d-832d-7ad799b479f7/2801 props=WRITE mtu=247 cccd=indicate"
+        assertEquals(gatt, LogScrubber.scrubLine(gatt))
+        val auth = "auth stage=hmac ok=true raw=0x1 authState=1 failedReason=0"
+        assertEquals(auth, LogScrubber.scrubLine(auth))
+    }
 }
