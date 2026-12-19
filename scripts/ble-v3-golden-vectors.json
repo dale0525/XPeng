@@ -1,0 +1,1562 @@
+{
+  "meta": {
+    "schema": 1,
+    "synthetic": true,
+    "source": "stage-0 静态协议重建的合成向量",
+    "vector_count": 83,
+    "confidence_levels": {
+      "derived_from_disasm": "逐指令由反汇编推导，字节级确定（纯确定性函数）",
+      "doc_native_run_cross_checked": "阶段 0 文档记载的 native 实跑输出，与静态复算逐字节一致",
+      "inferred_java_layer": "依赖 Java 层标准算法语义（AES/CBC/PKCS5Padding、HMAC-SHA256），按标准 JCA 行为假设"
+    },
+    "category_counts": {
+      "tlv_encode": 15,
+      "tlv_decode": 8,
+      "crc16": 4,
+      "crc32": 3,
+      "xor": 5,
+      "envelope": 5,
+      "auth0": 4,
+      "auth1": 5,
+      "rke": 10,
+      "notify": 10,
+      "tbox": 1,
+      "misc": 1,
+      "parser": 10,
+      "key_contract": 2
+    },
+    "corrections": [
+      {
+        "id": "tlv_enc_10",
+        "original_expected": {
+          "bytes_hex": "0201aa"
+        },
+        "corrected_expected": {
+          "bytes_hex": "020101aa"
+        },
+        "basis": "w2 规格 §2.2.1 encodeTlvMessage：2 字节 tag(02 01) + 1 字节长度(01) + value(aa) = 020101aa；与 v3ref.encode_tlv 一致。原 expected 漏掉长度字节。"
+      },
+      {
+        "id": "tlv_enc_14",
+        "original_expected": {
+          "total_len": 131
+        },
+        "corrected_expected": {
+          "total_len": 132
+        },
+        "basis": "w2 规格 §2.2.1：2 字节 tag(7f 53) + 2 字节长格式长度(81 80) + 128 字节 value = 132；同向量 bytes_head_hex 7f538180 已含 4 字节头。"
+      },
+      {
+        "id": "xor_min_03",
+        "original_expected": {
+          "out_hex": "0100000000"
+        },
+        "corrected_expected": {
+          "out_hex": "0103010701"
+        },
+        "basis": "w2 规格 §2.5 getXorResult：min(5,16) 字节逐字节 XOR；data 0102030405 ^ key 0001020304 = 0103010701；与 v3ref.xor_min 一致。"
+      },
+      {
+        "id": "key_01",
+        "original_expected": {
+          "info_bytes_hex": "44332211aabbccdd"
+        },
+        "corrected_expected": {
+          "info_bytes_hex": "44332211ddccbbaa"
+        },
+        "basis": "w2 规格 §2.1 / w1 §1.3：getSessionKey 以 LE32(a)||LE32(b) 写 8 字节 IKM；LE32(0x11223344)||LE32(0xAABBCCDD) = 44332211ddccbbaa；该向量 steps 亦注明 LE32。"
+      },
+      {
+        "id": "notify_03",
+        "original_expected": {
+          "payload_hex": "010f4433221188776655ccbbaabbcafe",
+          "tlv_hex": "c410010f4433221188776655ccbbaabbcafe"
+        },
+        "corrected_expected": {
+          "payload_hex": "010f4433221188776655ccbbaa99cafe",
+          "tlv_hex": "c410010f4433221188776655ccbbaa99cafe"
+        },
+        "basis": "w2 规格 §4.4 createBleKeyV3SelfCalibrationWithInput：u32_c=0x99AABBCC 按 LE32 写为 ccbbaa99；同向量 envelope_hex 已含 ccbbaa99cafe，原 payload_hex/tlv_hex 为笔误。"
+      }
+    ]
+  },
+  "vectors": [
+    {
+      "id": "tlv_enc_01",
+      "category": "tlv_encode",
+      "description": "1 字节 tag + 短长度",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 160,
+        "value_hex": "0102030405"
+      },
+      "expected": {
+        "bytes_hex": "a0050102030405"
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_02",
+      "category": "tlv_encode",
+      "description": "tag 0x0a 单字节值",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 10,
+        "value_hex": "07"
+      },
+      "expected": {
+        "bytes_hex": "0a0107"
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_03",
+      "category": "tlv_encode",
+      "description": "2 字节大端 tag 0x7f52 (tag > 0xff)",
+      "source": "encodeTlvMessage / getAuth1FactorTlvData",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "tag": 32594,
+        "value_hex": "0104443322110205a0a1a2a3a4"
+      },
+      "expected": {
+        "bytes_hex": "7f520d0104443322110205a0a1a2a3a4"
+      },
+      "steps": "附录 §6.85h native 实跑: len=5 total=16 : 7f52 0d | 01 04 44332211 | 02 05 a0a1a2a3a4"
+    },
+    {
+      "id": "tlv_enc_04",
+      "category": "tlv_encode",
+      "description": "长度边界 0x7f (127) → 单字节长度 0x7f",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 199,
+        "value_len": 127,
+        "value_pattern": "byte i = i & 0xff"
+      },
+      "expected": {
+        "bytes_head_hex": "c77f",
+        "bytes_tail_hex": "00010203",
+        "total_len": 129
+      },
+      "steps": "total = 1 tag + 1 len + 127 value = 129? -> 1+1+127=129; tail check only"
+    },
+    {
+      "id": "tlv_enc_05",
+      "category": "tlv_encode",
+      "description": "长度边界 0x80 (128) → 81 80 + 128 字节",
+      "source": "encodeTlvMessage / tlvLenSizeEncode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 199,
+        "value_len": 128,
+        "value_pattern": "byte i = i & 0xff"
+      },
+      "expected": {
+        "bytes_head_hex": "c78180",
+        "bytes_tail_hex": "00010203",
+        "total_len": 131
+      },
+      "steps": "lenSize=2: header byte = 0x80|(lenSize-1)=0x81, then big-endian 0x80"
+    },
+    {
+      "id": "tlv_enc_06",
+      "category": "tlv_encode",
+      "description": "长度边界 0xff (255) → 81 ff + 255 字节",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 199,
+        "value_len": 255,
+        "value_pattern": "byte i = i & 0xff"
+      },
+      "expected": {
+        "bytes_head_hex": "c781ff",
+        "bytes_tail_hex": "00010203",
+        "total_len": 258
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_07",
+      "category": "tlv_encode",
+      "description": "长度边界 0x100 (256) → NATIVE QUIRK: (len&0xff)==0 时 lenSize=1，写入长度字节 0x00（编码缺陷，解码读成 len=0）",
+      "source": "encodeTlvMessage / tlvLenSizeEncode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 199,
+        "value_len": 256,
+        "value_pattern": "byte i = i & 0xff"
+      },
+      "expected": {
+        "bytes_head_hex": "c700",
+        "bytes_tail_hex": "00010203",
+        "total_len": 258
+      },
+      "steps": "native tlvLenSizeEncode: len>=0x80 且 (len&0xff)==0 → return 1；随后 strb w19(低8位=0)"
+    },
+    {
+      "id": "tlv_enc_08",
+      "category": "tlv_encode",
+      "description": "长度 0x101 → lenSize=3, 82 01 01",
+      "source": "encodeTlvMessage / tlvLenSizeEncode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 199,
+        "value_len": 257,
+        "value_pattern": "byte i = i & 0xff"
+      },
+      "expected": {
+        "bytes_head_hex": "c7820101",
+        "total_len": 261
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_09",
+      "category": "tlv_encode",
+      "description": "tag 低字节为 0 → 返回 NULL",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 256,
+        "value_hex": "00"
+      },
+      "expected": {
+        "bytes_hex": null
+      },
+      "steps": "低字节为 0（或长度超 0xff）时 encodeTlvMessage 直接返回 NULL"
+    },
+    {
+      "id": "tlv_enc_10",
+      "category": "tlv_encode",
+      "description": "tag=0x0100 → NULL（低字节 0）; 0x0201 才是 2 字节 tag",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 513,
+        "value_hex": "aa"
+      },
+      "expected": {
+        "bytes_hex": "020101aa"
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_11",
+      "category": "tlv_encode",
+      "description": "value 指针 NULL（即使 len=0）→ NULL",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 16,
+        "value_hex": null
+      },
+      "expected": {
+        "bytes_hex": null
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_12",
+      "category": "tlv_encode",
+      "description": "len=0 且 value 非空 → tag 00",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 16,
+        "value_hex": ""
+      },
+      "expected": {
+        "bytes_hex": "1000"
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_13",
+      "category": "tlv_encode",
+      "description": "tag 0x7f (低 5 位=0x1f) 单字节编码 → 解码歧义（解码器会当多字节 tag）",
+      "source": "encodeTlvMessage vs tlvTagSizeDecode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 127,
+        "value_hex": "01"
+      },
+      "expected": {
+        "bytes_hex": "7f0101"
+      },
+      "steps": "编码端只按 tag<=0xff 判 1 字节；解码端按 (b0 & 0x1f)==0x1f 判多字节 → 0x7f 单字节 tag 不可往返"
+    },
+    {
+      "id": "tlv_dec_01",
+      "category": "tlv_decode",
+      "description": "标准 2 字节 tag + 短长度 (Auth1 明文)",
+      "source": "tlvTagDecode / getTlvLength / getTlvTotalSize",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "bytes_hex": "7f520d0104443322110205a0a1a2a3a4"
+      },
+      "expected": {
+        "tag": 32594,
+        "tag_size": 2,
+        "len_size": 1,
+        "length": 13,
+        "value_hex": "0104443322110205a0a1a2a3a4",
+        "total_size": 16
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_02",
+      "category": "tlv_decode",
+      "description": "1 字节 tag + 短长度",
+      "source": "tlvTagDecode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_hex": "a0050102030405"
+      },
+      "expected": {
+        "tag": 160,
+        "tag_size": 1,
+        "len_size": 1,
+        "length": 5,
+        "value_hex": "0102030405",
+        "total_size": 7
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_03",
+      "category": "tlv_decode",
+      "description": "多字节长度 0x81 0x80 → length=128, len_size=2",
+      "source": "getTlvLength",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_head_hex": "c78180",
+        "bytes_len": 131
+      },
+      "expected": {
+        "tag": 199,
+        "tag_size": 1,
+        "len_size": 2,
+        "length": 128,
+        "total_size": 131
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_04",
+      "category": "tlv_decode",
+      "description": "多字节长度 0x82 0x01 0x01 → length=257, len_size=3",
+      "source": "getTlvLength",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_head_hex": "c7820101",
+        "bytes_len": 261
+      },
+      "expected": {
+        "tag": 199,
+        "tag_size": 1,
+        "len_size": 3,
+        "length": 257,
+        "total_size": 261
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_05",
+      "category": "tlv_decode",
+      "description": "非法长度字节 0x80 / 0xff → getTlvLenSizeDecode 返回 0",
+      "source": "getTlvLenSizeDecode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_hex": "1080"
+      },
+      "expected": {
+        "len_size": 0
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_06",
+      "category": "tlv_decode",
+      "description": "非法长度字节 0xff",
+      "source": "getTlvLenSizeDecode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_hex": "10ff"
+      },
+      "expected": {
+        "len_size": 0
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_07",
+      "category": "tlv_decode",
+      "description": "0x7f52 后跟 0x00 长度（quirk 编码的 256 字节值）→ 解码 length=0",
+      "source": "getTlvLength",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_head_hex": "7f5200"
+      },
+      "expected": {
+        "tag": 32594,
+        "tag_size": 2,
+        "len_size": 1,
+        "length": 0,
+        "total_size": 3
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_dec_08",
+      "category": "tlv_decode",
+      "description": "tag 0x0201 编码字节 02 01 → 解码器按单字节 tag 0x02 + len 0x01 解析（往返歧义）",
+      "source": "tlvTagSizeDecode",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "bytes_hex": "0201aa"
+      },
+      "expected": {
+        "tag": 2,
+        "tag_size": 1,
+        "len_size": 1,
+        "length": 1,
+        "value_hex": "aa",
+        "total_size": 3
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc16_01",
+      "category": "crc16",
+      "description": "空输入 → 0",
+      "source": "calc_crc16_ccitt",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": ""
+      },
+      "expected": {
+        "crc16": 0,
+        "le_bytes_hex": "0000"
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc16_02",
+      "category": "crc16",
+      "description": "CRC-16/KERMIT check value",
+      "source": "calc_crc16_ccitt",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_ascii": "123456789"
+      },
+      "expected": {
+        "crc16": 8585,
+        "le_bytes_hex": "8921"
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc16_03",
+      "category": "crc16",
+      "description": "Auth1 请求 payload 的 CRC（与 native 实跑 99ca 一致）",
+      "source": "calc_crc16_ccitt / createBleKeyV3Auth1RequestWithInput",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "data_hex": "7f530f0200050607080b0f0b0c0d0e0f"
+      },
+      "expected": {
+        "crc16": 51865,
+        "le_bytes_hex": "99ca"
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc16_04",
+      "category": "crc16",
+      "description": "任意字节",
+      "source": "calc_crc16_ccitt",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "0102030405"
+      },
+      "expected": {
+        "crc16": 60827,
+        "le_bytes_hex": "9bed"
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc32_01",
+      "category": "crc32",
+      "description": "空输入 → 0",
+      "source": "TBoxMessage::bleTboxMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": ""
+      },
+      "expected": {
+        "crc32": 0,
+        "be_bytes_hex": "00000000"
+      },
+      "steps": ""
+    },
+    {
+      "id": "crc32_02",
+      "category": "crc32",
+      "description": "init 0 / poly 0xEDB88320 reflected / no final xor（非 zlib）",
+      "source": "TBoxMessage::bleTboxMessage (CRCTABLE)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_ascii": "123456789"
+      },
+      "expected": {
+        "crc32": 771566984,
+        "be_bytes_hex": "2dfd2d88"
+      },
+      "steps": "zlib.crc32 为 0xcbf43926，不同：native 初值 0 且无最终异或"
+    },
+    {
+      "id": "crc32_03",
+      "category": "crc32",
+      "description": "5 字节 payload",
+      "source": "TBoxMessage::bleTboxMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "0102030405"
+      },
+      "expected": {
+        "crc32": 2166976233,
+        "be_bytes_hex": "81296ee9"
+      },
+      "steps": ""
+    },
+    {
+      "id": "xor_min_01",
+      "category": "xor",
+      "description": "getXorResult: 等长 16/16（Auth1 明文 XOR key）",
+      "source": "getXorResult / createBleKeyV3Auth1RequestWithInput",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "data_hex": "7f520d01040000000002050000000000",
+        "key_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "out_hex": "7f530f0200050607080b0f0b0c0d0e0f",
+        "out_len": 16
+      },
+      "steps": ""
+    },
+    {
+      "id": "xor_min_02",
+      "category": "xor",
+      "description": "getXorResult: dataLen>keyLen → 输出 keyLen 字节（截断）",
+      "source": "getXorResult",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "00112233445566778899aabbccddeeff00",
+        "key_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "out_hex": "00102030405060708090a0b0c0d0e0f0",
+        "out_len": 16
+      },
+      "steps": ""
+    },
+    {
+      "id": "xor_min_03",
+      "category": "xor",
+      "description": "getXorResult: dataLen<keyLen → 输出 dataLen 字节",
+      "source": "getXorResult",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "0102030405",
+        "key_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "out_hex": "0103010701",
+        "out_len": 5
+      },
+      "steps": ""
+    },
+    {
+      "id": "xor_min_04",
+      "category": "xor",
+      "description": "getXorResult: dataLen<keyLen 且 key 为 256 字节（native_generateSessionKey 输出长度）",
+      "source": "getXorResult / native_generateSessionKey (hKdfSha256Size=256)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "7f520d0104443322110205a0a1a2a3a4",
+        "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+      },
+      "expected": {
+        "out_len": 16,
+        "out_hex": "7f530f0200413525190b0fabadafadab"
+      },
+      "steps": ""
+    },
+    {
+      "id": "xor_cyclic_01",
+      "category": "xor",
+      "description": "BLERescueKeyData::xorData: 循环 XOR，输出长度 = dataLen",
+      "source": "xorData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "00112233445566778899aabbccddeeff00112233",
+        "key_hex": "01020304"
+      },
+      "expected": {
+        "out_hex": "0113213745576573899ba9bfcddfedfb01132137",
+        "out_len": 20
+      },
+      "steps": ""
+    },
+    {
+      "id": "env_01",
+      "category": "envelope",
+      "description": "Auth1 完整信封（type=2, len=16, crc16 LE=99ca）",
+      "source": "createBleKeyV3Auth1RequestWithInput + copyBleV3MessageRawData",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "val": 0,
+        "data_hex": "0000000000",
+        "key_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "envelope_hex": "02107f530f0200050607080b0f0b0c0d0e0f99ca",
+        "type": 2,
+        "payload_len": 16,
+        "crc16": 51865,
+        "total_len": 20
+      },
+      "steps": "附录 §6.85q native 实跑: 02 10 | 7f530f... | 99ca"
+    },
+    {
+      "id": "env_02",
+      "category": "envelope",
+      "description": "Auth1 完整信封（val=0x11223344, data=a0a1a2a3a4, key=00..0f）",
+      "source": "createBleKeyV3Auth1RequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "val": 287454020,
+        "data_hex": "a0a1a2a3a4",
+        "key_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "envelope_hex": "02107f530f0200413525190b0fabadafadabd76d"
+      },
+      "steps": ""
+    },
+    {
+      "id": "env_03",
+      "category": "envelope",
+      "description": "Auth1 key 长 8 < TLV 长 16 → body 仅 8 字节（getXorResult min 语义）",
+      "source": "createBleKeyV3Auth1RequestWithInput / getXorResult",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "val": 1,
+        "data_hex": "0102030405",
+        "key_hex": "a1a2a3a4a5a6a7a8"
+      },
+      "expected": {
+        "envelope_hex": "0208def0aea5a1a7a7a826d1",
+        "payload_len": 8
+      },
+      "steps": "TLV=7f520d 0104 01000000 0205 0102030405 (16B); xor_min(16,8)=8B; envelope type2 len8 crc16"
+    },
+    {
+      "id": "env_04",
+      "category": "envelope",
+      "description": "isEffectiveBLEKeyV3MessageData 判定（type 1..5 且 len+4==total）",
+      "source": "isEffectiveBLEKeyV3MessageData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "cases": [
+          {
+            "type": 1,
+            "len": 0,
+            "total": 4,
+            "valid": true
+          },
+          {
+            "type": 5,
+            "len": 10,
+            "total": 14,
+            "valid": true
+          },
+          {
+            "type": 0,
+            "len": 0,
+            "total": 4,
+            "valid": false
+          },
+          {
+            "type": 6,
+            "len": 0,
+            "total": 4,
+            "valid": false
+          },
+          {
+            "type": 2,
+            "len": 10,
+            "total": 15,
+            "valid": false
+          }
+        ]
+      },
+      "expected": {
+        "all_match": true
+      },
+      "steps": ""
+    },
+    {
+      "id": "env_05",
+      "category": "envelope",
+      "description": "pack_message(type=3, payload=4 bytes) 通用示例",
+      "source": "copyBleV3MessageRawData / calc_crc16_ccitt",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "type": 3,
+        "payload_hex": "deadbeef"
+      },
+      "expected": {
+        "envelope_hex": "0304deadbeef1519",
+        "crc16": 6421
+      },
+      "steps": ""
+    },
+    {
+      "id": "auth0_01",
+      "category": "auth0",
+      "description": "getAuth0FactorTlvData 内层结构",
+      "source": "getAuth0FactorTlvData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "m": 1234605616436508552,
+        "data_hex": "a1a2a3",
+        "subType": 168496141,
+        "m2": 72623859790382856
+      },
+      "expected": {
+        "tlv_hex": "7f501f010888776655443322110203a1a2a303040d0c0b0a04080807060504030201"
+      },
+      "steps": "TLV(0x7f50, TLV(1,LE64(m)) || TLV(2,data) || TLV(3,LE32(subType)) || TLV(4,LE64(m2)))"
+    },
+    {
+      "id": "auth0_02",
+      "category": "auth0",
+      "description": "getPollingConfigTlvData 内层结构",
+      "source": "getPollingConfigTlvData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "flags_u32": 16909060,
+        "data_hex": "deadbeef",
+        "arg2_hex": "1122",
+        "arg4_hex": "3344",
+        "h": 90
+      },
+      "expected": {
+        "tlv_hex": "7f531601090403020104deadbeef020211220302334404015a"
+      },
+      "steps": "TLV(0x7f53, TLV(1,LE32(flags)||len||data) || TLV(2,arg2) || TLV(3,arg4) || TLV(4,[h]))"
+    },
+    {
+      "id": "auth0_03",
+      "category": "auth0",
+      "description": "Auth0 明文（AES 前）= TLV(0x7f50)||TLV(0x7f53)",
+      "source": "createBleKeyV3Auth0RequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "m": 1234605616436508552,
+        "data_hex": "a1a2a3",
+        "subType": 168496141,
+        "m2": 72623859790382856,
+        "flags_u32": 16909060,
+        "polling_data_hex": "deadbeef",
+        "arg2_hex": "1122",
+        "arg4_hex": "3344",
+        "h": 90
+      },
+      "expected": {
+        "plaintext_hex": "7f501f010888776655443322110203a1a2a303040d0c0b0a040808070605040302017f531601090403020104deadbeef020211220302334404015a"
+      },
+      "steps": ""
+    },
+    {
+      "id": "auth0_04",
+      "category": "auth0",
+      "description": "Auth0 完整信封（AES-256-CBC/PKCS5, IV=V3_AES_IV 固定常量, key=00..1f）— 密文依赖 Java encryptCbc padding 假设",
+      "source": "createBleKeyV3Auth0RequestWithInput / aes_256_cbc_encrypt_jni / IV",
+      "confidence": "inferred_java_layer",
+      "input": {
+        "a0_data_hex": "0102",
+        "m": 1234605616436508552,
+        "data_hex": "a1a2a3",
+        "subType": 168496141,
+        "m2": 72623859790382856,
+        "flags_u32": 16909060,
+        "polling_data_hex": "deadbeef",
+        "arg2_hex": "1122",
+        "arg4_hex": "3344",
+        "h": 90,
+        "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "iv_hex": "ccf3e8342bd6071fde7270dfa0876bb8"
+      },
+      "expected": {
+        "envelope_hex": "0144a0020102059dbf2c176267f9713468f2e728a93c1261bb1d5583a83ef5929330b9c332b1eaf968a2b63ea726878a90a3bc916aaeb91bb8317fa84a122a8cce3513069c8fec03",
+        "plaintext_hex": "7f501f010888776655443322110203a1a2a303040d0c0b0a040808070605040302017f531601090403020104deadbeef020211220302334404015a",
+        "tlv_a0_hex": "a0020102",
+        "ciphertext_len": 64,
+        "crc16": 1004
+      },
+      "steps": "确定性部分：TLV(0xa0)||ct、type=1、crc16(payload) LE。密文本身取决于 Java AlgorithmUtils.encryptCbc 是否 PKCS5Padding"
+    },
+    {
+      "id": "auth1_01",
+      "category": "auth1",
+      "description": "getAuth1FactorTlvData len=1 (val=0x11223344, data=a0)",
+      "source": "getAuth1FactorTlvData",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "val": 287454020,
+        "data_hex": "a0"
+      },
+      "expected": {
+        "tlv_hex": "7f52090104443322110201a0"
+      },
+      "steps": "附录 §6.85h native 实跑: len=1 total=12 : 7f52 09 | 01 04 44332211 | 02 01 a0"
+    },
+    {
+      "id": "auth1_02",
+      "category": "auth1",
+      "description": "getAuth1FactorTlvData len=5 (val=0x11223344, data=a0..a4)",
+      "source": "getAuth1FactorTlvData",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "val": 287454020,
+        "data_hex": "a0a1a2a3a4"
+      },
+      "expected": {
+        "tlv_hex": "7f520d0104443322110205a0a1a2a3a4"
+      },
+      "steps": "附录 §6.85h native 实跑: len=5 total=16 : 7f52 0d | 01 04 44332211 | 02 05 a0a1a2a3a4"
+    },
+    {
+      "id": "auth1_03",
+      "category": "auth1",
+      "description": "getAuth1FactorTlvData len=8 (val=0x11223344, data=a0..a7)",
+      "source": "getAuth1FactorTlvData",
+      "confidence": "doc_native_run_cross_checked",
+      "input": {
+        "val": 287454020,
+        "data_hex": "a0a1a2a3a4a5a6a7"
+      },
+      "expected": {
+        "tlv_hex": "7f52100104443322110208a0a1a2a3a4a5a6a7"
+      },
+      "steps": "附录 §6.85h native 实跑: len=8 total=19 : 7f52 10 | 01 04 44332211 | 02 08 a0a1a2a3a4a5a6a7"
+    },
+    {
+      "id": "auth1_04",
+      "category": "auth1",
+      "description": "val 字节序：val=0xffffffff → ffffffff",
+      "source": "getAuth1FactorTlvData (host_int32_to_little_endian 在 LE 上为 no-op)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "val": 4294967295,
+        "data_hex": "0000000000"
+      },
+      "expected": {
+        "tlv_hex": "7f520d0104ffffffff02050000000000"
+      },
+      "steps": ""
+    },
+    {
+      "id": "auth1_05",
+      "category": "auth1",
+      "description": "空 data → native 返回错误码 2（无输出）",
+      "source": "getAuth1FactorTlvData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "val": 0,
+        "data_hex": ""
+      },
+      "expected": {
+        "tlv_hex": null
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_01",
+      "category": "rke",
+      "description": "getRKEDataWithRkeType 明文 TLV（任意 rkeType=0x0042, subType=0x07）",
+      "source": "getRKEDataWithRkeType",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "rkeType": 66,
+        "subType": 7,
+        "data_hex": "a1b2c3"
+      },
+      "expected": {
+        "tlv_hex": "42080a0107b003a1b2c3"
+      },
+      "steps": "TLV(rkeType, TLV(0x0a,[subType]) || TLV(0xb0,data))"
+    },
+    {
+      "id": "rke_02",
+      "category": "rke",
+      "description": "RKE 控制明文 TLV（rkeType=0x7f62, subType=0x01, keyId=1122334455667788）",
+      "source": "getRKEDataWithRkeType / createBleKeyV3RkeControlRequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "rkeType": 32610,
+        "subType": 1,
+        "data_hex": "1122334455667788"
+      },
+      "expected": {
+        "tlv_hex": "7f620d0a0101b0081122334455667788"
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_03",
+      "category": "rke",
+      "description": "RKE authFlag=0 完整信封（type=3, payload=RKE 明文 TLV）",
+      "source": "createBleKeyV3RkeRequestWithInput (authFlag==0 分支)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "rkeType": 66,
+        "subType": 7,
+        "data_hex": "a1b2c3",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "030a42080a0107b003a1b2c32300",
+        "type": 3,
+        "payload_len": 10,
+        "crc16": 35
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_04",
+      "category": "rke",
+      "description": "RKE authFlag=1 完整信封：payload = xor_min(rkePlain, sessionKey) || HMAC-SHA256(hmacKey, rkePlain)",
+      "source": "createBleKeyV3RkeRequestWithInput (authFlag!=0 分支) / hmac_sha256_jni",
+      "confidence": "inferred_java_layer",
+      "input": {
+        "rkeType": 66,
+        "subType": 7,
+        "data_hex": "a1b2c3",
+        "authFlag": 1,
+        "sessionKey_hex": "000102030405060708090a0b0c0d0e0f",
+        "hmacKey_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+      },
+      "expected": {
+        "envelope_hex": "032a4209080203b505a6baca94540665955899aafb0f80b2b749f28d0da21295b9368aca64a1c98598dd1f6f3151",
+        "xor_part_hex": "4209080203b505a6baca",
+        "hmac_part_hex": "94540665955899aafb0f80b2b749f28d0da21295b9368aca64a1c98598dd1f6f",
+        "payload_len": 42
+      },
+      "steps": "结构/XOR/长度/CRC 为反汇编确定；HMAC 输出假设 Java AlgorithmUtils 为(标准) HMAC-SHA256(key=hmacKey, msg=rkePlain)"
+    },
+    {
+      "id": "rke_05",
+      "category": "rke",
+      "description": "RkeControl authFlag=0（rkeType 固定 0x7f62）",
+      "source": "createBleKeyV3RkeControlRequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "subType": 2,
+        "keyId_hex": "1122334455667788",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "03107f620d0a0102b0081122334455667788a465"
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_06",
+      "category": "rke",
+      "description": "QueryState 请求（rkeType=0x7f60, keyId=[OR of data bytes]=0x07, 1 byte）",
+      "source": "createBleKeyV3QueryStateRequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "subType": 3,
+        "data_hex": "010204",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "03097f60060a0103b001078813",
+        "keyId_byte": 7,
+        "plaintext_tlv_hex": "7f60060a0103b00107"
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_07",
+      "category": "rke",
+      "description": "NotifyState 请求（rkeType=0x7f61）",
+      "source": "createBleKeyV3NotifyStateRequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "subType": 3,
+        "data_hex": "010204",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "03097f61060a0103b001073792"
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_08",
+      "category": "rke",
+      "description": "NotifyPollingFuncState 请求（rkeType=0x7f65）",
+      "source": "createBleKeyV3NotifyPollingFuncStateWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "subType": 3,
+        "data_hex": "010204",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "03097f65060a0103b00107e984"
+      },
+      "steps": ""
+    },
+    {
+      "id": "rke_09",
+      "category": "rke",
+      "description": "getRKEDataWithRkeType data 为空 → native 返回 8（无输出）",
+      "source": "getRKEDataWithRkeType",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "rkeType": 66,
+        "subType": 7,
+        "data_hex": ""
+      },
+      "expected": {
+        "tlv_hex": null
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_01",
+      "category": "notify",
+      "description": "泊车心跳 authFlag=0：TLV(0xc0, LE16(0x1234)) + type=4 信封",
+      "source": "createBleKeyV3ParkingHeartWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "value_u16": 4660,
+        "authFlag": 0
+      },
+      "expected": {
+        "tlv_hex": "c0023412",
+        "envelope_hex": "0404c0023412306c"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_02",
+      "category": "notify",
+      "description": "泊车心跳 authFlag=1：xor_min(TLV, sessionKey) + type=4 信封",
+      "source": "createBleKeyV3ParkingHeartWithInput / createBleKeyV3NotifyRequestWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "value_u16": 4660,
+        "authFlag": 1,
+        "sessionKey_hex": "000102030405060708090a0b0c0d0e0f"
+      },
+      "expected": {
+        "tlv_hex": "c0023412",
+        "body_hex": "c0033611",
+        "envelope_hex": "0404c0033611c737"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_03",
+      "category": "notify",
+      "description": "自校准 authFlag=0：TLV(0xc4, 14B 定长+data) + type=4",
+      "source": "createBleKeyV3SelfCalibrationWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "flag_u8": 1,
+        "float_x10": 1.5,
+        "u32_a": 287454020,
+        "u32_b": 1432778632,
+        "u32_c": 2578103244,
+        "data_hex": "cafe",
+        "authFlag": 0
+      },
+      "expected": {
+        "payload_hex": "010f4433221188776655ccbbaa99cafe",
+        "tlv_hex": "c410010f4433221188776655ccbbaa99cafe",
+        "envelope_hex": "0412c410010f4433221188776655ccbbaa99cafe7a23"
+      },
+      "steps": "float 1.5*10=15=0x0f; u32 均 LE"
+    },
+    {
+      "id": "notify_04",
+      "category": "notify",
+      "description": "RSSI 采集 authFlag=0：TLV(0xc6, 13B 定长+data) + type=4",
+      "source": "createBleKeyV3RssiCollectWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "flag_u8": 2,
+        "float_x10": 2.0,
+        "u32_a": 2712847316,
+        "u8_b": 5,
+        "u16_c": 4660,
+        "u32_d": 3735928559,
+        "data_hex": "beef",
+        "authFlag": 0
+      },
+      "expected": {
+        "payload_hex": "0214d4c3b2a1053412efbeaddebeef",
+        "envelope_hex": "0411c60f0214d4c3b2a1053412efbeaddebeefe3ce"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_05",
+      "category": "notify",
+      "description": "泊车限距 authFlag=0：TLV(0xc8,[0x2a]) + type=4",
+      "source": "createBleKeyV3ParkingLimitDistanceWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "value_u8": 42,
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "0403c8012ad85b"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_06",
+      "category": "notify",
+      "description": "轮询开关 authFlag=0：TLV(0xc9,[0x01]) + type=4",
+      "source": "createBleKeyV3PollingEnableConfigDataWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "value_u8": 1,
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "0403c90101d59e"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_07",
+      "category": "notify",
+      "description": "轮询自定义 authFlag=0：TLV(0xc5, LE32(flags)||len||data) + type=4",
+      "source": "createBleKeyV3PollingCustomeDataWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "flags_u32": 16909060,
+        "data_hex": "aabb",
+        "authFlag": 0
+      },
+      "expected": {
+        "payload_hex": "0403020102aabb",
+        "envelope_hex": "0409c5070403020102aabbf549"
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_08",
+      "category": "notify",
+      "description": "设备型号 authFlag=0：TLV(0xc7, data) + type=4",
+      "source": "createBleKeyV3DeviceModelDataWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "data_hex": "0a0b0c",
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "0405c7030a0b0cd803"
+      },
+      "steps": ""
+    },
+    {
+      "id": "tbox_01",
+      "category": "tbox",
+      "description": "TBox 外层：[len:2 BE][crc32:4 BE][type:1][payload]",
+      "source": "TBoxMessage::bleTboxMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "payload_hex": "0102030405",
+        "type": 2,
+        "chunk_size": 0
+      },
+      "expected": {
+        "frame_hex": "000581296ee9020102030405",
+        "len_be_hex": "0005",
+        "crc32": 2166976233,
+        "crc32_be_hex": "81296ee9"
+      },
+      "steps": "crc32 只覆盖 payload；初值 0，无最终异或；大端写入"
+    },
+    {
+      "id": "key_string_01",
+      "category": "misc",
+      "description": "createKeyStringCommandPayloadV3：hex 字符串解码为字节（BLEBoxCommand 参数被忽略）",
+      "source": "createKeyStringCommandPayloadV3 / hexStrToByte",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "hex_string": "deadbeef"
+      },
+      "expected": {
+        "bytes_hex": "deadbeef"
+      },
+      "steps": ""
+    },
+    {
+      "id": "parse_01",
+      "category": "parser",
+      "description": "type 2/3/4 单 TLV → CommonResponse（flag=0 明文）",
+      "source": "handleBleKeyV3Message / handleSingleTlvNormalData / parseSpecialMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "01101004443322111104c800000012024f4b96e1",
+        "encrypted": false
+      },
+      "expected": {
+        "events": [
+          {
+            "event": "commonResponse",
+            "commonStatus": 287454020,
+            "commonErrorCode": 200,
+            "commonErrorReason": "4f4b"
+          }
+        ]
+      },
+      "steps": "commonStatus=0x11223344, commonErrorCode=200, commonErrorReason=\"OK\" (payload[0]=len, [1..]=bytes)"
+    },
+    {
+      "id": "parse_02",
+      "category": "parser",
+      "description": "0x7f51 容器 → type 1 → Auth0Response (rand01/rand1)",
+      "source": "handleXPBleKeyV3Content / handleTlvLevel2Data / parseAuth0Response / buildAuth0ResponseMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "010f7f510c0104887766550204ddccbbaa8573",
+        "encrypted": false
+      },
+      "expected": {
+        "events": [
+          {
+            "event": "auth0Response",
+            "rand01": 1432778632,
+            "rand1": 2864434397
+          }
+        ]
+      },
+      "steps": "payload[0]=len(TLV1)=4, payload[1..5]=LE32 rand01; payload[9]=len(TLV2)=4, payload[0xa..]=LE32 rand1"
+    },
+    {
+      "id": "parse_03",
+      "category": "parser",
+      "description": "0x7f6f 容器 → type 5 → RkeControl (controlId/controlState)",
+      "source": "handleXPBleKeyV3Content / handleRkeResponseTlvData / parseRkeResponseMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "01167f6f130a01031004443322111104c80000001202aabb001e",
+        "encrypted": false
+      },
+      "expected": {
+        "events": [
+          {
+            "event": "carControlResult",
+            "controlId": 3,
+            "controlState": 200
+          }
+        ]
+      },
+      "steps": "controlId=payload[1]=0x03; controlState = qword(payload[0xa])!=0 ? u32(payload[0x13]) : 200"
+    },
+    {
+      "id": "parse_04",
+      "category": "parser",
+      "description": "特殊大内容 tag 0xd1/0xd3/0xd8/0xd9/未知 0xd5(→0xff) 的 output message 类型映射",
+      "source": "handleSpecialLargeContentData / handleXPBleKeyV3Content",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "011ed106010203040506d30a00010203040506070809d80107d90109d502aabbd892",
+        "encrypted": false
+      },
+      "expected": {
+        "output_message_types": [
+          {
+            "type": 7,
+            "len": 6,
+            "payload_hex": "010203040506"
+          },
+          {
+            "type": 9,
+            "len": 10,
+            "payload_hex": "00010203040506070809"
+          },
+          {
+            "type": 12,
+            "len": 1,
+            "payload_hex": "07"
+          },
+          {
+            "type": 13,
+            "len": 1,
+            "payload_hex": "09"
+          },
+          {
+            "type": 255,
+            "len": 2,
+            "payload_hex": "aabb"
+          }
+        ]
+      },
+      "steps": "通过 handle_ble_key_v3_message(flag=0) 逐 TLV 得到；注意 handleSpecialLargeContentData 的 out.type/len 固定"
+    },
+    {
+      "id": "parse_05",
+      "category": "parser",
+      "description": "0xd0 → type 6 (CommonCarState, 97 字节, 0xff 填充)",
+      "source": "handleSpecialLargeContentData (0xd0 分支)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "0163d061000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60cd58",
+        "encrypted": false
+      },
+      "expected": {
+        "output_message_type": 6,
+        "len": 97,
+        "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+      },
+      "steps": ""
+    },
+    {
+      "id": "parse_06",
+      "category": "parser",
+      "description": "加密 type=2 帧：payload = xor_min(TLV, key1)，flag=1 + key1 解密解析",
+      "source": "handleBleKeyV3Message (type 2/3/4 XOR 分支) / BleKeyV3DataParser::parse",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "frame_hex": "02061005bcb9facf933b",
+        "encrypted": true,
+        "key1_hex": "000102030405060708090a0b0c0d0e0f",
+        "key2_hex": ""
+      },
+      "expected": {
+        "events": [
+          {
+            "event": "commonResponse",
+            "commonStatus": 3405691582,
+            "commonErrorCode": 4294967295,
+            "commonErrorReason": null
+          }
+        ]
+      },
+      "steps": "解密后得到 TLV(0x10, LE32(0xCAFEBABE)) → type 2 output → commonStatus=0xCAFEBABE"
+    },
+    {
+      "id": "parse_07",
+      "category": "parser",
+      "description": "加密 type=1 帧：payload = AES-256-CBC(key2, IV=V3_AES_IV) 密文，flag=1 + key2 解密解析",
+      "source": "handleBleKeyV3Message (type 1 AES 分支) / aes_256_cbc_decrypt_jni",
+      "confidence": "inferred_java_layer",
+      "input": {
+        "frame_hex": "011003503daa8a83a393775df3bcf1b8f8d4a212",
+        "encrypted": true,
+        "key1_hex": "",
+        "key2_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "expected": {
+        "plaintext_tlv_hex": "10040d0c0b0a",
+        "events": [
+          {
+            "event": "commonResponse",
+            "commonStatus": 168496141,
+            "commonErrorCode": 4294967295,
+            "commonErrorReason": null
+          }
+        ]
+      },
+      "steps": "密文与解密依赖 Java AlgorithmUtils.encryptCbc/decryptCbc 的 padding 约定（假设 PKCS5）"
+    },
+    {
+      "id": "parse_08",
+      "category": "parser",
+      "description": "nextBleKeyV3Content 拒绝长度字节为 0 的 TLV（quirk）",
+      "source": "nextBleKeyV3Content (and x8,x22,#0xff; cbz -> reject)",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tlv_hex": "1000"
+      },
+      "expected": {
+        "content": null
+      },
+      "steps": "tlvMessageGetNext 通过，但 (len & 0xff)==0 被拒 → 返回 NULL"
+    },
+    {
+      "id": "parse_09",
+      "category": "parser",
+      "description": "isRescueBleKeyV3Message：前 4 字节 \"yjys\"(79 6a 79 73) → 走 rescue 分支",
+      "source": "isRescueBleKeyV3Message",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "magic_hex": "796a7973"
+      },
+      "expected": {
+        "is_rescue": true
+      },
+      "steps": ""
+    },
+    {
+      "id": "parse_10",
+      "category": "parser",
+      "description": "isRescueBleKeyV3Message 非 magic → false",
+      "source": "isRescueBleKeyV3Message",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "magic_hex": "01020304"
+      },
+      "expected": {
+        "is_rescue": false
+      },
+      "steps": ""
+    },
+    {
+      "id": "key_01",
+      "category": "key_contract",
+      "description": "native_generateSessionKey 输出长度 = hKdfSha256Size = 256 字节；Java 回调顺序 HKDF(LE32(a)||LE32(b), p1, p2, outLen)",
+      "source": "native_generateSessionKey / getSessionKey / hkdf_sha256_jni / hKdfSha256Size",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "hKdfSha256Size": 256,
+        "java_call": "AlgorithmUtils.<hkdf>(byte[] = LE32(a)||LE32(b), byte[] = p1, byte[] = p2, int = 256)"
+      },
+      "expected": {
+        "info_bytes_hex": "44332211ddccbbaa",
+        "a": 287454020,
+        "b": 2864434397,
+        "out_len": 256
+      },
+      "steps": "getSessionKey 将 a、b 以 LE32 写入 8 字节 IKM 缓冲 → 内存布局 LE32(a)||LE32(b)（附录 §6.85r 写 be32 有误）"
+    },
+    {
+      "id": "key_02",
+      "category": "key_contract",
+      "description": "native_generateHmacKey([B32] key, int a, int b) → AES-256-CBC(IV=V3_AES_IV, PKCS5(LE32(a)||LE32(b))) 16 字节",
+      "source": "native_generateHmacKey / getHmacKey / aes_256_cbc_encrypt_jni",
+      "confidence": "inferred_java_layer",
+      "input": {
+        "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "a": 287454020,
+        "b": 2864434397
+      },
+      "expected": {
+        "plaintext_hex": "44332211ddccbbaa",
+        "plaintext_len": 8,
+        "ciphertext_hex": "0a25a179011f345fab11d97d8b2e6bda"
+      },
+      "steps": "getHmacKey 忽略 keyLen 形参，固定用 key 指针 32 字节 + 硬编码 IV=V3_AES_IV 调 Java encryptCbc"
+    },
+    {
+      "id": "tlv_enc_14",
+      "category": "tlv_encode",
+      "description": "2 字节 tag + 128 字节值 → 7f53 81 80 + 128B",
+      "source": "encodeTlvMessage",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 32595,
+        "value_len": 128,
+        "value_pattern": "(i*7+3)&0xff"
+      },
+      "expected": {
+        "bytes_hex": "7f538180030a1118...",
+        "bytes_head_hex": "7f538180",
+        "total_len": 132
+      },
+      "steps": ""
+    },
+    {
+      "id": "tlv_enc_15",
+      "category": "tlv_encode",
+      "description": "tag=0x7f50 + 长度 0x1f (31) 值（Auth0 factor 典型长度）",
+      "source": "encodeTlvMessage / getAuth0FactorTlvData",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tag": 32592,
+        "value_len": 31,
+        "value_pattern": "byte i = i"
+      },
+      "expected": {
+        "bytes_head_hex": "7f501f",
+        "total_len": 34
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_09",
+      "category": "notify",
+      "description": "notify authFlag=1 且 sessionKey 只有 2 字节 < payload → body 截断为 2 字节",
+      "source": "createBleKeyV3NotifyRequestWithInput / getXorResult",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "tlv_hex": "c8012a",
+        "authFlag": 1,
+        "sessionKey_hex": "a1a2"
+      },
+      "expected": {
+        "envelope_hex": "040269a3dc25",
+        "body_len": 2
+      },
+      "steps": "TLV= c8 01 2a (3B); xor_min(3,2)=2B → 2a^a1=8b, 01^a2=a3 → body 8ba3; envelope type4 len2"
+    },
+    {
+      "id": "rke_10",
+      "category": "rke",
+      "description": "RKE authFlag=1 且 sessionKey 长度 8 < rkePlain 10 → xor 部分 8 字节 + 32 字节 MAC",
+      "source": "createBleKeyV3RkeRequestWithInput / getXorResult",
+      "confidence": "inferred_java_layer",
+      "input": {
+        "rkeType": 66,
+        "subType": 7,
+        "data_hex": "a1b2c3",
+        "authFlag": 1,
+        "sessionKey_hex": "0001020304050607",
+        "hmacKey_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "expected": {
+        "envelope_hex": "03284209080203b505a6fd9ce5e42be93132b13579d11f77c0bce33e15e2c92e3de681359e06cd659ace5865",
+        "payload_len": 40
+      },
+      "steps": ""
+    },
+    {
+      "id": "notify_10",
+      "category": "notify",
+      "description": "parking heart TLV 字节顺序（Java 传两个 int a,b → TLV 值 = [a&0xff, b&0xff]）",
+      "source": "generateBleKeyV3ParkingHeartWithInput / createBleKeyV3ParkingHeartWithInput",
+      "confidence": "derived_from_disasm",
+      "input": {
+        "a": 52,
+        "b": 18,
+        "authFlag": 0
+      },
+      "expected": {
+        "envelope_hex": "0404c0023412306c",
+        "tlv_hex": "c0023412"
+      },
+      "steps": ""
+    }
+  ]
+}
