@@ -101,6 +101,13 @@ interface LogNative {
 
 const logBridge = NativeModules.XpengBle as LogNative | undefined;
 
+/**
+ * 旧宿主（未编译增量接口的 XpengBle）没有 `recentBleDiagSince`：体检快照存储据此走
+ * `recentBleDiag` 全量窗口 + 后缀去重路径，避免把同一窗口反复入环。
+ */
+export const supportsRecentBleDiagSince =
+  !!logBridge && typeof logBridge.recentBleDiagSince === 'function';
+
 function requireLogBridge(): LogNative {
   if (!logBridge) throw new Error('XpengBle 原生模块未注册：诊断日志不可用');
   return logBridge;
@@ -145,7 +152,8 @@ export async function recentBleDiag(): Promise<string[]> {
 /**
  * 增量读取原生 BLE 诊断环：只返回游标 `seq` 之后的新增行（≤24 条）与新游标。
  *
- * 原生未注册 / 不支持增量接口时退回旧的全量接口（游标不变），调用失败返回空。
+ * 原生未注册 / 不支持增量接口时退回旧的全量接口（游标不变），调用失败返回空；体检快照
+ * 存储会先看 `supportsRecentBleDiagSince`，不支持时直接走 store 的 legacy 全量去重路径。
  */
 export async function recentBleDiagSince(
   seq: number,

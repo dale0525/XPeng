@@ -654,13 +654,13 @@ function Shell() {
   }, []);
 
   /** 刷新设置页采集状态提示（四态：none/cloudOnly/cloudAndBle/unsupported）。 */
-  const refreshHealthHint = useCallback(async (): Promise<void> => {
+  const refreshHealthHint = useCallback(async (codeOverride?: string): Promise<void> => {
     const current = vehicleRef.current;
     if (!current) {
       setReportHint(HEALTH_HINT_TEXT.none);
       return;
     }
-    const code = capabilityVehicle?.vehicleTypeCode ?? current.vehicleTypeCode ?? '';
+    const code = codeOverride ?? capabilityVehicle?.vehicleTypeCode ?? current.vehicleTypeCode ?? '';
     const state = await getHealthHintState(current.vin, code);
     setReportHint(HEALTH_HINT_TEXT[state]);
   }, [capabilityVehicle?.vehicleTypeCode]);
@@ -1549,7 +1549,7 @@ function Shell() {
     if (debugSeamsOn) {
       const targetCode = code || vehicleRef.current?.vehicleTypeCode || '';
       void debugApplyTypeCodeOverride(targetCode)
-        .then(() => refreshHealthHint())
+        .then(() => refreshHealthHint(targetCode))
         .catch(() => {});
     }
   }, [debugSeamsOn, refreshHealthHint]);
