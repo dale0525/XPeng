@@ -24,7 +24,7 @@ import {
   isBleOnlyCommand,
   sendVehicleCommand,
 } from '@xpeng/protocol/src/ble-v2-routing';
-import { bleFindCarViaBle, bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleFindCarViaBle, bleTrunkSupported, experimentalV3Visible, v3ControlSupported } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import {
   DELAYED_READS_MS,
@@ -40,6 +40,10 @@ import {
 import { carLink } from '../core/car';
 import { bleLink, effectiveBleEnabled } from '../core/ble';
 import { diagCloudAck, diagCloudCommand, diagCloudDiff, diagCloudReject } from '../core/diag';
+import { redactor } from '../core/diag';
+import { native } from '../core/native';
+import { sessionStore } from '../core/session';
+import { expV3Key, parseExpEnabled } from '../core/storage-keys';
 import { debugSimFor, type DebugCommandSim } from '../core/debug-seams';
 
 export type CommandOutcome = 'idle' | 'pending' | 'success' | 'failed' | 'unconfirmed';
@@ -67,6 +71,22 @@ const DEFS: Record<string, CommandDef> = Object.fromEntries(
 );
 
 export { TEMP_PARK_COMMAND };
+
+/**
+ * 三代 V3 映射的单次手动控车指令（与 `ble-v3-control.ts` 的 `V3_RKE_ACTION_BY_COMMAND`
+ * 同源；command-runner 不得静态 import ble-v3-control，故本地维护并需同步）。
+ */
+const V3_MAPPED_COMMAND_IDS: ReadonlySet<string> = new Set([
+  'door.unlock',
+  'door.lock',
+  'window.down',
+  'window.up',
+  'trunk.open',
+  'trunk.close',
+]);
+
+/** 本进程是否曾进入过 expV3=true 路径：仅此时 OFF 分支才需擦除，默认从未开启路径零 import/零调用。 */
+let v3PathEverEntered = false;
 
 const TEMP_MIN = 16;
 const TEMP_MAX = 30;
@@ -524,6 +544,70 @@ function storeFor(vehicle: Vehicle): RunnerStore {
   return store;
 }
 
+/**
+ * 三代蓝牙实验模式 best-effort 尝试（Issue #22 · WP-B）。
+ *
+ * 门禁顺序（默认关闭路径零 V3 调用）：
+ * 1) 车型必须可见三代实验开关（`bleKeyVersion===3`）；
+ * 2) 本车 `expV3` 开关必须为 ON；开关 OFF 时触发内存材料擦除（立即切回纯云端）；
+ * 3) `v3ControlSupported` 为真（DS/GB 只做只读取证，绝不发 RKE）。
+ * 任一不满足直接返回 false 走既有云端链路；V3 失败/超时已在 runtime 内即时断开，
+ * 这里无条件回退云端。
+ */
+async function tryV3Experiment(vehicle: Vehicle, def: CommandDef): Promise<boolean> {
+  if (!experimentalV3Visible(vehicle.vehicleTypeCode)) return false;
+  let flag: string | null = null;
+  try {
+    flag = await native.storageGet(expV3Key(vehicle.vin));
+  } catch {
+    flag = null;
+  }
+  if (!parseExpEnabled(flag)) {
+    // 三代实验开关 OFF：仅当本进程曾进入过 expV3=true（可能有在内存材料）才擦除一次；
+    // 默认从未开启过的路径零 import、零 clearBleDiag。
+    if (v3PathEverEntered) {
+      v3PathEverEntered = false;
+      void import('../core/ble-v3-memory')
+        .then((mod) => mod.resetV3Materials('exp_v3_off'))
+        .catch(() => {});
+    }
+    return false;
+  }
+  v3PathEverEntered = true;
+  const call = (path: string, body?: unknown): Promise<unknown> => sessionStore.call(path, body);
+  const hash = (value: string): string => redactor.hash(value);
+  if (!v3ControlSupported(vehicle.vehicleTypeCode)) {
+    // R2：DS/GB 等官方标注不支持车控的三代代号只做只读凭证/拓扑取证，绝不发 RKE。
+    void import('../core/ble-v3-runtime')
+      .then((runtime) =>
+        runtime.runV3ReadOnlyCollection({
+          vin: vehicle.vin,
+          typeCode: vehicle.vehicleTypeCode,
+          call,
+          hash,
+        }),
+      )
+      .catch(() => {});
+    return false;
+  }
+  try {
+    const runtime = await import('../core/ble-v3-runtime');
+    const result = await runtime.tryV3BestEffortControl({
+      vin: vehicle.vin,
+      typeCode: vehicle.vehicleTypeCode,
+      commandId: def.id,
+      call,
+      hash,
+    });
+    bleLink.logUserAction(
+      `command ${def.id} v3 ok=${result.ok}${result.fallbackReason ? ` fallback=${result.fallbackReason}` : ''}`,
+    );
+    return result.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** 下发一条指令；Debug Seam 命中时走模拟回执/回读（仅 UX 验收，不写真实云控日志）。 */
 async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandOutcome> {
   const vehicle = store.vehicle;
@@ -603,16 +687,24 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
   }
 
   bleLink.logUserAction(`command ${def.id} tap`);
+  // 先将按钮置 pending：V3 best-effort 最坏约 8s（3s 建连 + 5s 总超时），期间必须有反馈。
+  setStoreState(store, def.id, 'pending');
+  // 三代蓝牙实验模式（默认关闭）：仅 V3 映射指令或本进程曾进入过 expV3=true 时才尝试，
+  // 普通空调/座椅等点击绝不进 tryV3Experiment（默认关闭路径零 import、零 clearBleDiag）。
+  const v3Applicable = v3PathEverEntered || V3_MAPPED_COMMAND_IDS.has(def.id);
+  const v3Ok = v3Applicable ? await tryV3Experiment(vehicle, def) : false;
   const startedAt = Date.now();
 
   // ── 无防闪回映射：保持旧行为 ──
   if (!spec) {
-    setStoreState(store, def.id, 'pending');
-    const result = await sendVehicleCommand(vehicle, def, {
-      send: (command) => carLink.send(command),
-      executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
-    });
-    logCloudOutcome(vehicle, def, null, result, startedAt);
+    const result = v3Ok
+      ? { ok: true, msgId: '', unconfirmed: false }
+      : await sendVehicleCommand(vehicle, def, {
+          send: (command) => carLink.send(command),
+          executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
+        });
+    // P2-10：V3 蓝牙控车成功时并未走云端，不写虚假 cloudcmd/cloudack。
+    if (!v3Ok) logCloudOutcome(vehicle, def, null, result, startedAt);
     bleLink.logUserAction(
       `command ${def.id} result ok=${result.ok}${result.error ? ` err=${result.error}` : ''}`,
     );
@@ -642,7 +734,6 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
   }
 
   // ── 有防闪回映射：issued → receipt，readback 期间保持 pending ──
-  setStoreState(store, def.id, 'pending');
   const now = Date.now();
   const entry: PendingEntry = {
     key: def.id,
@@ -658,11 +749,14 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
   applyEvent(store, { type: 'issued', entry });
   scheduleDelayedReads(store);
 
-  const result = await sendVehicleCommand(vehicle, def, {
-    send: (command) => carLink.send(command),
-    executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
-  });
-  logCloudOutcome(vehicle, def, spec, result, startedAt);
+  const result = v3Ok
+    ? { ok: true, msgId: '', unconfirmed: false }
+    : await sendVehicleCommand(vehicle, def, {
+        send: (command) => carLink.send(command),
+        executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
+      });
+  // P2-10：V3 蓝牙控车成功时并未走云端，不写虚假 cloudcmd/cloudack。
+  if (!v3Ok) logCloudOutcome(vehicle, def, spec, result, startedAt);
   bleLink.logUserAction(
     `command ${def.id} result ok=${result.ok}${result.error ? ` err=${result.error}` : ''}`,
   );
@@ -718,6 +812,10 @@ export function useCommandRunner(vehicle: Vehicle) {
     if (activeVin !== null && activeVin !== vehicle.vin) {
       const previous = stores.get(activeVin);
       if (previous) resetStore(previous);
+      // 切车擦除：三代内存材料与进行中会话随切车立即清零（4 处擦除之一）。
+      void import('../core/ble-v3-memory')
+        .then((mod) => mod.resetV3Materials('vehicle_changed'))
+        .catch(() => {});
     }
     activeVin = vehicle.vin;
   }, [vehicle.vin]);

@@ -57,6 +57,10 @@ export const StorageKey = {
   demoMode: 'debug.demoMode',
   /** 按车分桶的「本车蓝牙数字钥匙」总开关基键；完整键见 `bleKeyEnabledKey`。 */
   bleKeyEnabled: 'ui.bleKeyEnabled',
+  /** 按车分桶的二代「参与靠近解闭锁测距采集」实验开关基键；完整键见 `expRangingKey`。缺省关。 */
+  expRanging: 'ui.expRanging',
+  /** 按车分桶的「开启三代蓝牙实验模式」实验开关基键；完整键见 `expV3Key`。缺省关。 */
+  expV3: 'ui.expV3',
   /** 车型体检快照的基键；单桶键见 `healthSnapshotKey`（`diag.health.<8hex>`，不含明文 VIN）。 */
   healthSnapshot: 'diag.health',
   /** 体检快照的桶索引（LRU 裁剪与清空用；SharedPreferences 无枚举 API）。 */
@@ -115,6 +119,34 @@ export function bleKeyEnabledKey(vin: string | null | undefined): string {
   const base = StorageKey.bleKeyEnabled;
   const id = typeof vin === 'string' ? vin.trim() : '';
   return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 二代「参与靠近解闭锁测距采集」实验开关的存储键，按车分桶（与 `bleKeyEnabledKey` 同约定）。
+ * vin 为空时退回基础键（冷启动读）；写时要求非空 vin。
+ */
+export function expRangingKey(vin: string | null | undefined): string {
+  const base = StorageKey.expRanging;
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 「开启三代蓝牙实验模式」实验开关的存储键，按车分桶（与 `bleKeyEnabledKey` 同约定）。
+ * vin 为空时退回基础键（冷启动读）；写时要求非空 vin。
+ */
+export function expV3Key(vin: string | null | undefined): string {
+  const base = StorageKey.expV3;
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 实验开关默认关语义：只有字面量 `'1'` 是开；缺失/`'0'`/空串/读失败一律 false。
+ * 与 `bleKeyEnabled` 缺省开相反，切勿复用 `resolveBleKeyEnabled`。
+ */
+export function parseExpEnabled(raw: string | null | undefined): boolean {
+  return raw === '1';
 }
 
 /**

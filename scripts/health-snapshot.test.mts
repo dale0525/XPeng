@@ -882,3 +882,720 @@ test('负向隐私锁死：脏输入进快照 → 报告 0 命中原始敏感值
   assert.ok(report.includes('lon=***'));
   assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
 });
+
+// ── 8. 多车型适配实验室：三段摘要 schema / 报告段落 / 4000 预算 ──
+
+import {
+  HEALTH_REPORT_RANGING_MAX_CHARS,
+  HEALTH_REPORT_CLOUD_KEY_MAX_CHARS,
+  HEALTH_REPORT_V3_MAX_CHARS,
+  normalizeRangingSummary,
+  normalizeV3CloudKeySurvey,
+  normalizeV3LinkSurvey,
+} from '../apps/mobile/src/core/health-snapshot.ts';
+import type {
+  RangingSummary,
+  V3CloudKeySurvey,
+  V3LinkSurvey,
+} from '../packages/protocol/src/health-ranging-types.ts';
+
+const FAKE_TOKEN_MATERIAL = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6';
+
+function rangingFixture(overrides: Partial<RangingSummary> = {}): RangingSummary {
+  return {
+    at: NOW,
+    win: 10,
+    n: 8,
+    miss: 2,
+    hist: [0, 0, 1, 2, 3, 2, 0, 0],
+    p50: -72,
+    p90: -65,
+    trend: 1,
+    nearHits: 3,
+    farHits: 2,
+    ...overrides,
+  };
+}
+
+function v3CloudKeyFixture(): V3CloudKeySurvey {
+  return {
+    at: NOW,
+    keyIdHit: true,
+    authDataCount: 3,
+    steps: [
+      {
+        api: 'getKeyInfoList',
+        status: 'ok',
+        code: 0,
+        keyIdLen: 16,
+        keyIdHash: 'abcd1234',
+        count: 1,
+        shape: 'keyList:array(1),vin:string(17)',
+      },
+      { api: 'getKeyInfo', status: 'absent', code: 404 },
+      { api: 'keyListByProtocol', status: 'blocked', code: 'IFAA' },
+      { api: 'getAuthData', status: 'ok', code: 0, count: 3 },
+    ],
+  };
+}
+
+function v3LinkFixture(): V3LinkSurvey {
+  return {
+    at: NOW,
+    found: true,
+    mtu: 247,
+    mtuTooSmall: true,
+    cccd: 'indication',
+    elapsedMs: 1200,
+    fallbackReason: 'mtuTooSmall',
+    services: [
+      {
+        uuid: '0000ed28-0000-1000-8000-00805f9b34fb',
+        chars: [
+          { uuid: '0000ed28-0001-1000-8000-00805f9b34fb', props: ['WRITE', 'NOTIFY'] },
+          { uuid: '0000ed28-0002-1000-8000-00805f9b34fb', props: ['READ'] },
+        ],
+      },
+    ],
+    phases: [
+      { stage: 'auth0', status: 'ok', code: 0 },
+      { stage: 'auth1', status: 'timeout', code: 7 },
+    ],
+  };
+}
+
+function sectionLines(report: string, header: string): string[] {
+  const lines = report.split('\n');
+  const start = lines.findIndex((line) => line.startsWith(header));
+  if (start < 0) return [];
+  const out = [lines[start]];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (!lines[i].startsWith('  ')) break;
+    out.push(lines[i]);
+  }
+  return out;
+}
+
+test('ble.ranging / v3cloud / v3link：schema 往返、白名单归一化、脏字段与材料丢弃', () => {
+  const snap = baseSnapshot({
+    ble: {
+      cap: {
+        typeCode: 'EF',
+        bleKeyVersion: 2,
+        mtu: 160,
+        findCar: false,
+        mqttTrunk: false,
+        tier: 'theoretical',
+        at: NOW,
+      },
+      trace: [{ at: NOW, line: 'ctl cmd=1 ack=200' }],
+      ranging: {
+        ...rangingFixture(),
+        // 脏附加字段（非契约）：必须被丢弃。
+        mac: FAKE_MAC,
+        vin: FAKE_VIN,
+        lat: LAT,
+        lon: LON,
+        mobile: FAKE_MOBILE,
+      } as RangingSummary,
+      v3cloud: {
+        ...v3CloudKeyFixture(),
+        mac: FAKE_MAC,
+        vin: FAKE_VIN,
+        token: FAKE_TOKEN_MATERIAL,
+        steps: [
+          ...v3CloudKeyFixture().steps,
+          { api: FAKE_VIN, status: 'ok', code: 0 },
+          { api: 'getKeyInfo', status: 'bogus', code: 0 },
+          { api: 'getKeyInfo', status: 'error', code: FAKE_MAC, shape: FAKE_TOKEN_MATERIAL },
+        ],
+      } as V3CloudKeySurvey,
+      v3link: {
+        ...v3LinkFixture(),
+        vin: FAKE_VIN,
+        mac: FAKE_MAC,
+        services: [
+          ...(v3LinkFixture().services ?? []),
+          { uuid: FAKE_MAC, chars: [{ uuid: '0000ed28-0003', props: ['WRITE'] }] },
+          { uuid: FAKE_TOKEN_MATERIAL, chars: [] },
+        ],
+        phases: [
+          ...(v3LinkFixture().phases ?? []),
+          { stage: 'auth0', status: FAKE_MAC, code: 1 },
+          { stage: 'rke', status: 'ok', code: 0 },
+        ],
+      } as V3LinkSurvey,
+    },
+  });
+  const raw = serializeHealthSnapshot(snap);
+  const parsed = parseHealthSnapshot(raw);
+  assert.ok(parsed);
+  assert.deepEqual(parsed, trimSnapshot(snap));
+  // 摘要字段按契约完整往返。
+  assert.deepEqual(parsed.ble.ranging, rangingFixture());
+  assert.equal(parsed.ble.v3cloud?.keyIdHit, true);
+  assert.equal(parsed.ble.v3cloud?.authDataCount, 3);
+  assert.deepEqual(
+    parsed.ble.v3cloud?.steps.map((s) => `${s.api}:${s.status}`),
+    ['getKeyInfoList:ok', 'getKeyInfo:absent', 'keyListByProtocol:blocked', 'getAuthData:ok', 'getKeyInfo:error'],
+  );
+  assert.equal(parsed.ble.v3link?.found, true);
+  assert.equal(parsed.ble.v3link?.mtu, 247);
+  assert.equal(parsed.ble.v3link?.mtuTooSmall, true);
+  assert.equal(parsed.ble.v3link?.cccd, 'indication');
+  assert.equal(parsed.ble.v3link?.services?.length, 1, 'MAC / 长 hex 形态的 UUID 必须被丢弃');
+  assert.equal(parsed.ble.v3link?.services?.[0].uuid, '0000ed28-0000-1000-8000-00805f9b34fb');
+  assert.deepEqual(
+    parsed.ble.v3link?.phases?.map((p) => `${p.stage}:${p.status}`),
+    ['auth0:ok', 'auth1:timeout', 'rke:ok'],
+  );
+  // 快照 JSON 零材料/零标识泄漏。
+  for (const secret of [FAKE_VIN, FAKE_MAC, FAKE_MOBILE, String(LAT), String(LON), FAKE_TOKEN_MATERIAL]) {
+    assert.ok(!raw.includes(secret), `快照 JSON 泄漏「${secret}」`);
+  }
+  // 缺关键数值的 ranging 整块丢弃；非法子字段不阻止其余合法字段。
+  const bad = parseHealthSnapshot(
+    JSON.stringify({
+      ...JSON.parse(raw),
+      ble: { trace: [], ranging: { at: NOW, n: 1, hist: [1], trend: 1 }, v3cloud: { at: NOW, steps: 'x' } },
+    }),
+  );
+  assert.equal(bad?.ble.ranging, undefined);
+  assert.deepEqual(bad?.ble.v3cloud, { at: NOW, steps: [], keyIdHit: false });
+  assert.deepEqual(normalizeRangingSummary(null), undefined);
+  assert.deepEqual(normalizeV3CloudKeySurvey(null), undefined);
+  assert.deepEqual(normalizeV3LinkSurvey(null), undefined);
+});
+
+test('ble.ranging 摘要体量：JSON.stringify ≤ 250 字节（含上限边界值）', () => {
+  const typical = rangingFixture();
+  const typicalBytes = Buffer.byteLength(JSON.stringify(typical), 'utf8');
+  assert.ok(typicalBytes <= 250, `典型 ranging 体量 ${typicalBytes} > 250`);
+  const worst = rangingFixture({
+    win: 1_000_000,
+    n: 1_000_000,
+    miss: 1_000_000,
+    hist: [1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000],
+    p50: -9999,
+    p90: -9999,
+    nearHits: 1_000_000,
+    farHits: 1_000_000,
+  });
+  const worstBytes = Buffer.byteLength(JSON.stringify(worst), 'utf8');
+  assert.ok(worstBytes <= 250, `上限边界 ranging 体量 ${worstBytes} > 250`);
+});
+
+test('trimSnapshot：24+12 饱和 trace + 三段摘要仍 ≤8000 且摘要保留', () => {
+  const trace: TraceLine[] = Array.from({ length: 24 }, (_, i) => ({
+    at: NOW + i,
+    line: `ctl cmd=${i} ack=200 ${'x'.repeat(150)}`,
+  }));
+  const cloudTrace: TraceLine[] = Array.from({ length: 12 }, (_, i) => ({
+    at: NOW + i,
+    line: `cloudcmd cap=hvac cmd=hvac.on ref=abcd${i} ${'y'.repeat(130)}`,
+  }));
+  const snap = baseSnapshot({
+    cloud: {
+      cloudCap: fullSnapshot().cloud.cloudCap,
+      vehicleFunctions: fullSnapshot().cloud.vehicleFunctions,
+      statusSchema: fullSnapshot().cloud.statusSchema,
+      remoteCapabilities: fullSnapshot().cloud.remoteCapabilities,
+    },
+    ble: {
+      cap: fullSnapshot().ble.cap,
+      trace,
+      ranging: rangingFixture(),
+      v3cloud: v3CloudKeyFixture(),
+      v3link: v3LinkFixture(),
+    },
+    cloudTrace,
+  });
+  const serialized = serializeHealthSnapshot(snap);
+  assert.ok(
+    serialized.length <= HEALTH_SNAPSHOT_MAX_CHARS,
+    `饱和序列化长度 ${serialized.length} 超过 8000`,
+  );
+  const trimmed = trimSnapshot(snap);
+  assert.ok(trimmed.ble.trace.length <= HEALTH_TRACE_MAX_LINES);
+  assert.ok(trimmed.cloudTrace.length <= HEALTH_CLOUD_TRACE_MAX_LINES);
+  // 摘要不被 trace 裁剪挤掉。
+  assert.deepEqual(trimmed.ble.ranging, rangingFixture());
+  assert.ok(trimmed.ble.v3cloud);
+  assert.ok(trimmed.ble.v3link);
+  const parsed = parseHealthSnapshot(serialized);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.ble.ranging, rangingFixture());
+  assert.ok(parsed.ble.v3cloud && parsed.ble.v3link);
+});
+
+test('renderHealthReport：新增三段渲染含关键字、各段硬上限、排在 trace 前、无敏感值', () => {
+  const snap = baseSnapshot({
+    cloud: fullSnapshot().cloud,
+    ble: {
+      cap: fullSnapshot().ble.cap,
+      trace: fullSnapshot().ble.trace,
+      ranging: rangingFixture(),
+      v3cloud: v3CloudKeyFixture(),
+      v3link: v3LinkFixture(),
+    },
+    cloudTrace: fullSnapshot().cloudTrace,
+  });
+  const input = {
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P7i',
+    typeCode: 'EF',
+    snapshot: snap,
+  };
+  const report = renderHealthReport(input);
+  // 关键字齐。
+  for (const keyword of [
+    '[ranging]',
+    'hist=0/0/1/2/3/2/0/0',
+    'p50=-72',
+    'p90=-65',
+    'trend=1',
+    'near=3',
+    'far=2',
+    '[cloud key]',
+    'keyIdHit=1',
+    'auth=3',
+    'steps=getKeyInfoList:ok',
+    'getKeyInfo:absent',
+    'getKeyInfo:absent'.length > 0 ? 'keyListByProtocol:blocked' : '',
+    '[v3]',
+    'found=1',
+    'mtu=247',
+    'mtuTooSmall=1',
+    'cccd=indication',
+    'fallback=mtuTooSmall',
+    'phases=auth0:ok(0) auth1:timeout(7)',
+    'topo svc=1 chars=2',
+  ]) {
+    if (keyword) assert.ok(report.includes(keyword), `报告缺少关键字「${keyword}」：\n${report}`);
+  }
+  // 段落顺序：[ranging] → [cloud key] → [v3] → trace → [cloud trace]。
+  const rangingAt = report.indexOf('[ranging]');
+  const cloudKeyAt = report.indexOf('[cloud key]');
+  const v3At = report.indexOf('[v3]');
+  const traceAt = report.indexOf('trace (2):');
+  const cloudTraceAt = report.indexOf('[cloud trace]');
+  assert.ok(rangingAt > 0 && cloudKeyAt > rangingAt && v3At > cloudKeyAt, '三段顺序应为 ranging → cloud key → v3');
+  assert.ok(traceAt > v3At, '三段必须排在 trace 之前');
+  assert.ok(cloudTraceAt > traceAt);
+  // 各段硬上限。
+  const rangingSection = sectionLines(report, '[ranging]');
+  const cloudKeySection = sectionLines(report, '[cloud key]');
+  const v3Section = sectionLines(report, '[v3]');
+  assert.ok(rangingSection.join('\n').length <= HEALTH_REPORT_RANGING_MAX_CHARS);
+  assert.ok(cloudKeySection.join('\n').length <= HEALTH_REPORT_CLOUD_KEY_MAX_CHARS);
+  assert.ok(v3Section.join('\n').length <= HEALTH_REPORT_V3_MAX_CHARS);
+  assert.equal(HEALTH_REPORT_RANGING_MAX_CHARS, 220);
+  assert.equal(HEALTH_REPORT_CLOUD_KEY_MAX_CHARS, 150);
+  assert.equal(HEALTH_REPORT_V3_MAX_CHARS, 220);
+  // 隐私：三段不得含 MAC/VIN/手机号/车牌/坐标/材料。
+  for (const secret of [FAKE_VIN, FAKE_MAC, FAKE_MOBILE, FAKE_PLATE, String(LAT), String(LON), FAKE_TOKEN_MATERIAL]) {
+    assert.ok(!report.includes(secret), `报告泄漏「${secret}」：\n${report}`);
+  }
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
+  assert.equal(renderHealthReport(input), report, '含三段的报告渲染必须确定');
+});
+
+test('renderHealthReport：脏三段输入（材料藏在允许字段里）→ 报告 0 命中敏感值', () => {
+  const dirtyTrace: TraceLine[] = [];
+  const snap = baseSnapshot({
+    ble: {
+      trace: dirtyTrace,
+      ranging: rangingFixture(),
+      v3cloud: {
+        at: NOW,
+        keyIdHit: false,
+        steps: [
+          { api: 'getKeyInfoList', status: 'error', code: FAKE_VIN, shape: `x=${FAKE_MAC}` },
+          { api: `k${FAKE_MOBILE}`, status: 'ok' },
+          { api: 'getKeyInfo', status: 'blocked', code: 403, keyIdHash: FAKE_TOKEN_MATERIAL },
+        ],
+      } as V3CloudKeySurvey,
+      v3link: {
+        at: NOW,
+        found: false,
+        fallbackReason: FAKE_PLATE,
+        cccd: FAKE_MOBILE,
+        services: [{ uuid: `00:11:22:33:44:55`, chars: [{ uuid: 'zz', props: ['WRITE'] }] }],
+        phases: [{ stage: 'auth0', status: `lat=${LAT}` }, { stage: 'auth1', status: 'error', code: 1 }],
+      } as V3LinkSurvey,
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P7i',
+    typeCode: 'EF',
+    snapshot: snap,
+  });
+  for (const secret of [
+    FAKE_VIN,
+    FAKE_MAC,
+    FAKE_MOBILE,
+    FAKE_PLATE,
+    String(LAT),
+    String(LON),
+    FAKE_TOKEN_MATERIAL,
+    '00:11:22:33:44:55',
+  ]) {
+    assert.ok(!report.includes(secret), `脏三段输入泄漏「${secret}」：\n${report}`);
+  }
+  assert.ok(report.includes('[ranging]'));
+  assert.ok(report.includes('[cloud key]'));
+  assert.ok(report.includes('[v3]'));
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
+});
+
+test('renderHealthReport：未触发三段时不输出对应段、绝不写死「未接入」', () => {
+  const base = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+    snapshot: fullSnapshot(),
+  });
+  for (const header of ['[ranging]', '[cloud key]', '[v3]']) {
+    assert.ok(!base.includes(header), `未触发时不应输出 ${header}`);
+  }
+  assert.ok(!base.includes('未接入'), '绝不写死「未接入」');
+  // 仅触发 ranging：只多出 [ranging]。
+  const onlyRanging = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P7i',
+    typeCode: 'EF',
+    snapshot: baseSnapshot({
+      ble: { trace: [], ranging: rangingFixture() },
+    }),
+  });
+  assert.ok(onlyRanging.includes('[ranging]'));
+  assert.ok(!onlyRanging.includes('[cloud key]'));
+  assert.ok(!onlyRanging.includes('[v3]'));
+});
+
+test('renderHealthReport：新增三段超长时渲染即硬截断到各自上限', () => {
+  const manySteps: V3CloudKeySurvey['steps'] = Array.from({ length: 8 }, (_, i) => ({
+    api: `getKeyInfoList${i}`,
+    status: 'ok' as const,
+    code: 0,
+    keyIdLen: 16,
+    keyIdHash: 'abcd1234',
+    count: 3,
+    shape: 'aVeryLongFieldShapeName:array(3),anotherLongFieldName:string(17)',
+  }));
+  const manyServices: NonNullable<V3LinkSurvey['services']> = Array.from({ length: 4 }, (_, i) => ({
+    uuid: `0000ed2${i}-0000-1000-8000-00805f9b34fb`,
+    chars: Array.from({ length: 6 }, (_, j) => ({
+      uuid: `0000ed2${i}-000${j}-1000-8000-00805f9b34fb`,
+      props: ['WRITE', 'NOTIFY', 'INDICATE', 'READ'],
+    })),
+  }));
+  const snap = baseSnapshot({
+    ble: {
+      trace: [],
+      ranging: rangingFixture({
+        hist: [1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000],
+      }),
+      v3cloud: { at: NOW, keyIdHit: true, authDataCount: 3, steps: manySteps },
+      v3link: {
+        at: NOW,
+        found: true,
+        mtu: 247,
+        cccd: 'indication',
+        services: manyServices,
+        phases: Array.from({ length: 6 }, (_, i) => ({ stage: 'auth0' as const, status: 'error', code: i })),
+      },
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'G7',
+    typeCode: 'FE',
+    snapshot: snap,
+  });
+  const rangingSection = sectionLines(report, '[ranging]');
+  const cloudKeySection = sectionLines(report, '[cloud key]');
+  const v3Section = sectionLines(report, '[v3]');
+  assert.ok(rangingSection.join('\n').length <= HEALTH_REPORT_RANGING_MAX_CHARS);
+  assert.ok(cloudKeySection.join('\n').length <= HEALTH_REPORT_CLOUD_KEY_MAX_CHARS);
+  assert.ok(v3Section.join('\n').length <= HEALTH_REPORT_V3_MAX_CHARS);
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
+});
+
+test('P0-2：多标准 SIG 服务 + 1 厂商服务 → 厂商 Service/Char UUID 与 INDICATE 在 ≤220 预算内可见', () => {
+  const vendor = '0000ed28-0000-1000-8000-00805f9b34fb';
+  const vendorAuth = '0000ed28-0001-1000-8000-00805f9b34fb';
+  const vendorMode = '0000ed28-0002-1000-8000-00805f9b34fb';
+  const snap = baseSnapshot({
+    ble: {
+      trace: [],
+      v3link: {
+        at: NOW,
+        found: true,
+        mtu: 247,
+        cccd: 'indication',
+        services: [
+          {
+            uuid: '00001800-0000-1000-8000-00805f9b34fb',
+            chars: [{ uuid: '00002a00-0000-1000-8000-00805f9b34fb', props: ['READ'] }],
+          },
+          { uuid: '00001801-0000-1000-8000-00805f9b34fb', chars: [] },
+          { uuid: '0000180a-0000-1000-8000-00805f9b34fb', chars: [] },
+          {
+            uuid: vendor,
+            chars: [
+              {
+                uuid: vendorAuth,
+                props: ['READ', 'WRITE', 'WRITE_NO_RESPONSE', 'NOTIFY', 'INDICATE'],
+              },
+              { uuid: vendorMode, props: ['READ'] },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P7i',
+    typeCode: 'EF',
+    snapshot: snap,
+  });
+  const line = sectionLines(report, '[v3]').join('\n');
+  assert.ok(line.length <= HEALTH_REPORT_V3_MAX_CHARS, `[v3] 段 ${line.length} 超 220：\n${line}`);
+  assert.ok(line.includes(vendor), `未渲染厂商 Service UUID：\n${line}`);
+  assert.ok(line.includes(vendorAuth), `未渲染厂商特征 UUID：\n${line}`);
+  assert.ok(line.includes('INDICATE'), `未保留 INDICATE 属性：\n${line}`);
+  assert.ok(line.includes('1800'), `标准服务未压成短 UUID：\n${line}`);
+  assert.ok(!line.includes('00001800-0000-1000-8000-00805f9b34fb'), `标准服务 UUID 未压缩：\n${line}`);
+});
+
+test('P0-2：normalizeV3LinkSurvey 厂商服务前置再 slice、props slice(0,5) 保留 INDICATE', () => {
+  const vendor = '0000ed28-0000-1000-8000-00805f9b34fb';
+  const out = normalizeV3LinkSurvey({
+    at: NOW,
+    found: true,
+    services: [
+      { uuid: '00001800-0000-1000-8000-00805f9b34fb', chars: [] },
+      { uuid: '00001801-0000-1000-8000-00805f9b34fb', chars: [] },
+      { uuid: '00001808-0000-1000-8000-00805f9b34fb', chars: [] },
+      { uuid: '0000180a-0000-1000-8000-00805f9b34fb', chars: [] },
+      {
+        uuid: vendor,
+        chars: [
+          {
+            uuid: '0000ed28-0001-1000-8000-00805f9b34fb',
+            props: ['READ', 'WRITE', 'WRITE_NO_RESPONSE', 'NOTIFY', 'INDICATE', 'EXTRA_PROP'],
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(out);
+  assert.equal(out.services.length, 4, '应保留厂商 + 3 个标准服务');
+  assert.equal(out.services[0].uuid, vendor, '厂商服务必须排在最前');
+  assert.deepEqual(
+    out.services[0].chars[0].props,
+    ['READ', 'WRITE', 'WRITE_NO_RESPONSE', 'NOTIFY', 'INDICATE'],
+    'props slice(0,5) 保留 INDICATE 且丢弃第 6 个',
+  );
+  assert.ok(out.services.slice(1).every((svc) => svc.uuid.startsWith('000018')));
+});
+
+test('P1-2：card-info/own 步与 array(N){...} 形状不再被 normalizeV3CloudKeySurvey 丢弃', () => {
+  const out = normalizeV3CloudKeySurvey({
+    at: NOW,
+    keyIdHit: true,
+    authDataCount: 1,
+    steps: [
+      { api: 'card-info/own', status: 'ok', shape: 'array(2){keyId:string(32),mac:string(17)}' },
+      { api: 'getAuthData', status: 'ok', shape: 'authDataList:array(1){id:number,sig:string(64)}' },
+    ],
+  });
+  assert.ok(out);
+  assert.deepEqual(
+    out.steps.map((s) => `${s.api}:${s.status}`),
+    ['card-info/own:ok', 'getAuthData:ok'],
+    'card-info/own 与数组响应步必须保留',
+  );
+  assert.equal(out.steps[0].shape, 'array(2){keyId:string(32),mac:string(17)}');
+  assert.equal(out.steps[1].shape, 'authDataList:array(1){id:number,sig:string(64)}');
+});
+
+test('P2-8：云端 shape `keyId:string(32)` 尾 `)` 不被误擦且段内可见（≤150）', () => {
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P7i',
+    typeCode: 'EF',
+    snapshot: baseSnapshot({
+      ble: {
+        trace: [],
+        v3cloud: {
+          at: NOW,
+          keyIdHit: true,
+          steps: [{ api: 'getKeyInfo', status: 'ok', code: 0, keyIdLen: 32, shape: 'keyId:string(32)' }],
+        },
+      },
+    }),
+  });
+  const line = sectionLines(report, '[cloud key]').join('\n');
+  assert.ok(line.length <= HEALTH_REPORT_CLOUD_KEY_MAX_CHARS, `[cloud key] 段 ${line.length} 超 150：\n${line}`);
+  assert.ok(line.includes('s=keyId:string(32))'), `shape 尾部括号被误擦：\n${line}`);
+});
+
+test('renderHealthReport：典型满载 + 三段 ≤4000 且五段标题齐；饱和 trace + 三段 ≤4000 且标条已省略', () => {
+  const withSections = (snap: HealthSnapshot): HealthSnapshot => ({
+    ...snap,
+    ble: { ...snap.ble, ranging: rangingFixture(), v3cloud: v3CloudKeyFixture(), v3link: v3LinkFixture() },
+  });
+  const input = {
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+  };
+  // 典型满载。
+  const typical = renderHealthReport({ ...input, snapshot: withSections(fullSnapshot()) });
+  assert.ok(typical.length <= HEALTH_REPORT_MAX_CHARS, `典型报告长度 ${typical.length}`);
+  for (const title of ['=== 小鹏友', '[cloud]', '[ble]', '[ranging]', '[cloud key]', '[v3]', '[cloud trace]']) {
+    assert.ok(typical.includes(title), `典型报告缺少标题「${title}」`);
+  }
+  assert.ok(typical.includes('ctl cmd=1 ack=200'), '典型报告不应把 trace 挤没');
+  assert.ok(typical.includes('trace (2):'));
+  // 饱和 trace（24 条 ble + 12 条 cloudtrace，每行 180 字符）。
+  const satTrace: TraceLine[] = Array.from({ length: 24 }, (_, i) => ({
+    at: NOW + i,
+    line: `ctl cmd=${i} ack=200 msgId=0x70 controlId=- controlState=- trace=${'x'.repeat(100)}`,
+  }));
+  const satCloudTrace: TraceLine[] = Array.from({ length: 12 }, (_, i) => ({
+    at: NOW + i,
+    line: `cloudcmd cap=hvacDefrost cmd=hvac.defrostFront.on ref=abcd${i} src=cloud ${'y'.repeat(80)}`,
+  }));
+  const saturated = renderHealthReport({
+    ...input,
+    snapshot: withSections(
+      baseSnapshot({
+        cloud: fullSnapshot().cloud,
+        ble: { cap: fullSnapshot().ble.cap, trace: satTrace },
+        cloudTrace: satCloudTrace,
+      }),
+    ),
+  });
+  assert.ok(saturated.length <= HEALTH_REPORT_MAX_CHARS, `饱和报告长度 ${saturated.length}`);
+  assert.ok(saturated.includes('条已省略'), '饱和场景应触发 trace 逐行裁剪并标省略');
+  for (const title of ['[ranging]', '[cloud key]', '[v3]', '[cloud trace]']) {
+    assert.ok(saturated.includes(title), `饱和报告缺少标题「${title}」`);
+  }
+});
+
+test('固定段护栏：头 + cloud + ble + ranging + cloudkey + v3（0 trace）合计 < 4000', () => {
+  const longCap = `cloudcap type=DF ${Array.from({ length: 30 }, (_, i) => `k${i}=1`).join(' ')}`;
+  const on = Array.from({ length: 512 }, (_, i) => `FUNCTION_KEY_${String(i).padStart(4, '0')}`);
+  const manyKeys = Array.from({ length: 19 }, (_, i) => `REMOTE_CAPABILITY_KEY_${String(i).padStart(2, '0')}`);
+  const longShapeSteps: V3CloudKeySurvey['steps'] = Array.from({ length: 8 }, (_, i) => ({
+    api: `getKeyInfoList${i}`,
+    status: 'ok',
+    code: 0,
+    keyIdLen: 16,
+    keyIdHash: 'abcd1234',
+    count: 3,
+    shape: 'fieldShapeNameA:array(3),fieldShapeNameB:string(17)',
+  }));
+  const longServices: NonNullable<V3LinkSurvey['services']> = Array.from({ length: 4 }, (_, i) => ({
+    uuid: `0000ed2${i}-0000-1000-8000-00805f9b34fb`,
+    chars: Array.from({ length: 6 }, (_, j) => ({
+      uuid: `0000ed2${i}-000${j}-1000-8000-00805f9b34fb`,
+      props: ['WRITE', 'NOTIFY', 'INDICATE', 'READ'],
+    })),
+  }));
+  const snap = baseSnapshot({
+    cloud: {
+      cloudCap: longCap,
+      vehicleFunctions: { type: 'DF', total: 512, on, at: NOW },
+      statusSchema: {
+        fields: 512,
+        domains: Array.from({ length: 30 }, (_, i) => `domain_${i}(3/2)`).join(','),
+        sig: '9c1e77a0',
+        at: NOW,
+      },
+      remoteCapabilities: { result: 'ok', count: 19, keys: manyKeys, at: NOW },
+      keyMeta: {
+        at: NOW,
+        result: 'ok',
+        createCheck: {
+          hasBleKey: true,
+          hasNfcPhoneKey: false,
+          fields: Array.from({ length: 40 }, (_, i) => `field_${i}:string(${i + 1})`).join(','),
+        },
+        cardInfo: {
+          cardCount: 2,
+          fields: 'cardNo:string(16),nickName:string(2),status:number',
+          cardNoHashes: ['4a1c9f02', '7f3a1b02'],
+          statuses: [1, 0],
+        },
+        bleInfo: {
+          slaveCount: 2,
+          fields: 'hv:string(3),macAddress:string(17),partNo:string(15),slaveMacList:array(2),uid:number,vin:string(17)',
+          slaveFields: 'mac:string(17),name:string(4)',
+          macHash: '7f3a1b02',
+          hasPartNo: true,
+          hvShape: 'string(3)',
+        },
+      },
+    },
+    ble: {
+      cap: {
+        typeCode: 'FE',
+        bleKeyVersion: 3,
+        mtu: 200,
+        findCar: true,
+        mqttTrunk: true,
+        tier: 'unsupported',
+        at: NOW,
+      },
+      trace: [],
+      ranging: rangingFixture(),
+      v3cloud: { at: NOW, keyIdHit: true, authDataCount: 3, steps: longShapeSteps },
+      v3link: {
+        at: NOW,
+        found: true,
+        mtu: 247,
+        mtuTooSmall: true,
+        cccd: 'indication',
+        services: longServices,
+        phases: Array.from({ length: 6 }, (_, i) => ({ stage: 'auth0' as const, status: 'error', code: i })),
+        fallbackReason: 'mtuTooSmall',
+        elapsedMs: 1200,
+      },
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'G7',
+    typeCode: 'FE',
+    snapshot: snap,
+  });
+  assert.ok(report.length < HEALTH_REPORT_MAX_CHARS, `固定段合计 ${report.length} 应严格 < 4000`);
+  for (const title of ['[cloud]', '[ble]', '[ranging]', '[cloud key]', '[v3]']) {
+    assert.ok(report.includes(title), `固定段护栏场景缺少标题「${title}」`);
+  }
+  assert.ok(!report.includes('条已省略'));
+});

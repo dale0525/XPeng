@@ -22,6 +22,15 @@ import {
   shortHash,
 } from '@xpeng/protocol/src/diagnostic-log.ts';
 import type { BleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
+import type {
+  RangingSummary,
+  V3CloudKeyStep,
+  V3CloudKeySurvey,
+  V3LinkPhase,
+  V3LinkService,
+  V3LinkServiceChar,
+  V3LinkSurvey,
+} from '@xpeng/protocol/src/health-ranging-types.ts';
 
 export const HEALTH_SNAPSHOT_VERSION = 1;
 export const HEALTH_SNAPSHOT_MAX_CHARS = 8000; // 单桶序列化 JSON 上限
@@ -32,6 +41,10 @@ export const HEALTH_REPORT_MAX_CHARS = 4000; // 复制/分享报告上限
 export const HEALTH_BUCKET_MAX = 8; // LRU 桶上限
 export const HEALTH_KEY_META_TTL_MS = 24 * 3600_000;
 export const HEALTH_KEY_META_FAIL_TTL_MS = 6 * 3600_000;
+/** 报告新增三段各自的硬上限（渲染时即截断，永不参与外部 trace 裁剪）。 */
+export const HEALTH_REPORT_RANGING_MAX_CHARS = 220;
+export const HEALTH_REPORT_CLOUD_KEY_MAX_CHARS = 150;
+export const HEALTH_REPORT_V3_MAX_CHARS = 220;
 
 /** 快照里保存的单条链路行：`at` = epoch ms；`line` = 已脱敏单行（≤180 字符）。 */
 export interface TraceLine {
@@ -85,6 +98,12 @@ export interface HealthSnapshot {
       at: number;
     };
     trace: TraceLine[]; // gatt / auth / ctl / msgid / fallback
+    /** 二代只测距采集摘要（纯聚合数值，不落 MAC/VIN/坐标）。 */
+    ranging?: RangingSummary;
+    /** 三代云端只读凭证探测结果（脱敏状态/码值/形状）。 */
+    v3cloud?: V3CloudKeySurvey;
+    /** 三代实车蓝牙链路摘要（拓扑/阶段/回退原因）。 */
+    v3link?: V3LinkSurvey;
   };
   cloudTrace: TraceLine[]; // cloudcmd / cloudack / cloudreject / clouddiff
 }
@@ -245,6 +264,181 @@ function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
   return out;
 }
 
+// ---- 多车型适配实验室三段摘要归一化（白名单字段 + 长度/字符集上限） ----------------------
+
+/** 计数值上限（只防极端脏输入把 8KB 桶撑爆，不影响真实统计）。 */
+const SURVEY_COUNTER_MAX = 1_000_000;
+const SURVEY_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,40}$/;
+const SURVEY_API_RE = /^[A-Za-z0-9_.:/-]{1,32}$/;
+const SURVEY_CODE_RE = /^[A-Za-z0-9_.:-]{1,24}$/;
+const SURVEY_SHAPE_RE = /^[A-Za-z0-9_.:()\[\]{},-]{1,100}$/;
+const SURVEY_HEX8_RE = /^[0-9a-f]{8}$/;
+const SURVEY_UUID_RE = /^[0-9a-fA-F-]{1,36}$/;
+const SURVEY_PROP_RE = /^[A-Za-z_]{1,24}$/;
+const SURVEY_CCCD_RE = /^[A-Za-z_-]{1,24}$/;
+/** 标准 16-bit SIG 服务 UUID（`000018xx-0000-1000-8000-00805f9b34fb`）。 */
+const SURVEY_STD_SIG_SVC_RE = /^000018[0-9a-f]{2}-0000-1000-8000-00805f9b34fb$/i;
+const SURVEY_STEP_STATUSES = new Set(['ok', 'error', 'blocked', 'absent']);
+const SURVEY_PHASE_STAGES = new Set(['auth0', 'auth1', 'rke']);
+/**
+ * 与脱敏器同口径的「疑似敏感形态」黑名单：MAC / 长 hex（密钥材料/裸 UUID）/ 手机号 /
+ * 17 位 VIN / 车牌。命中即丢弃该字段，保证三段摘要绝不把材料写进快照或报告。
+ */
+const SURVEY_SECRET_PATTERNS: readonly RegExp[] = [
+  /(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/,
+  /[0-9A-Fa-f]{16,}/,
+  /(?<!\d)1[3-9]\d{9}(?!\d)/,
+  /\b[A-HJ-NPR-Z0-9]{17}\b/i,
+  /[京津冀晋蒙辽吉黑沪苏浙皖闽赣鲁豫鄂湘粤桂琼渝川贵云藏陕甘青宁新][A-Z][A-Z0-9]{4,6}/i,
+];
+
+function isSafeSurveyText(text: string): boolean {
+  return SURVEY_SECRET_PATTERNS.every((pattern) => !pattern.test(text));
+}
+
+function clampSurveyInt(value: unknown, min: number, max: number): number | null {
+  const n = asFiniteNumber(value);
+  if (n === null) return null;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function sanitizeSurveyCode(value: unknown): string | number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (SURVEY_CODE_RE.test(text) && isSafeSurveyText(text)) return text;
+  }
+  return undefined;
+}
+
+/** `ble.ranging` 归一化：只保留契约字段的整数聚合值；缺关键数值则整块丢弃。 */
+export function normalizeRangingSummary(value: unknown): RangingSummary | undefined {
+  if (!isRecord(value)) return undefined;
+  const at = clampSurveyInt(value.at, 0, Number.MAX_SAFE_INTEGER);
+  const n = clampSurveyInt(value.n, 0, SURVEY_COUNTER_MAX);
+  const p50 = clampSurveyInt(value.p50, -9999, 9999);
+  const p90 = clampSurveyInt(value.p90, -9999, 9999);
+  if (at === null || n === null || p50 === null || p90 === null) return undefined;
+  const hist: number[] = [];
+  if (Array.isArray(value.hist)) {
+    for (const item of value.hist.slice(0, 8)) {
+      hist.push(clampSurveyInt(item, 0, SURVEY_COUNTER_MAX) ?? 0);
+    }
+  }
+  while (hist.length < 8) hist.push(0);
+  const trend: -1 | 0 | 1 = value.trend === -1 || value.trend === 1 ? value.trend : 0;
+  return {
+    at,
+    win: clampSurveyInt(value.win, 0, SURVEY_COUNTER_MAX) ?? 0,
+    n,
+    miss: clampSurveyInt(value.miss, 0, SURVEY_COUNTER_MAX) ?? 0,
+    hist,
+    p50,
+    p90,
+    trend,
+    nearHits: clampSurveyInt(value.nearHits, 0, SURVEY_COUNTER_MAX) ?? 0,
+    farHits: clampSurveyInt(value.farHits, 0, SURVEY_COUNTER_MAX) ?? 0,
+  };
+}
+
+/** `ble.v3cloud` 归一化：只留接口名/状态/码值/长度/8hex 哈希/数量/字段形状。 */
+export function normalizeV3CloudKeySurvey(value: unknown): V3CloudKeySurvey | undefined {
+  if (!isRecord(value)) return undefined;
+  const at = clampSurveyInt(value.at, 0, Number.MAX_SAFE_INTEGER);
+  if (at === null) return undefined;
+  const steps: V3CloudKeyStep[] = [];
+  if (Array.isArray(value.steps)) {
+    for (const raw of value.steps.slice(0, 8)) {
+      if (!isRecord(raw)) continue;
+      const api = asString(raw.api)?.trim() ?? '';
+      const status = raw.status;
+      if (!SURVEY_API_RE.test(api) || !isSafeSurveyText(api)) continue;
+      if (typeof status !== 'string' || !SURVEY_STEP_STATUSES.has(status)) continue;
+      const step: V3CloudKeyStep = { api, status: status as V3CloudKeyStep['status'] };
+      const code = sanitizeSurveyCode(raw.code);
+      if (code !== undefined) step.code = code;
+      const keyIdLen = clampSurveyInt(raw.keyIdLen, 0, SURVEY_COUNTER_MAX);
+      if (keyIdLen !== null) step.keyIdLen = keyIdLen;
+      const keyIdHash = asString(raw.keyIdHash)?.trim() ?? '';
+      if (SURVEY_HEX8_RE.test(keyIdHash)) step.keyIdHash = keyIdHash;
+      const count = clampSurveyInt(raw.count, 0, SURVEY_COUNTER_MAX);
+      if (count !== null) step.count = count;
+      const shape = asString(raw.shape)?.trim() ?? '';
+      if (SURVEY_SHAPE_RE.test(shape) && isSafeSurveyText(shape)) step.shape = shape;
+      steps.push(step);
+    }
+  }
+  const out: V3CloudKeySurvey = { at, steps, keyIdHit: value.keyIdHit === true };
+  const authDataCount = clampSurveyInt(value.authDataCount, 0, SURVEY_COUNTER_MAX);
+  if (authDataCount !== null) out.authDataCount = authDataCount;
+  return out;
+}
+
+/** `ble.v3link` 归一化：只留拓扑（UUID + 属性名）/阶段状态/短原因，不含报文与材料。 */
+export function normalizeV3LinkSurvey(value: unknown): V3LinkSurvey | undefined {
+  if (!isRecord(value)) return undefined;
+  const at = clampSurveyInt(value.at, 0, Number.MAX_SAFE_INTEGER);
+  if (at === null) return undefined;
+  const out: V3LinkSurvey = { at, found: value.found === true };
+  const mtu = clampSurveyInt(value.mtu, 0, 65535);
+  if (mtu !== null) out.mtu = mtu;
+  if (value.mtuTooSmall === true) out.mtuTooSmall = true;
+  const cccd = asString(value.cccd)?.trim() ?? '';
+  if (SURVEY_CCCD_RE.test(cccd) && isSafeSurveyText(cccd)) out.cccd = cccd;
+  if (Array.isArray(value.services)) {
+    const services: V3LinkService[] = [];
+    for (const rawSvc of value.services) {
+      if (!isRecord(rawSvc)) continue;
+      const uuid = asString(rawSvc.uuid)?.trim() ?? '';
+      if (!SURVEY_UUID_RE.test(uuid) || !isSafeSurveyText(uuid)) continue;
+      const chars: V3LinkServiceChar[] = [];
+      if (Array.isArray(rawSvc.chars)) {
+        for (const rawChar of rawSvc.chars.slice(0, 6)) {
+          if (!isRecord(rawChar)) continue;
+          const charUuid = asString(rawChar.uuid)?.trim() ?? '';
+          if (!SURVEY_UUID_RE.test(charUuid) || !isSafeSurveyText(charUuid)) continue;
+          const props = Array.isArray(rawChar.props)
+            ? rawChar.props
+                .filter((prop): prop is string => typeof prop === 'string' && SURVEY_PROP_RE.test(prop))
+                .slice(0, 5)
+            : [];
+          chars.push({ uuid: charUuid, props });
+        }
+      }
+      services.push({ uuid, chars });
+    }
+    if (services.length > 0) {
+      // 厂商（非标准 SIG）服务前置再截取，确保 `slice` 不会把真正的 V3 服务挤掉。
+      services.sort(
+        (a, b) => Number(SURVEY_STD_SIG_SVC_RE.test(a.uuid)) - Number(SURVEY_STD_SIG_SVC_RE.test(b.uuid)),
+      );
+      out.services = services.slice(0, 4);
+    }
+  }
+  if (Array.isArray(value.phases)) {
+    const phases: V3LinkPhase[] = [];
+    for (const raw of value.phases.slice(0, 6)) {
+      if (!isRecord(raw)) continue;
+      const stage = raw.stage;
+      if (typeof stage !== 'string' || !SURVEY_PHASE_STAGES.has(stage)) continue;
+      const status = asString(raw.status)?.trim() ?? '';
+      if (!SURVEY_TOKEN_RE.test(status) || !isSafeSurveyText(status)) continue;
+      const phase: V3LinkPhase = { stage: stage as V3LinkPhase['stage'], status };
+      const code = sanitizeSurveyCode(raw.code);
+      if (code !== undefined) phase.code = code;
+      phases.push(phase);
+    }
+    if (phases.length > 0) out.phases = phases;
+  }
+  const fallbackReason = asString(value.fallbackReason)?.trim() ?? '';
+  if (SURVEY_TOKEN_RE.test(fallbackReason) && isSafeSurveyText(fallbackReason)) {
+    out.fallbackReason = fallbackReason;
+  }
+  const elapsedMs = clampSurveyInt(value.elapsedMs, 0, SURVEY_COUNTER_MAX);
+  if (elapsedMs !== null) out.elapsedMs = elapsedMs;
+  return out;
+}
+
 function normalizeBle(value: unknown): HealthSnapshot['ble'] {
   if (!isRecord(value)) return { trace: [] };
   const out: HealthSnapshot['ble'] = {
@@ -266,6 +460,12 @@ function normalizeBle(value: unknown): HealthSnapshot['ble'] {
       at: asFiniteNumber(cap.at) ?? 0,
     };
   }
+  const ranging = normalizeRangingSummary(value.ranging);
+  if (ranging) out.ranging = ranging;
+  const v3cloud = normalizeV3CloudKeySurvey(value.v3cloud);
+  if (v3cloud) out.v3cloud = v3cloud;
+  const v3link = normalizeV3LinkSurvey(value.v3link);
+  if (v3link) out.v3link = v3link;
   return out;
 }
 
@@ -757,7 +957,7 @@ const MATERIAL_PREFIX_PATTERN = new RegExp(
 );
 const EXTRA_SENSITIVE_PATTERN = new RegExp(
   `(?<![\\w-])(?:${EXTRA_SENSITIVE_KEYS.map(escapeRegExp).join('|')})"?\\s*[:=]\\s*` +
-    `(?!${SHAPE_VALUE_SRC}(?:[,;\\s]|$))` +
+    `(?!${SHAPE_VALUE_SRC}(?:[,;\\s)]|$))` +
     `("[^"]*"|'[^']*'|[^\\s,;}"'&]+)`,
   'gi',
 );
@@ -954,6 +1154,145 @@ function renderTraceBlock(
   return out;
 }
 
+/**
+ * 把一段报告行集硬截断到 `maxChars`（含换行）；新增三段自带上限，绝不参与外部 trace 裁剪。
+ * 截断处补 `~` 标记；若整行放不下则不输出该行。
+ */
+function clipReportSection(lines: readonly string[], maxChars: number): string[] {
+  const out: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const need = (out.length > 0 ? 1 : 0) + line.length;
+    if (used + need <= maxChars) {
+      out.push(line);
+      used += need;
+      continue;
+    }
+    const remaining = maxChars - used - (out.length > 0 ? 1 : 0);
+    if (remaining >= 2) out.push(`${line.slice(0, remaining - 1)}~`);
+    break;
+  }
+  return out;
+}
+
+/** `[ranging]`：二代只测距采集摘要（纯数值，无 MAC/VIN/坐标）。 */
+function renderRangingSection(summary: RangingSummary): string[] {
+  const hist = summary.hist.length > 0 ? summary.hist.join('/') : '-';
+  const line =
+    `[ranging] at=${formatClock(summary.at)} win=${summary.win} n=${summary.n}` +
+    ` miss=${summary.miss} hist=${hist} p50=${summary.p50} p90=${summary.p90}` +
+    ` trend=${summary.trend} near=${summary.nearHits} far=${summary.farHits}`;
+  return clipReportSection([line], HEALTH_REPORT_RANGING_MAX_CHARS);
+}
+
+/** `[cloud key]`：三代云端只读凭证探测结果（只出接口名/状态/码值/长度/哈希/数量/形状）。 */
+function renderV3CloudKeySection(survey: V3CloudKeySurvey): string[] {
+  const head = [`[cloud key] at=${formatClock(survey.at)} keyIdHit=${survey.keyIdHit ? 1 : 0}`];
+  if (survey.authDataCount !== undefined) head.push(`auth=${survey.authDataCount}`);
+  const base = head.join(' ');
+  const steps = survey.steps.map((step) => {
+    const extras: string[] = [];
+    if (step.keyIdLen !== undefined) extras.push(`k${step.keyIdLen}`);
+    if (step.keyIdHash) extras.push(`h${step.keyIdHash}`);
+    if (step.count !== undefined) extras.push(`n${step.count}`);
+    if (step.code !== undefined) extras.push(`c=${step.code}`);
+    if (step.shape) extras.push(`s=${step.shape}`);
+    return { name: `${step.api}:${step.status}`, extras };
+  });
+  // 端点名:状态优先（全部保留），再在 150 字符预算内按步补齐码值/长度/哈希/数量/形状。
+  const tokens = steps.map((step) => step.name);
+  const build = (): string => `${base} steps=${tokens.length > 0 ? tokens.join(' ') : '-'}`;
+  for (let i = 0; i < steps.length; i += 1) {
+    for (const extra of steps[i].extras) {
+      const current = tokens[i];
+      const next = current.endsWith(')') ? `${current.slice(0, -1)},${extra})` : `${current}(${extra})`;
+      tokens[i] = next;
+      if (build().length > HEALTH_REPORT_CLOUD_KEY_MAX_CHARS) tokens[i] = current;
+    }
+  }
+  return clipReportSection([build()], HEALTH_REPORT_CLOUD_KEY_MAX_CHARS);
+}
+
+/** `[v3]`：三代实车蓝牙链路摘要（拓扑/阶段状态/回退原因，无报文与材料）。 */
+const SIG_SHORT_UUID_RE = /^0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb$/i;
+function shortSigUuid(uuid: string): string {
+  const match = SIG_SHORT_UUID_RE.exec(uuid);
+  return match ? match[1].toLowerCase() : uuid;
+}
+
+function renderV3LinkSection(survey: V3LinkSurvey): string[] {
+  const head = [`[v3] at=${formatClock(survey.at)} found=${survey.found ? 1 : 0}`];
+  if (survey.mtu !== undefined) head.push(`mtu=${survey.mtu}`);
+  if (survey.mtuTooSmall) head.push('mtuTooSmall=1');
+  if (survey.cccd) head.push(`cccd=${survey.cccd}`);
+  if (survey.elapsedMs !== undefined) head.push(`elapsedMs=${survey.elapsedMs}`);
+  if (survey.fallbackReason) head.push(`fallback=${survey.fallbackReason}`);
+  const lines = [head.join(' ')];
+  if (survey.phases && survey.phases.length > 0) {
+    const phases = survey.phases
+      .map((phase) => `${phase.stage}:${phase.status}${phase.code !== undefined ? `(${phase.code})` : ''}`)
+      .join(' ');
+    lines.push(`  phases=${phases}`);
+  }
+  if (survey.services && survey.services.length > 0) {
+    // 厂商（非标准 SIG）服务优先；标准 16-bit SIG 服务靠后且压成短 UUID。
+    const ordered = [...survey.services].sort(
+      (a, b) => Number(SURVEY_STD_SIG_SVC_RE.test(a.uuid)) - Number(SURVEY_STD_SIG_SVC_RE.test(b.uuid)),
+    );
+    const chars = ordered.reduce((sum, svc) => sum + svc.chars.length, 0);
+    const header = `  topo svc=${ordered.length} chars=${chars}`;
+    const budget = HEALTH_REPORT_V3_MAX_CHARS - lines.join('\n').length - 1;
+    const suffix = (omitted: number): string => (omitted > 0 ? ` (+${omitted})` : '');
+    const lineFor = (parts: string[], omitted: number): string =>
+      `${header}${parts.length > 0 ? ` ${parts.join(' ')}` : ''}${suffix(omitted)}`;
+    const serviceLabel = (svc: V3LinkService): string =>
+      SURVEY_STD_SIG_SVC_RE.test(svc.uuid) ? shortSigUuid(svc.uuid) : svc.uuid;
+    // 服务内带 INDICATE 的特征优先，确保关键属性（U4）不被后面其他特征吃掉预算。
+    const charTokens = (svc: V3LinkService): string[] =>
+      [...svc.chars]
+        .sort((a, b) => Number(b.props.includes('INDICATE')) - Number(a.props.includes('INDICATE')))
+        .map((char) => `${char.uuid}:${char.props.join('+') || '-'}`);
+
+    const parts: string[] = [];
+    let consumed = 0;
+    for (let i = 0; i < ordered.length; i += 1) {
+      const svc = ordered[i];
+      const label = serviceLabel(svc);
+      const charList = charTokens(svc);
+      const trailing = ordered.length - (i + 1);
+      const full = `${label}[${charList.join(';')}]`;
+      if (lineFor([...parts, full], trailing).length <= budget) {
+        parts.push(full);
+        consumed = i + 1;
+        continue;
+      }
+      // 整服务放不下：按特征逐个塞，优先保留厂商特征 UUID + props（含 INDICATE）。
+      const kept: string[] = [];
+      for (const charToken of charList) {
+        const partial = `${label}[${[...kept, charToken].join(';')}]`;
+        if (lineFor([...parts, partial], trailing).length <= budget) kept.push(charToken);
+        else break;
+      }
+      if (kept.length > 0) {
+        const extra = charList.length - kept.length;
+        parts.push(`${label}[${kept.join(';')}${extra > 0 ? `;+${extra}` : ''}]`);
+        consumed = i + 1;
+        continue;
+      }
+      // 连一个特征都放不下，退回仅服务名（若仍有空间）。
+      const compact = `${label}[chars=${svc.chars.length}]`;
+      if (lineFor([...parts, compact], trailing).length <= budget) {
+        parts.push(compact);
+        consumed = i + 1;
+        continue;
+      }
+      break;
+    }
+    if (parts.length > 0) lines.push(lineFor(parts, ordered.length - consumed));
+  }
+  return clipReportSection(lines, HEALTH_REPORT_V3_MAX_CHARS);
+}
+
 function buildReport(
   input: HealthReportInput,
   snap: HealthSnapshot,
@@ -984,6 +1323,11 @@ function buildReport(
   lines.push('[ble]');
   if (snap.ble.cap) lines.push(renderBleCap(snap.ble.cap));
   if (snap.cloud.keyMeta) lines.push(renderKeyMeta(snap.cloud.keyMeta));
+  // 多车型适配实验室三段：各自内置硬上限，排在 trace 前，绝不挤压固定云控事实。
+  // 未触发（字段缺失）时不输出该段——绝不写死「未接入」。
+  if (snap.ble.ranging) lines.push(...renderRangingSection(snap.ble.ranging));
+  if (snap.ble.v3cloud) lines.push(...renderV3CloudKeySection(snap.ble.v3cloud));
+  if (snap.ble.v3link) lines.push(...renderV3LinkSection(snap.ble.v3link));
   const bleTraceTotal = snap.ble.trace.length;
   if (bleTraceTotal > 0) {
     lines.push(...renderTraceBlock('trace', snap.ble.trace, bleLimit, bleTraceTotal));

@@ -16,13 +16,16 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const APP = join(ROOT, 'apps/mobile/App.tsx');
 const SEAMS = join(ROOT, 'apps/mobile/src/core/debug-seams.ts');
 
-test('暴露 8 款预设车型代号（顺序固定）', () => {
-  assert.deepEqual([...DEBUG_VEHICLE_PRESETS], ['DF', 'FA', 'EA', 'FC', 'FJ', 'HE', 'DM', 'GB']);
+test('暴露 11 款预设车型代号（顺序固定；含 Issue #22 新增 EF/HA/ED）', () => {
+  assert.deepEqual(
+    [...DEBUG_VEHICLE_PRESETS],
+    ['DF', 'FA', 'EA', 'FC', 'FJ', 'HE', 'DM', 'GB', 'EF', 'HA', 'ED'],
+  );
 });
 
 test('预设注释与 Spec §3 对齐：8 个代号 = 7 款车型（P7+ 占 FC/FJ 两个代号）', () => {
   const source = readFileSync(SEAMS, 'utf8');
-  for (const needle of ['P5=DF', 'G6=FA', 'G9=EA', 'P7+=FC·FJ', 'X9=HE', 'M03 老款=DM', 'G9L=GB']) {
+  for (const needle of ['P5=DF', 'G6=FA', 'G9=EA', 'P7+=FC·FJ', 'X9=HE', 'M03 老款=DM', 'G9L=GB', 'P7i=EF', '老款 X9=HA', '老款 P7=ED']) {
     assert.ok(source.includes(needle), `debug-seams.ts 注释缺 ${needle}`);
   }
   assert.ok(source.includes('7 款预设车型'), '注释未说明与 Spec 7 款车型的对应关系');
@@ -115,11 +118,21 @@ test('P1-3 App 接线：debugFunctionPreset 注入 capabilityVehicle，caps/trun
   // 预设函数真的被 App 引用（不再是零调用点的死函数）。
   assert.match(app, /import \{ DEBUG_VEHICLE_PRESETS, debugFunctionPreset \} from '\.\/src\/core\/debug-seams';/);
   assert.match(app, /const debugFunction = typeOverride \? debugFunctionPreset\(typeOverride\) : null;/);
+  // P1-1（R6）：capabilityVehicle 在唯一入口用 toKeyTypeCode 把车型代号归一一次，
+  // 并在覆盖生效时注入 debugFunctionPreset 的 function 预设。
   assert.match(
     app,
-    /const capabilityVehicle =[\s\S]{0,160}?vehicleTypeCode: typeOverride, function: debugFunction[\s\S]{0,40}?: vehicle;/,
-    'capabilityVehicle 未注入 debugFunctionPreset 的 function 预设',
+    /const capabilityVehicle = vehicle[\s\S]{0,60}?vehicleTypeCode: toKeyTypeCode\(typeOverride \?\? vehicle\.vehicleTypeCode\)[\s\S]{0,160}?function: debugFunction[\s\S]{0,80}?: vehicle;/,
+    'capabilityVehicle 未在唯一入口用 toKeyTypeCode 归一并注入 debugFunction 预设',
   );
+  // 归一函数从 vehicle-capability 真源导入，不是本地临时实现。
+  assert.match(
+    app,
+    /import \{[^}]*toKeyTypeCode[^}]*\} from '@xpeng\/protocol\/src\/vehicle-capability';/,
+    'App 未从 vehicle-capability 导入 toKeyTypeCode',
+  );
+  // 原值保留用于展示：SettingsScreen 仍收到真实 vehicle（信息行读 vehicle.vehicleTypeCode）。
+  assert.match(app, /<SettingsScreen[\s\S]{0,120}?vehicle=\{vehicle\}/, 'SettingsScreen 未保留真实 vehicle 供信息行展示');
   // caps / trunkSupported 的派生统一走 capabilityVehicle（不再用真实 vehicle.function）。
   assert.match(
     app,

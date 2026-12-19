@@ -19,7 +19,7 @@ import {
   publishWidgetSnapshot,
   consumeWidgetPendingConfirm,
 } from './src/core/widget-bridge';
-import { bleLink, effectiveBleEnabled, setBleKeyEnabled, type BleV2UiState } from './src/core/ble';
+import { bleLink, effectiveBleEnabled, setBleKeyEnabled, setRangingCollectorEnabled, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater, REPO, type UpdateState } from './src/core/update';
@@ -55,6 +55,13 @@ import {
 } from './src/core/remote-capabilities';
 import { DEBUG_VEHICLE_PRESETS, debugFunctionPreset } from './src/core/debug-seams';
 import {
+  DEBUG_ACTIVE_VIN_KEY,
+  DEBUG_ACTIVE_VIN_PRESETS,
+  DEBUG_DIRTY_SAMPLE_LINES,
+} from './src/core/debug-seams';
+import { expRangingKey, expV3Key, parseExpEnabled } from './src/core/storage-keys';
+import { resetV3Materials, runV3ReadOnlyCollection } from './src/core/ble-v3-runtime';
+import {
   loadProximityPrefs,
   migrateLegacyProximityPrefs,
   saveProximityPref,
@@ -74,7 +81,7 @@ import {
   setActiveVehicle,
   type HealthHintState,
 } from './src/core/health-snapshot-store';
-import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported, experimentalRangingVisible, experimentalV3Visible, toKeyTypeCode } from '@xpeng/protocol/src/vehicle-capability';
 import {
   switchVehicleLogLine,
   vehicleListLogLine,
@@ -265,6 +272,12 @@ function Shell() {
   // 「本车蓝牙数字钥匙」总开关的当前车生效值（由 effectiveBleEnabled 决定，切车时刷新）。
   // null = 尚未读到（冷启动占位），避免初值 false 把「未知」误渲染成「已关闭」短闪。
   const [bleKeyEnabled, setBleKeyEnabledState] = useState<boolean | null>(null);
+  /** 03.6 多车型适配实验室：当前车（或 debug 活跃 VIN 覆盖）的二代只测距开关值，默认关。 */
+  const [expRangingEnabled, setExpRangingEnabled] = useState(false);
+  /** 03.6 多车型适配实验室：当前车（或 debug 活跃 VIN 覆盖）的三代蓝牙实验开关值，默认关。 */
+  const [expV3Enabled, setExpV3Enabled] = useState(false);
+  /** 调试接缝：活跃 VIN 覆盖（仅 `__DEV__` 与 `debugSeams` 同时为真时生效，验证多车独立记忆）。 */
+  const [debugActiveVin, setDebugActiveVin] = useState('');
   const [verboseLog, setVerboseLog] = useState(false);
   // subscribeStatus 的回调建在只依赖登录账号 uid 的 effect 里，闭包里读 state 会永远
   // 停在初始值 false（实测 11-24 全天 0 条 vehicle-state 就是这个原因，虽然后来
@@ -338,11 +351,16 @@ function Shell() {
       : null;
   /** 覆盖生效时按代号注入 function 位预设（P1-3），让非 P5 的「理论兼容」UI 也能演示。 */
   const debugFunction = typeOverride ? debugFunctionPreset(typeOverride) : null;
-  // 仅当 typeOverride 非空时把车型代号与 function 位换成模拟预设；真实下发仍用真实 vehicle。
-  const capabilityVehicle =
-    vehicle && typeOverride && debugFunction
-      ? { ...vehicle, vehicleTypeCode: typeOverride, function: debugFunction }
-      : vehicle;
+  // R6：能力判定的唯一入口在这里把车型代号归一一次（carTypeCode → BLE 配置键），
+  // 使设置页 03.5 三态与 03.6 实验门禁完全同源。`vehicle.vehicleTypeCode` 原值只留给
+  // 信息行展示，不参与能力判定；调试接缝覆盖时以 typeOverride 作为归一输入。
+  const capabilityVehicle = vehicle
+    ? {
+        ...vehicle,
+        vehicleTypeCode: toKeyTypeCode(typeOverride ?? vehicle.vehicleTypeCode),
+        ...(typeOverride && debugFunction ? { function: debugFunction } : {}),
+      }
+    : vehicle;
   // 云端专属车控能力（按能力表动态渲染）：判据与 Settings 同源，仅用于 UI 过滤。
   const caps = resolveCloudCapabilities({
     vehicleTypeCode: capabilityVehicle?.vehicleTypeCode ?? '',
@@ -350,6 +368,13 @@ function Shell() {
   });
   const trunkSupported =
     bleTrunkSupported(capabilityVehicle?.vehicleTypeCode ?? '') || caps.mqttTrunk;
+  /** 调试接缝的活跃 VIN 覆盖（仅 `__DEV__` 与 `debugSeams` 同时为真且命中预设时生效）。 */
+  const debugActiveVinValid =
+    debugSeamsOn && DEBUG_ACTIVE_VIN_PRESETS.some((preset) => preset.vin === debugActiveVin)
+      ? debugActiveVin
+      : '';
+  /** 03.6 实验开关读写与采集使用的 VIN：调试覆盖优先，否则真实当前车。 */
+  const expTargetVin = debugActiveVinValid || (vehicle?.vin ?? '');
   /**
    * 站位对照采样的当前状态（临时取证用，非功能路径）。
    *
@@ -426,6 +451,30 @@ function Shell() {
   }, []);
 
   useEffect(() => subscribeWatchGatewayConnection(setWatchGatewayConnection), []);
+
+  // 03.6 多车型适配实验室：切车或切换 debug 活跃 VIN 时按新 vin 读回两个开关桶值（默认关）。
+  useEffect(() => {
+    const vin = expTargetVin;
+    if (!vin) {
+      setExpRangingEnabled(false);
+      setExpV3Enabled(false);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([
+      native.storageGet(expRangingKey(vin)).catch(() => null),
+      native.storageGet(expV3Key(vin)).catch(() => null),
+    ])
+      .then(([rangingRaw, v3Raw]) => {
+        if (cancelled) return;
+        setExpRangingEnabled(parseExpEnabled(rangingRaw));
+        setExpV3Enabled(parseExpEnabled(v3Raw));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [expTargetVin]);
 
   const toggleWatchGateway = useCallback(async (enabled: boolean): Promise<void> => {
     if (enabled) {
@@ -504,6 +553,10 @@ function Shell() {
     // 模拟车型覆盖值：冷启动读一次；是否真的生效由派生处的 __DEV__/debugSeams 门决定。
     native.storageGet(StorageKey.debugVehicleTypeOverride)
       .then((saved) => setDebugVehicleType(saved ?? ''))
+      .catch(() => {});
+    // 活跃 VIN 覆盖值：冷启动读一次；未命中预设时派生处当作无覆盖。
+    native.storageGet(DEBUG_ACTIVE_VIN_KEY)
+      .then((saved) => setDebugActiveVin(saved ?? ''))
       .catch(() => {});
     return bleLink.subscribe((state) => {
       setBluetoothPhase(state.phase);
@@ -703,6 +756,7 @@ function Shell() {
       setVehiclePickerVisible(false);
       setStatus(demo.getStatus());
       setActiveVehicle(next.vin);
+      if (previousVin && previousVin !== next.vin) resetV3Materials('vehicle_change');
       setLink('online');
       setLatency(42);
       return;
@@ -736,6 +790,7 @@ function Shell() {
     // 体检快照：切车即把后续诊断行（cap/cloudcap/状态刷新/车控）归到新车的哈希桶；
     // unsupported 车型异步补一次云端钥匙元数据概况（只读白名单、节流、静默不阻断）。
     setActiveVehicle(next.vin);
+    if (previousVin && previousVin !== next.vin) resetV3Materials('vehicle_change');
     if (bleTier(next.vehicleTypeCode) === 'unsupported') {
       void probeUnsupportedKeyMeta(next.vin, next.vehicleTypeCode, (p, b) => sessionStore.call(p, b)).catch(
         () => {},
@@ -891,6 +946,7 @@ function Shell() {
       // 登出/登录失效（C2）：清空体检快照桶与索引，不残留上一个账号的采集数据。
       if (prevSessionKind === 'active') {
         setActiveVehicle(null);
+        resetV3Materials('vehicle_change');
         setLastReportPreview(null);
         void clearHealthSnapshots().catch(() => {});
       }
@@ -1173,6 +1229,46 @@ function Shell() {
   };
 
   /**
+   * 03.6 二代只测距采集开关：按车落盘并即时生效。
+   * 只调 `setRangingCollectorEnabled`（纯广播扫描，零发令），不碰任何车控链路。
+   */
+  const changeExpRanging = (on: boolean): void => {
+    const vin = expTargetVin;
+    if (!vin) return;
+    setExpRangingEnabled(on);
+    void native.storageSet(expRangingKey(vin), on ? '1' : '0').catch(() => {});
+    // P1-3：Demo/模拟车型覆盖/active-vin 调试态下只落盘 + 更新 UI，绝不改动真实车辆的采集器。
+    if (demo?.isDemoActive() || session.kind !== 'active' || typeOverride || debugActiveVinValid) {
+      return;
+    }
+    void setRangingCollectorEnabled(vin, on).catch(() => {});
+  };
+
+  /**
+   * 03.6 三代蓝牙实验开关：按车落盘并即时生效。
+   * ON 且当前车为三代 → 后台无感只读采集（凭证 + 拓扑）；OFF → 立即擦除内存材料回纯云端。
+   */
+  const changeExpV3 = (on: boolean): void => {
+    const vin = expTargetVin;
+    if (!vin) return;
+    setExpV3Enabled(on);
+    void native.storageSet(expV3Key(vin), on ? '1' : '0').catch(() => {});
+    if (!on) {
+      resetV3Materials('switch_off');
+      return;
+    }
+    // P1-3：仅真实登录态、且不在 Demo/模拟车型覆盖/active-vin 调试态时才发真实 HTTP+BLE；
+    // 其余情况只落盘 + 更新 UI 状态，供 debug-exp-state 回显（零网络、零副作用）。
+    if (demo?.isDemoActive() || session.kind !== 'active' || typeOverride || debugActiveVinValid) {
+      return;
+    }
+    const code = capabilityVehicle?.vehicleTypeCode ?? vehicle?.vehicleTypeCode ?? '';
+    if (experimentalV3Visible(code)) {
+      void runV3ReadOnlyCollection({ vin, typeCode: code }).catch(() => {});
+    }
+  };
+
+  /**
    * 详细日志开关。落盘到 StorageKey.proximityVerboseLog，重启后保持。
    * 打开后每轮 RSSI 与状态切换都会写进日志文件（外部私有目录，adb pull 可取）。
    */
@@ -1391,6 +1487,27 @@ function Shell() {
     if (report) setLastReportPreview(report);
   }, [capabilityVehicle?.vehicleTypeCode, debugSeamsOn, refreshHealthHint, updater.version]);
 
+  /**
+   * 调试接缝（仅 `__DEV__` 与 `debugSeams` 同时为真）：注入脏样本（假 VIN/MAC/手机号/车牌/eyJ/V3 裸 hex）
+   * 进 ble trace 后重建报告预览，供 UX 审计证明擦除器对脏输入 0 命中。
+   */
+  const debugHealthDirtySample = useCallback(async (): Promise<void> => {
+    if (!debugSeamsOn) return;
+    const v = vehicleRef.current;
+    if (!v) return;
+    for (const line of DEBUG_DIRTY_SAMPLE_LINES) diagLog(line);
+    await refreshHealthHint();
+    const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
+    const report = await buildHealthReport({
+      vin: v.vin,
+      typeCode: code,
+      modelName: vehicleModelLabel(v) || '—',
+      appVersion: updater.version?.versionName ?? '—',
+      appVersionCode: updater.version?.versionCode,
+    }).catch(() => '');
+    if (report) setLastReportPreview(report);
+  }, [capabilityVehicle?.vehicleTypeCode, debugSeamsOn, refreshHealthHint, updater.version]);
+
   const shareDiagnostics = useCallback(async (): Promise<void> => {
     if (logBusy) return;
     setLogBusy(true);
@@ -1428,6 +1545,7 @@ function Shell() {
       await clearLog();
       // C2：清空日志同时清空体检快照桶与索引，提示回到空态。
       await clearHealthSnapshots().catch(() => {});
+      resetV3Materials('clear_logs');
       setLastReportPreview(null);
       setNotice('日志已清空');
     } catch (e) {
@@ -1563,6 +1681,17 @@ function Shell() {
     }
   }, [debugSeamsOn, refreshHealthHint]);
 
+  /** 调试接缝：切换活跃 VIN 覆盖（仅预设值有效，空串=回真实车辆）。 */
+  const changeDebugActiveVin = useCallback((vin: string): void => {
+    const next = DEBUG_ACTIVE_VIN_PRESETS.some((preset) => preset.vin === vin) ? vin : '';
+    setDebugActiveVin(next);
+    if (next) {
+      native.storageSet(DEBUG_ACTIVE_VIN_KEY, next).catch(() => {});
+    } else {
+      native.storageRemove(DEBUG_ACTIVE_VIN_KEY).catch(() => {});
+    }
+  }, []);
+
   const debugRemoteStart = useCallback(
     (kind: DebugInjectKind) => {
       applyRemoteStartEffect(remoteStartStore.debugInject(kind));
@@ -1606,6 +1735,9 @@ function Shell() {
   }, [debugUpdate, updater]);
 
   const themed = themeVars(scheme);
+  const debugExpState = debugSeamsOn
+    ? `rangingVisible=${experimentalRangingVisible(capabilityVehicle?.vehicleTypeCode ?? '') ? 'true' : 'false'} v3Visible=${experimentalV3Visible(capabilityVehicle?.vehicleTypeCode ?? '') ? 'true' : 'false'} ranging=${expRangingEnabled ? '1' : '0'} v3=${expV3Enabled ? '1' : '0'} vinHash=${redactor.hash(expTargetVin)}`
+    : null;
   const effectiveChangelogWindow = debugUpdate ? debugUpdate.window : changelogWindow;
   const effectiveChangelogPhase: ChangelogPhase = debugUpdate
     ? debugUpdate.phase
@@ -1757,6 +1889,10 @@ function Shell() {
             onProximityChange={toggleProximity}
             bleKeyEnabled={bleKeyEnabled}
             onBleKeyChange={changeBleKey}
+            expRangingEnabled={expRangingEnabled}
+            onExpRangingChange={changeExpRanging}
+            expV3Enabled={expV3Enabled}
+            onExpV3Change={changeExpV3}
             thresholds={thresholds}
 
             bluetoothReady={materialsReady}
@@ -1782,6 +1918,10 @@ function Shell() {
             onOpenCommunity={openCommunityPost}
             lastReportPreview={debugSeamsOn ? lastReportPreview : null}
             onDebugHealthTrace={debugSeamsOn ? debugHealthTrace : undefined}
+            onDebugHealthDirtySample={debugSeamsOn ? debugHealthDirtySample : undefined}
+            debugExpState={debugExpState}
+            debugActiveVin={debugActiveVinValid}
+            onDebugActiveVinChange={changeDebugActiveVin}
             debugSeams={debugSeams}
             onToggleDebugSeams={toggleDebugSeams}
             debugVehicleType={debugVehicleType}

@@ -34,12 +34,18 @@ const FORBIDDEN_PATH_TOKENS = [
 /**
  * 按 `(file, token)` 精确豁免既有合法引用：
  * - `ble.ts`：既有失败原因分类正则里的 `getXpKeyAuthData|getVerifyCode`（错误分类，非请求）；
- * - `remote-start-service.ts`：远程启动既有授权帧通道（不在本次改动范围）。
+ * - `remote-start-service.ts`：远程启动既有授权帧通道（不在本次改动范围）；
+ * - `ble-v3-transport-types.ts`：Issue #22 R2 唯一允许的只读材料端点 `getAuthData` 的接口声明
+ *   （仅类型签名，不是调用；createKey/deleteKey/shareKey/activate/create/getEmergencyAuthData 仍禁）；
+ * - `ble-v3-material-service.ts`：WP-B 只读材料服务唯一允许的 `getAuthData` 路径字面量与调用
+ *   （只读白名单见 `V3_READONLY_PATHS`；其余写/删/分享/激活/应急接口仍禁）。
  */
 const PRE_EXISTING_ALLOWLIST = new Set([
   'ble.ts:getXpKeyAuthData',
   'ble.ts:getVerifyCode',
   'remote-start-service.ts:getXpKeyAuthData',
+  'ble-v3-transport-types.ts:getAuthData',
+  'ble-v3-material-service.ts:getAuthData',
 ]);
 
 test('App 接线：采集初始化/切车/后台刷新/清空/登出/复制/分享/外链/调试接缝', () => {

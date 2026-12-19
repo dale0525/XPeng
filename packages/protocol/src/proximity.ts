@@ -1,3 +1,5 @@
+import type { RangingSummary } from './health-ranging-types.ts';
+
 /**
  * 靠近解闭锁的判距状态机（纯逻辑，不碰蓝牙/网络，便于单测）。
  *
@@ -515,6 +517,85 @@ export function decideLockGate(input: { moving: boolean | null; ageMs?: number }
   // 刻意不传驾驶位状态：坐在车里也可能需要闭锁（例如人在车内等人、手动落锁），
   // 而"人在驾驶位就不锁车"没有对应的真实需求。
   return decideUnlockGate(input);
+}
+
+/**
+ * 采集模式下是否允许派发解闭锁动作（纯逻辑门禁）。
+ *
+ * 「二代只测距采集」恒不派发任何自动解闭锁动作；这是零发令隔离的第二重门禁，
+ * 与 `executeV2` 入口守卫互为纵深防御，且不依赖 RN 即可在 Node 单测断言。
+ */
+export function shouldDispatchProximityAction(input: { collectorOnly: boolean }): boolean {
+  return !input.collectorOnly;
+}
+
+/** 测距摘要直方图桶界（8 桶）：桶 i 覆盖 `[edge_i, edge_{i+1})`，末桶 >= -40，低于 -100 归首桶。 */
+export const RANGING_HIST_EDGES: readonly number[] = [-100, -90, -80, -75, -70, -60, -50, -40];
+/** 趋势统计窗口：只看最近 N 个有效样本。 */
+export const RANGING_TREND_WINDOW = 6;
+/** 趋势判定死区（dB）：前后半窗均值差在 ±3 dB 内视为持平。 */
+export const RANGING_TREND_DEADBAND_DB = 3;
+/** 无有效样本时 p50/p90 的占位值（整数 dBm）。 */
+export const RANGING_EMPTY_PERCENTILE = -127;
+
+function rangingHistIndex(rssi: number): number {
+  if (rssi < RANGING_HIST_EDGES[0]) return 0;
+  for (let i = 0; i < RANGING_HIST_EDGES.length - 1; i += 1) {
+    if (rssi < RANGING_HIST_EDGES[i + 1]) return i;
+  }
+  return RANGING_HIST_EDGES.length - 1;
+}
+
+function rangingPercentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return RANGING_EMPTY_PERCENTILE;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
+  return Math.round(sorted[idx]);
+}
+
+/**
+ * 把一轮轮广播 RSSI（null=整轮漏扫）聚合为紧凑 `RangingSummary`。
+ *
+ * 纯函数、纯聚合数值：不接收也不产出 MAC/VIN/坐标/单条样本时间戳。
+ * 分位用最近秩（升序排序后取 `ceil(p*n)-1`）；trend 取最近 6 个有效样本前后半窗均值差。
+ */
+export function summarizeRangingRounds(input: {
+  rounds: ReadonlyArray<number | null>;
+  at?: number;
+  nearRssi?: number;
+}): RangingSummary {
+  const rounds = input.rounds;
+  const valid: number[] = [];
+  for (const r of rounds) {
+    if (typeof r === 'number' && Number.isFinite(r)) valid.push(r);
+  }
+  const hist = new Array<number>(RANGING_HIST_EDGES.length).fill(0);
+  for (const r of valid) hist[rangingHistIndex(r)] += 1;
+  const sorted = [...valid].sort((a, b) => a - b);
+  const nearRssi = input.nearRssi ?? DEFAULT_PROXIMITY_CONFIG.nearRssi;
+  const nearHits = valid.reduce((acc, r) => acc + (r >= nearRssi ? 1 : 0), 0);
+  const recent = valid.slice(-RANGING_TREND_WINDOW);
+  let trend: -1 | 0 | 1 = 0;
+  if (recent.length >= 2) {
+    const mid = Math.floor(recent.length / 2);
+    const earlier = recent.slice(0, mid);
+    const later = recent.slice(mid);
+    const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    const delta = avg(later) - avg(earlier);
+    if (delta >= RANGING_TREND_DEADBAND_DB) trend = 1;
+    else if (delta <= -RANGING_TREND_DEADBAND_DB) trend = -1;
+  }
+  return {
+    at: input.at ?? Date.now(),
+    win: rounds.length,
+    n: valid.length,
+    miss: rounds.length - valid.length,
+    hist,
+    p50: rangingPercentile(sorted, 0.5),
+    p90: rangingPercentile(sorted, 0.9),
+    trend,
+    nearHits,
+    farHits: valid.length - nearHits,
+  };
 }
 
 

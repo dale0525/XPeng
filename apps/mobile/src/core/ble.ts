@@ -6,9 +6,9 @@ import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag } from '@xpeng/protocol/src/ble-v2-context';
-import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported, experimentalRangingVisible } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
+import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, shouldDispatchProximityAction, summarizeRangingRounds, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import {
   DEFAULT_SUPPRESSION, decideLinkUnderSuppression, suppressReason, suppressionPlan, type GeoPoint, type ProximitySuppression,
@@ -18,8 +18,8 @@ import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } 
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
-import { bleKeyEnabledKey } from './storage-keys';
-import { captureNativeBleTrace } from './health-snapshot-store';
+import { bleKeyEnabledKey, expRangingKey, parseExpEnabled } from './storage-keys';
+import { captureNativeBleTrace, recordRangingSummary } from './health-snapshot-store';
 
 // W3 会从本模块直接调用这两个签名锁定的导出；effectiveBleEnabled 的单一裁决在协议层，
 // 这里原样转出，保证 App/组件/路由拿到的是同一个门。
@@ -242,7 +242,7 @@ const link = new BleLink(transport, authMaterialFor, {
     } else if (state.kind === 'idle') {
       // 后台只扫描时连接本来就不该存在（release 必然报 idle），此时服务是扫描的载体，
       // 停了它后台判距立刻失效、进程也会被当普通后台进程回收。只有开关也关着才停服务。
-      if (!proximityEnabled) void bridge.stopKeepAlive();
+      if (!scanFeatureActive()) void bridge.stopKeepAlive();
       else syncKeepAlive();
     }
     // 链路掉线：停掉连接态 RSSI 探针，并退回扫描态。
@@ -265,7 +265,7 @@ const link = new BleLink(transport, authMaterialFor, {
       void bridge.logProximity(`link dropped (state=${state.kind}), falling back to scan`);
       linkFeedMac = null;
       void bridge.stopLinkRssiProbe().catch(() => {});
-      if (proximityEnabled && !scanRunning && proximityMac) {
+      if (scanFeatureActive() && !scanRunning && proximityMac) {
         void startScanUnlessSuppressed().catch(() => {});
       }
       // 退回扫描态必须把常驻链路真正放掉。
@@ -275,7 +275,7 @@ const link = new BleLink(transport, authMaterialFor, {
       // 这个僵尸状态持续 8 小时 40 分、空转 2356 次建连超时，最后退避重连抢在扫描
       // 之前连上，判距反而失明（见 onLinkEstablished 的注释）。
       // 释放是安全的：hold() 会在下一次需要时重新建立。
-      if (proximityEnabled) {
+      if (scanFeatureActive()) {
         disconnectHandled = true;
         void link.release().catch(() => {});
         void bridge.logProximity('released held link, staying on scan');
@@ -390,7 +390,7 @@ function vehicleChainStale(vehicleGen: number, accountGen: number): boolean {
 /** 扫描链路的过期判定：除代次外还要求目标仍是当前这辆车、开关还开着。 */
 function scanChainStale(vehicleGen: number, accountGen: number, mac: string): boolean {
   if (vehicleChainStale(vehicleGen, accountGen)) return true;
-  return !proximityEnabled || proximityMac !== mac.toUpperCase();
+  return !scanFeatureActive() || proximityMac !== mac.toUpperCase();
 }
 let operationActive = false;
 let operationAbort: AbortController | undefined;
@@ -416,6 +416,7 @@ function activeAccount(): string | number {
 }
 
 async function execute(options: BleCommandOptions) {
+  if (rangingCollectorOnly) throw new Error('ranging-collector: no command');
   if (operationActive) throw new Error('BLE operation already running');
   operationActive = true;
   try {
@@ -460,6 +461,8 @@ async function disableBleRuntime(): Promise<void> {
   holdTarget = undefined;
   setContextState({ kind: 'idle' });
   operationAbort?.abort(new Error('BLE key disabled'));
+  // 只测距采集也是 BLE 运行态：总开关关闭时同步停采并 flush。
+  clearRangingCollectorState();
   // 先停近场运行态：停扫描、取消运行态开关（不动持久值）。
   await setProximityEnabled(false).catch(() => {});
   proximityEnabled = false;
@@ -500,6 +503,7 @@ function bleFallbackReason(error: unknown): 'outOfRange' | 'connectTimeout' | 'h
 }
 
 async function executeV2(options: BleV2CommandOptions) {
+  if (rangingCollectorOnly) throw new Error('ranging-collector: no command');
   const account = activeAccount();
   if (operationActive) throw new Error('BLE operation already running');
   validateV2Command(options.commandCode, options.messageId);
@@ -569,6 +573,7 @@ async function executeV2(options: BleV2CommandOptions) {
  * 会让 UI 报「蓝牙钥匙准备失败」，并把已经取到手的物料判成不可用。
  */
 async function holdLink(mac: string): Promise<void> {
+  if (rangingCollectorOnly) return;
   const vehicleGen = vehicleGeneration;
   const accountGen = accountGeneration;
   // 每次新的持有尝试都要重新武装掉线处理。上一次断链可能已把 disconnectHandled
@@ -625,7 +630,7 @@ async function releaseHoldIfOwner(mac: string): Promise<void> {
 async function rollbackStaleScan(mac: string): Promise<void> {
   // 先判接管者：已有别的车接管扫描时**什么都不能动**。若先置 scanRunning=false
   // 再返回，等于把新车刚置上的 scanRunning 抹掉，新车扫描看似在跑其实已失效。
-  const superseded = proximityEnabled && proximityMac !== undefined && proximityMac !== mac.toUpperCase();
+  const superseded = scanFeatureActive() && proximityMac !== undefined && proximityMac !== mac.toUpperCase();
   if (superseded) return;
   scanRunning = false;
   await bridge.stopProximityScan('vehicle switched').catch(() => {});
@@ -686,6 +691,10 @@ async function prepareV2(vin: string) {
     if (proximityEnabled && !vehicleChainStale(vehicleGen, generation)) {
       await setProximityEnabled(true, vin);
     }
+    // 只测距采集同理：物料未就绪时先记着开关，这里补起纯广播扫描。
+    if (rangingCollectorEnabled && !vehicleChainStale(vehicleGen, generation)) {
+      await setRangingCollectorEnabled(vin, true);
+    }
     if (vehicleChainStale(vehicleGen, generation)) {
       throw new Error('BLE V2 vehicle switched during preparation');
     }
@@ -720,6 +729,9 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   currentVehicleTypeCode = vehicle?.vehicleTypeCode ?? null;
   // 总开关：切车即读回该车存储里的原始值（缺省/读失败=开），同步进协议层单一门。
   setBleKeyEnabledFlag(await readBleKeyFlag(vehicle?.vin ?? null));
+  const rangingStored = vehicle
+    ? parseExpEnabled(await native.storageGet(expRangingKey(vehicle.vin)).catch(() => null))
+    : false;
   const code = vehicle?.vehicleTypeCode ?? '';
   const tier = bleTier(code);
   // 明细诊断日志：5 款 theoretical 车型默认开，DF 沿用既有 verbose，unsupported 关。
@@ -758,6 +770,8 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   // 还是旧车」的状态，于是按掉线恢复逻辑**把旧车的扫描重新拉起来**——刚切到新车，
   // 旧车还在后台扫，判距就可能用旧车的 MAC 去解新车的锁意图。所以先清状态，后释放。
   proximityEnabled = false;
+  // 只测距采集：切车按新 vin 重置（旧车摘要先 flush，聚合器清零，停扫在下方统一做）。
+  clearRangingCollectorState();
   // 作废旧动作轮次并放醒重试等待：切车后旧链的任何迟到失败都不能写进新车。
   proximityRun += 1;
   proximityBusy = false;
@@ -799,6 +813,10 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   // 绝不把上一辆车的蓝牙留着去控新车（云端照旧可用）。
   if (!vehicle || !effectiveBleEnabled(vehicle)) {
     diagLog('ble switched to non-ble-v2 or ble-disabled vehicle, bluetooth disabled');
+  }
+  // 多车独立记忆：新车若存有已开启的只测距采集开关且车型可见，切车后直接恢复采集。
+  if (vehicle && rangingStored && experimentalRangingVisible(code)) {
+    await setRangingCollectorEnabled(vehicle.vin, true);
   }
 }
 
@@ -856,6 +874,7 @@ async function vehicleInBleRange(mac: string): Promise<boolean> {
  * 车就在旁边，没必要多扫一轮。
  */
 async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true) {
+  if (rangingCollectorOnly) throw new Error('ranging-collector: no command');
   const startedAt = Date.now();
   const context = contexts.get(activeAccount(), vin);
   if (!context) throw new Error('BLE V2 vehicle context is not prepared');
@@ -911,6 +930,20 @@ let calibration: ProximityCalibration | null = null;
  */
 let suppression: ProximitySuppression = DEFAULT_SUPPRESSION;
 let proximityEnabled = false;
+/**
+ * 二代「只测距采集」实验模式运行态：与 proximityEnabled 相互独立。
+ *
+ * 采集模式只复用纯广播扫描链（startProximityScan/decideScanAction/抑制），
+ * 永不进连接态、永不发令；所有发令入口与连接入口都以 rangingCollectorOnly 短路。
+ */
+let rangingCollectorEnabled = false;
+let rangingCollectorOnly = false;
+let rangingCollectorVin: string | undefined;
+let rangingRounds: Array<number | null> = [];
+/** 近场扫描（自动解闭锁或只测距采集）是否处于运行态。 */
+function scanFeatureActive(): boolean {
+  return proximityEnabled || rangingCollectorEnabled;
+}
 let proximityVin: string | undefined;
 let proximityMac: string | undefined;
 let proximityBusy = false;
@@ -1330,6 +1363,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
 }
 
 async function runProximityAction(action: ProximityAction): Promise<void> {
+  if (rangingCollectorOnly) return;
   if (proximityBusyActive()) return;
   const vin = proximityVin;
   if (!vin) return;
@@ -1431,8 +1465,12 @@ proximityEmitter.addListener('xpeng-ble-proximity-rssi', (value) => {
   const event = value as unknown as { mac: string; rssi: number | null; round: number; hits?: number };
   // 标定期间不做判距（采样走连接态，见 startCalibration）。
   if (calibrating) return;
-  if (!proximityEnabled || !proximityMac) return;
+  if (!scanFeatureActive() || !proximityMac) return;
   if (event.mac.toUpperCase() !== proximityMac) return;
+  if (rangingCollectorOnly) {
+    recordRangingRound(event.rssi);
+    return;
+  }
   // 扫到车了（任何强度）：从扫描态转连接态。
   //
   // 为什么"有信号就切"而不是设一个可疑门槛：连接态 RSSI 每 1.5 s 刷新、零丢失
@@ -1469,6 +1507,7 @@ let verboseLog = false;
  * （GATT_CONN_FAIL_ESTABLISH）。
  */
 async function enterLinkMode(): Promise<void> {
+  if (rangingCollectorOnly) return;
   const mac = proximityMac;
   if (!mac || link.connected) return;
   // 建连失败后 5 秒内不再尝试：扫描马上又会扫到车，否则会变成
@@ -1610,6 +1649,7 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
   }
   const action = proximityTracker.push(Date.now(), rssi);
   if (action) {
+    if (!shouldDispatchProximityAction({ collectorOnly: rangingCollectorOnly })) return;
     // 车内强信号兜底（第二道）：座椅值不可信，或人在车内期间车由开变锁时启用。
     //
     // 根治等红灯误解锁的是 driver_seat_state（decideUnlockGate），但它有三个失效口：
@@ -1649,6 +1689,7 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
 proximityEmitter.addListener('xpeng-ble-link-rssi', (value) => {
   const event = value as unknown as { rssi: number | null };
   if (!proximityEnabled || !proximityMac) return;
+  if (rangingCollectorOnly) return;
   if (calibrating) return;
   // 用带超时的判断：忙锁若漏复位，这里会永久丢样本、判距静默停摆。
   if (proximityBusyActive()) return;
@@ -1676,6 +1717,7 @@ let linkFeedMac: string | null = null;
  * 判距器收到 0 个有效 RSSI，最终只能手动解锁。
  */
 async function onLinkEstablished(mac: string): Promise<void> {
+  if (rangingCollectorOnly) return;
   const target = (mac ?? '').toUpperCase();
   if (!proximityEnabled || !proximityMac) return;
   // 建链事件可能是旧车迟到的回调（退避重连、手动车控建链跨切车）。当前活跃目标是
@@ -1712,6 +1754,7 @@ async function onLinkEstablished(mac: string): Promise<void> {
  * 不启动探针就永远没有连接态读数，判距会停在切换前那一刻。
  */
 async function startLinkRssiFeed(mac: string): Promise<void> {
+  if (rangingCollectorOnly) return;
   const upper = mac.toUpperCase();
   const vehicleGen = vehicleGeneration;
   const accountGen = accountGeneration;
@@ -1777,7 +1820,7 @@ async function recoverScanIfNeeded(): Promise<void> {
   if (!scanRecoverPending) return;
   // 不再按前后台拦截：两态架构下前台也可能是扫描态（连接态掉线后退回），
   // 拦住会让功能在前台静默失效。
-  if (!proximityEnabled || scanRunning || link.connected) {
+  if (!scanFeatureActive() || scanRunning || link.connected) {
     // 功能关闭、扫描已恢复或已切入连接态时，这次恢复目标已经失效。
     // 不清掉会一直命中本函数，连接态下永远跳过 releaseLinkIfSuppressed()。
     scanRecoverPending = false;
@@ -1794,7 +1837,7 @@ async function recoverScanIfNeeded(): Promise<void> {
  * 禁区，此时才把蓝牙扫描真正拉起来——这是抑制期间唯一会进入扫描的入口。
  */
 proximityEmitter.addListener('xpeng-ble-suppression-due', () => {
-  if (!proximityEnabled || !proximityMac) {
+  if (!scanFeatureActive() || !proximityMac) {
     scanRecoverPending = false;
     return;
   }
@@ -1861,6 +1904,8 @@ function logUserAction(message: string): void {
  * 持久化由设置页负责；这里只做运行态。
  */
 async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void> {
+  // 采集模式与自动解闭锁互斥：采集期间不接管判距开关。
+  if (rangingCollectorOnly) return;
   // P0-3：开启必须同时满足「车型开放近场」与「本车蓝牙总开关开着」；关闭无条件放行。
   if (enabled) {
     const typeCode = currentVehicleTypeCode ?? '';
@@ -1975,7 +2020,9 @@ async function startScanUnlessSuppressed(): Promise<void> {
     scanRunning = true;
     // 扫描必须挂在 connectedDevice 前台服务下：息屏进 Doze 后普通后台进程会被冻结，
     // 服务既抬进程优先级也持唤醒锁。服务只能趁 App 还在前台时拉起。
-    await bridge.startKeepAlive('靠近自动解闭锁运行中').catch((error) => {
+    await bridge.startKeepAlive(
+      rangingCollectorOnly ? '蓝牙测距采集中（不动车）' : '靠近自动解闭锁运行中',
+    ).catch((error) => {
       logKeepAliveFailure('proximity-scan', error);
     });
     // 起扫前先看一眼当前信号，用它播种判距器。
@@ -2037,6 +2084,11 @@ async function setForeground(foreground: boolean): Promise<void> {
   // 入口锁代次，每个 await 返回后立即复检。
   const vehicleGen = vehicleGeneration;
   const accountGen = accountGeneration;
+  if (rangingCollectorOnly) {
+    // 采集模式只跑扫描态：前后台切换不建链、不改判距开关，仅确保扫描/抑制复查在跑。
+    if (!scanRunning && proximityMac) await startScanUnlessSuppressed().catch(() => {});
+    return;
+  }
   if (foreground) {
     // 开着判距时连接态由自动切换管理，不在这里抢占；关着判距时才沿用
     // "前台持连接"的老语义（车控需要链路）。
@@ -2154,6 +2206,7 @@ function applyCalibration(next: ProximityCalibration | null): void {
 async function startCalibration(durationMs = 15000): Promise<{
   ok: boolean; reason?: string; calibration?: ProximityCalibration; count: number;
 }> {
+  if (rangingCollectorOnly) return { ok: false, reason: 'ranging-collector', count: 0 };
   const mac = proximityMac ?? (holdTarget ? holdTarget.mac.toUpperCase() : undefined);
   if (!mac) return { ok: false, reason: 'no-target', count: 0 };
   // 标定横跨一次建链 + 十几秒采样：切车就发生在这个窗口里。代次一变立刻中止，
@@ -2229,6 +2282,133 @@ function currentThresholds(): { nearRssi: number; calibrated: boolean } {
     : { nearRssi: DEFAULT_PROXIMITY_CONFIG.nearRssi, calibrated: false };
 }
 
+// >>> ranging-collector:start
+/** 每 N 轮写一次紧凑摘要（10 轮 ≈ 15 s）。 */
+const RANGING_FLUSH_EVERY_ROUNDS = 10;
+/**
+ * 长跑期只保留最近 N 轮原始样本用于滚动摘要（约 N×1.5s ≈ 15 分钟）。
+ *
+ * 后台常开采集数日若无限追加，会累积数十万条记录占满内存；摘要本身已是纯聚合，
+ * 保留最近窗口即可反映当前近场分布，旧样本对判距趋势与直方图没有价值。
+ */
+const RANGING_WINDOW_MAX_ROUNDS = 600;
+/** 累计入窗轮次（不受滑动窗口截断影响，仅用于控制写摘要节奏）。 */
+let rangingRoundsSeen = 0;
+
+function resetRangingAccumulator(): void {
+  rangingRounds = [];
+  rangingRoundsSeen = 0;
+}
+
+/** 把当前累积的轮次聚合为紧凑摘要并写入快照（纯聚合，不带 MAC/VIN/坐标）。 */
+function flushRangingSummary(): void {
+  const vin = rangingCollectorVin;
+  if (!vin || rangingRounds.length === 0) return;
+  const summary = summarizeRangingRounds({
+    rounds: rangingRounds,
+    at: Date.now(),
+    nearRssi: DEFAULT_PROXIMITY_CONFIG.nearRssi,
+  });
+  try {
+    recordRangingSummary(vin, summary);
+  } catch {
+    // 快照写入失败静默，绝不影响采集与扫描。
+  }
+}
+
+/** 每轮广播 RSSI（null=整轮漏扫）进入采集聚合；每 N 轮写一份摘要。 */
+function recordRangingRound(rssi: number | null): void {
+  if (!rangingCollectorEnabled) return;
+  rangingRounds.push(typeof rssi === 'number' && Number.isFinite(rssi) ? Math.round(rssi) : null);
+  // 滑动窗口上限：只留最近 RANGING_WINDOW_MAX_ROUNDS 轮，后台常开数日内存仍有界。
+  if (rangingRounds.length > RANGING_WINDOW_MAX_ROUNDS) {
+    rangingRounds.splice(0, rangingRounds.length - RANGING_WINDOW_MAX_ROUNDS);
+  }
+  // 写摘要节奏用独立累计计数：窗口截断后数组长度恒定，不能再靠 length % N 触发。
+  rangingRoundsSeen += 1;
+  if (rangingRoundsSeen % RANGING_FLUSH_EVERY_ROUNDS === 0) flushRangingSummary();
+}
+
+/** 清空采集运行态并 flush 旧车摘要（停扫由调用方负责）。 */
+function clearRangingCollectorState(): void {
+  flushRangingSummary();
+  rangingCollectorEnabled = false;
+  rangingCollectorOnly = false;
+  rangingCollectorVin = undefined;
+  resetRangingAccumulator();
+}
+
+function collectorMacFor(vin: string | undefined): string | undefined {
+  if (!vin) return undefined;
+  if (holdTarget?.vin === vin) return holdTarget.mac;
+  if (sessionStore.current.kind !== 'active') return undefined;
+  return contexts.get(activeAccount(), vin)?.mac;
+}
+
+async function stopRangingCollector(): Promise<void> {
+  clearRangingCollectorState();
+  if (proximityEnabled) return;
+  scanRecoverPending = false;
+  if (scanRunning) {
+    scanRunning = false;
+    await bridge.stopProximityScan('ranging collector disabled').catch(() => {});
+  }
+  proximityVin = undefined;
+  proximityMac = undefined;
+  await bridge.cancelSuppressionTimer().catch(() => {});
+  await bridge.stopKeepAlive().catch(() => {});
+}
+
+/**
+ * 二代「参与靠近解闭锁测距采集（只测距、不动车）」开关。
+ *
+ * on：仅当 `experimentalRangingVisible(当前车型)` 为真才启动纯广播扫描；
+ * off：立即停扫并 flush。采集模式只复用扫描链（含省电抑制/1.5 s/窗口），
+ * 永不进入连接态、永不派发任何自动解闭锁或蓝牙控车指令。
+ */
+export async function setRangingCollectorEnabled(vin: string, on: boolean): Promise<void> {
+  const id = typeof vin === 'string' ? vin.trim() : '';
+  if (!on) {
+    await stopRangingCollector();
+    return;
+  }
+  if (!experimentalRangingVisible(currentVehicleTypeCode ?? '')) {
+    await stopRangingCollector();
+    return;
+  }
+  if (!rangingCollectorEnabled || rangingCollectorVin !== id) {
+    flushRangingSummary();
+    resetRangingAccumulator();
+  }
+  rangingCollectorEnabled = true;
+  rangingCollectorOnly = true;
+  rangingCollectorVin = id;
+  // 采集只跑扫描态：若此前残留链路，先停连接态探针并释放链路。
+  if (link.connected || link.current.kind !== 'idle') {
+    linkFeedMac = null;
+    await bridge.stopLinkRssiProbe().catch(() => {});
+    await link.release().catch(() => {});
+  }
+  const mac = collectorMacFor(id);
+  if (!id || !mac) return;
+  const upper = mac.toUpperCase();
+  if (scanRunning && proximityMac && proximityMac !== upper) {
+    scanRunning = false;
+    await bridge.stopProximityScan('ranging collector target changed').catch(() => {});
+  }
+  proximityVin = id;
+  proximityMac = upper;
+  const action = decideScanAction({
+    enabled: true,
+    scanRunning,
+    hasTarget: true,
+    foreground: appForeground,
+    linkConnected: false,
+  });
+  if (action === 'start') await startScanUnlessSuppressed();
+}
+// <<< ranging-collector:end
+
 export const bleLink = {
   permissions: () => bridge.permissionStatus(),
   requestPermissions: () => bridge.requestPermissions(),
@@ -2248,6 +2428,7 @@ export const bleLink = {
   switchVehicle,
   executePreparedV2,
   setProximityEnabled,
+  setRangingCollectorEnabled,
   setForeground,
   /**
    * 更新车辆坐标快照（来自 MQTT `interval.drive`）。
@@ -2339,6 +2520,7 @@ export const bleLink = {
   currentLocation: (maxAgeMs = 120_000, timeoutMs = 8_000) => wifiBridge.currentLocation(maxAgeMs, timeoutMs),
   get foreground() { return appForeground; },
   get proximityEnabled() { return proximityEnabled; },
+  get rangingCollectorEnabled() { return rangingCollectorEnabled; },
   /** 已准备好的车辆 VIN（`prepareV2` 成功后才非空）。召唤会话靠它取 V2 车控上下文。 */
   currentVin: () => holdTarget?.vin ?? null,
   /** 当前车的车型代码（`switchVehicle` 写入）；直线召唤「仅 P5」门禁靠它。 */

@@ -8,11 +8,14 @@ import { DIAGNOSTIC_PRIVACY_NOTE } from '@xpeng/protocol/src/diagnostic-log';
 import {
   bleTier,
   DEBUG_TYPE_CODES,
+  experimentalRangingVisible,
+  experimentalV3Visible,
   proximityAutoUnlockSupported,
   unsupportedReason,
+  v3ControlSupported,
 } from '@xpeng/protocol/src/vehicle-capability';
 import type { LinkState } from '../../core/car';
-import { DEBUG_VEHICLE_PRESETS } from '../../core/debug-seams';
+import { DEBUG_ACTIVE_VIN_PRESETS, DEBUG_VEHICLE_PRESETS } from '../../core/debug-seams';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
 import type { UpdateState } from '../../core/update';
@@ -45,6 +48,9 @@ const DEBUG_TYPE_LABELS: Record<string, string> = {
   HE: 'HE(X9) · 理论',
   DM: 'DM(M03 老款) · 理论',
   GB: 'GB(G9L) · 理论',
+  EF: 'EF(P7i) · 二代测距',
+  HA: 'HA(老款 X9) · 二代测距',
+  ED: 'ED(老款 P7) · 硬件不支持',
 };
 
 /** 代号 → 标签；未知代号回退显示代号本身。 */
@@ -90,6 +96,12 @@ export function SettingsScreen(props: {
   bleKeyEnabled: boolean | null;
   /** 落盘并即时生效的总开关回调（W2 席 App.tsx 传入）。 */
   onBleKeyChange: (on: boolean) => void;
+  /** 03.6 多车型适配实验室：当前车已持久化的二代只测距开关值（默认关）。 */
+  expRangingEnabled: boolean;
+  onExpRangingChange: (on: boolean) => void;
+  /** 03.6 多车型适配实验室：当前车已持久化的三代蓝牙实验开关值（默认关）。 */
+  expV3Enabled: boolean;
+  onExpV3Change: (on: boolean) => void;
   thresholds: { nearRssi: number; calibrated: boolean };
   onRecalibrate: () => void;
   verboseLog: boolean;
@@ -122,6 +134,13 @@ export function SettingsScreen(props: {
   lastReportPreview?: string | null;
   /** 调试接缝：注入示例蓝牙链路记录（仅 `__DEV__ && debugSeams` 下由 App 传入）。 */
   onDebugHealthTrace?: () => void;
+  /** 调试接缝：注入脏样本（假 VIN/MAC/手机号/车牌/eyJ/V3 裸 hex）验证擦除器 0 命中。 */
+  onDebugHealthDirtySample?: () => void;
+  /** 调试接缝：03.6 开关可见性与持久值回显（`rangingVisible=/v3Visible=/ranging=/v3=/vinHash=`）。 */
+  debugExpState?: string | null;
+  /** 调试接缝：活跃 VIN 覆盖（R4，验证多车独立记忆）。 */
+  debugActiveVin?: string;
+  onDebugActiveVinChange?: (vin: string) => void;
   /** 调试接缝总开关（默认 false，release 下不可见也不渲染调试分区）。 */
   debugSeams: boolean;
   onToggleDebugSeams: () => void;
@@ -165,6 +184,10 @@ export function SettingsScreen(props: {
     onProximityChange,
     bleKeyEnabled,
     onBleKeyChange,
+    expRangingEnabled,
+    onExpRangingChange,
+    expV3Enabled,
+    onExpV3Change,
     thresholds,
     onRecalibrate,
     verboseLog,
@@ -189,6 +212,10 @@ export function SettingsScreen(props: {
     onOpenCommunity,
     lastReportPreview = null,
     onDebugHealthTrace,
+    onDebugHealthDirtySample,
+    debugExpState = null,
+    debugActiveVin = '',
+    onDebugActiveVinChange,
     debugSeams,
     onToggleDebugSeams,
     debugVehicleType,
@@ -246,6 +273,10 @@ export function SettingsScreen(props: {
   const bleKeyTier = bleTier(typeCode);
   const bleKeyUnsupportedReason = unsupportedReason(typeCode);
   const proximityOpen = proximityAutoUnlockSupported(typeCode);
+  // 03.6 多车型适配实验室：两开关各自独立显隐，车型门禁只经纯函数（无车型码字面量）。
+  const showExpRanging = experimentalRangingVisible(typeCode);
+  const showExpV3 = experimentalV3Visible(typeCode);
+  const v3ControlOk = v3ControlSupported(typeCode);
   // 近场开关仅在「车型开放近场」且「本车蓝牙钥匙总开关开启」时可用；总开关关闭时整区置灰但保留可见。
   const nearFieldDisabled = !proximityOpen || !bleKeyEnabled;
   // 「关于客户端」驻留盒：仅当有可用新版本窗口且处于 available/下载中/安装中时展示。
@@ -512,6 +543,73 @@ export function SettingsScreen(props: {
           ) : null}
         </Card>
       </Section>
+
+      {/*
+        03.6 // 多车型适配实验室（Issue #22）：严格按当前车型显隐（P5/G3i/老 G3/老 M03/老 P7
+        整段不渲染）；两个开关各自独立、默认关闭、按车分桶持久化。
+      */}
+      {showExpRanging || showExpV3 ? (
+        <Section title="03.6 // 多车型适配实验室">
+          <Card>
+            {showExpRanging ? (
+              <>
+                <View
+                  testID="exp-ranging-row"
+                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                  <View className="flex-1 pr-3">
+                    <Text className="text-[14px] font-body text-on-surface">
+                      参与靠近解闭锁测距采集（只测距、不动车）
+                    </Text>
+                  </View>
+                  <HardwareSwitch
+                    value={expRangingEnabled}
+                    onChange={onExpRangingChange}
+                    accessibilityLabel="参与靠近解闭锁测距采集（只测距、不动车）"
+                  />
+                </View>
+                <View testID="exp-ranging-desc" className="px-3 py-2.5 border-b border-outline-variant">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    开启后您平时在车旁正常走动时，App 会无感记录蓝牙信号强弱，绝不会自动解锁或锁车；走近走远几次后点顶部『一键复制车型体检报告』即可
+                  </Text>
+                </View>
+              </>
+            ) : null}
+            {showExpV3 ? (
+              <>
+                <View
+                  testID="exp-v3-row"
+                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                  <View className="flex-1 pr-3">
+                    <Text className="text-[14px] font-body text-on-surface">
+                      开启三代蓝牙实验模式（未实车验证）
+                    </Text>
+                  </View>
+                  <HardwareSwitch
+                    value={expV3Enabled}
+                    onChange={onExpV3Change}
+                    accessibilityLabel="开启三代蓝牙实验模式（未实车验证）"
+                  />
+                </View>
+                <View testID="exp-v3-desc" className="px-3 py-2.5">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    开启后将使用本人账号自动获取三代一次性蓝牙凭证并尝试近场控车（解锁、锁车、车窗、尾门）；
+                  </Text>
+                  <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                    若失败或不在车旁会自动退回云端网络，且绝不创建或删除车辆钥匙。随时可一键关闭。
+                  </Text>
+                  {!v3ControlOk ? (
+                    <Text
+                      testID="exp-v3-nocontrol-note"
+                      className="text-[11px] font-label text-on-surface-variant mt-1">
+                      当前车型仅作只读凭证与蓝牙信息采集、绝不发车控指令。
+                    </Text>
+                  ) : null}
+                </View>
+              </>
+            ) : null}
+          </Card>
+        </Section>
+      ) : null}
 
       <Section title="04 // 靠近自动解闭锁">
         <Card>
@@ -958,6 +1056,15 @@ export function SettingsScreen(props: {
                   />
                 </View>
               ) : null}
+              {onDebugHealthDirtySample ? (
+                <View className="flex-row flex-wrap gap-2 px-3 py-2.5 border-b border-outline-variant">
+                  <DebugButton
+                    testID="debug-health-dirty-sample"
+                    label="注入脏样本验证脱敏"
+                    onPress={onDebugHealthDirtySample}
+                  />
+                </View>
+              ) : null}
               {lastReportPreview ? (
                 <View className="px-3 py-2.5">
                   <Text
@@ -970,6 +1077,45 @@ export function SettingsScreen(props: {
             </Card>
           </Section>
           ) : null}
+          <Section title="08 // 多车型适配实验室调试">
+            <Card>
+              <View className="px-3 py-2.5 border-b border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  仅调试接缝：回显 03.6 开关可见性与当前车持久值，并切换活跃 VIN 验证多车独立记忆（零网络 / 零真车）。
+                </Text>
+              </View>
+              <View className="px-3 py-2.5 border-b border-outline-variant">
+                <Text
+                  testID="debug-exp-state"
+                  className="text-[10px] font-label text-on-surface-variant">
+                  {debugExpState ??
+                    'rangingVisible=false v3Visible=false ranging=0 v3=0 vinHash=-'}
+                </Text>
+              </View>
+              <View className="px-3 py-2.5">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  活跃 VIN（仅调试：切到不同 VIN 后实验开关各自读写自己的分桶）
+                </Text>
+                <View className="flex-row flex-wrap gap-2 mt-2">
+                  <DebugButton
+                    testID="debug-active-vin-none"
+                    label="真实车辆"
+                    active={debugActiveVin === ''}
+                    onPress={() => onDebugActiveVinChange?.('')}
+                  />
+                  {DEBUG_ACTIVE_VIN_PRESETS.map((preset) => (
+                    <DebugButton
+                      key={preset.id}
+                      testID={`debug-active-vin-${preset.id}`}
+                      label={preset.label}
+                      active={debugActiveVin === preset.vin}
+                      onPress={() => onDebugActiveVinChange?.(preset.vin)}
+                    />
+                  ))}
+                </View>
+              </View>
+            </Card>
+          </Section>
         </View>
       ) : null}
     </ScreenScroll>

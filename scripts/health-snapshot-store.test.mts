@@ -1467,3 +1467,471 @@ test('buildHealthReport：含 XPBKTH 满载快照出口 ≤4000、多轮脱敏�
   assert.ok(!report.includes(rawMaterial), '报告泄漏原始 XPBKTH 材料');
   assert.ok(!/XPBKTH[A-Za-z0-9+/=_-]{6,}/.test(report), '报告仍含未脱敏的 XPBKTH 串');
 });
+
+// ── 多车型适配实验室：record* 真实实现 + 报告三段预算回归 ──
+
+import {
+  recordRangingSummary,
+  recordV3CloudKeySurvey,
+  recordV3LinkSurvey,
+} from '../apps/mobile/src/core/health-snapshot-store.ts';
+import type {
+  RangingSummary,
+  V3CloudKeySurvey,
+  V3LinkSurvey,
+} from '../packages/protocol/src/health-ranging-types.ts';
+
+const FAKE_MAC = 'AA:BB:CC:DD:EE:FF';
+const FAKE_MOBILE = '13812345678';
+const FAKE_PLATE = '粤B12345';
+const FAKE_TOKEN_MATERIAL = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6';
+
+function rangingOf(overrides: Partial<RangingSummary> = {}): RangingSummary {
+  return {
+    at: BASE,
+    win: 10,
+    n: 8,
+    miss: 2,
+    hist: [0, 0, 1, 2, 3, 2, 0, 0],
+    p50: -72,
+    p90: -65,
+    trend: 1,
+    nearHits: 3,
+    farHits: 2,
+    ...overrides,
+  };
+}
+
+function cloudKeyOf(): V3CloudKeySurvey {
+  return {
+    at: BASE,
+    keyIdHit: true,
+    authDataCount: 3,
+    steps: [
+      {
+        api: 'getKeyInfoList',
+        status: 'ok',
+        code: 0,
+        keyIdLen: 16,
+        keyIdHash: 'abcd1234',
+        count: 1,
+        shape: 'keyList:array(1),vin:string(17)',
+      },
+      { api: 'getKeyInfo', status: 'absent', code: 404 },
+      { api: 'getAuthData', status: 'ok', code: 0, count: 3 },
+    ],
+  };
+}
+
+function v3LinkOf(): V3LinkSurvey {
+  return {
+    at: BASE,
+    found: true,
+    mtu: 247,
+    mtuTooSmall: true,
+    cccd: 'indication',
+    elapsedMs: 1200,
+    fallbackReason: 'mtuTooSmall',
+    services: [
+      {
+        uuid: '0000ed28-0000-1000-8000-00805f9b34fb',
+        chars: [
+          { uuid: '0000ed28-0001-1000-8000-00805f9b34fb', props: ['WRITE', 'NOTIFY'] },
+          { uuid: '0000ed28-0002-1000-8000-00805f9b34fb', props: ['READ'] },
+        ],
+      },
+    ],
+    phases: [
+      { stage: 'auth0', status: 'ok', code: 0 },
+      { stage: 'auth1', status: 'timeout', code: 7 },
+    ],
+  };
+}
+
+test('recordRangingSummary：串行队列内合并进活跃车桶、去抖落盘、脏字段归一化不落材料', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  // 连续三次写入：只保留最后一次，且去抖窗口内不落盘。
+  recordRangingSummary(VIN_A, rangingOf({ n: 3 }));
+  recordRangingSummary(VIN_A, rangingOf({ n: 5 }));
+  recordRangingSummary(VIN_A, {
+    ...rangingOf({ n: 8 }),
+    mac: FAKE_MAC,
+    vin: VIN_A,
+    lat: 22.543096,
+    lon: 114.057865,
+    mobile: FAKE_MOBILE,
+  } as RangingSummary);
+  await delay(20);
+  assert.equal(bucketWrites(storage), 0, '去抖窗口内不应落盘');
+  await delay(650);
+  assert.equal(bucketWrites(storage), 1, '连续写入只触发 1 次落盘');
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const snap = snapshotOf(storage, bucketA);
+  assert.deepEqual(snap?.ble.ranging, rangingOf({ n: 8 }), '只保留最后一次摘要且字段归一');
+  const raw = storage.map.get(healthSnapshotKey(bucketA)) ?? '';
+  for (const secret of [VIN_A, FAKE_MAC, FAKE_MOBILE, '22.543096', '114.057865']) {
+    assert.ok(!raw.includes(secret), `快照 JSON 泄漏「${secret}」`);
+  }
+
+  // 非活跃车 vin：直接丢弃，不建桶。
+  recordRangingSummary(VIN_B, rangingOf());
+  await flushHealthSnapshot();
+  assert.equal(storage.map.has(healthSnapshotKey(shortHash(salt, VIN_B.toLowerCase()))), false);
+
+  // 非法摘要（缺关键数值）→ no-op，不覆盖既有摘要。
+  recordRangingSummary(VIN_A, { at: BASE, n: 1, hist: [1], trend: 1 } as unknown as RangingSummary);
+  await flushHealthSnapshot();
+  assert.deepEqual(snapshotOf(storage, bucketA)?.ble.ranging, rangingOf({ n: 8 }));
+});
+
+test('recordV3CloudKeySurvey / recordV3LinkSurvey：写入真实数据并进报告三段，零材料泄漏', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  recordRangingSummary(VIN_A, rangingOf());
+  recordV3CloudKeySurvey(VIN_A, {
+    ...cloudKeyOf(),
+    mac: FAKE_MAC,
+    vin: VIN_A,
+    token: FAKE_TOKEN_MATERIAL,
+  } as V3CloudKeySurvey);
+  recordV3LinkSurvey(VIN_A, {
+    ...v3LinkOf(),
+    mac: FAKE_MAC,
+    vin: VIN_A,
+  } as V3LinkSurvey);
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const snap = snapshotOf(storage, bucketA);
+  assert.deepEqual(snap?.ble.ranging, rangingOf());
+  assert.deepEqual(snap?.ble.v3cloud, cloudKeyOf());
+  assert.deepEqual(snap?.ble.v3link, v3LinkOf());
+  const raw = storage.map.get(healthSnapshotKey(bucketA)) ?? '';
+  for (const secret of [VIN_A, FAKE_MAC, FAKE_MOBILE, FAKE_PLATE, FAKE_TOKEN_MATERIAL]) {
+    assert.ok(!raw.includes(secret), `快照 JSON 泄漏「${secret}」`);
+  }
+
+  const report = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'EF',
+    modelName: 'P7i',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  for (const keyword of [
+    '=== 小鹏友 · 车型体检报告 v1 ===',
+    '[ranging]',
+    'hist=0/0/1/2/3/2/0/0',
+    'p50=-72',
+    'trend=1',
+    '[cloud key]',
+    'keyIdHit=1',
+    'getKeyInfoList:ok',
+    'getAuthData:ok',
+    '[v3]',
+    'found=1',
+    'mtu=247',
+    'phases=auth0:ok(0) auth1:timeout(7)',
+    'fallback=mtuTooSmall',
+  ]) {
+    assert.ok(report.includes(keyword), `报告缺少关键字「${keyword}」：\n${report}`);
+  }
+  for (const secret of [VIN_A, FAKE_MAC, FAKE_MOBILE, FAKE_PLATE, FAKE_TOKEN_MATERIAL]) {
+    assert.ok(!report.includes(secret), `报告泄漏「${secret}」`);
+  }
+  assert.ok(report.length <= 4000, `报告长度 ${report.length}`);
+  // 顺序：三段排在 trace 前。
+  assert.ok(report.indexOf('[ranging]') < report.indexOf('[cloud key]'));
+  assert.ok(report.indexOf('[cloud key]') < report.indexOf('[v3]'));
+  assert.ok(report.indexOf('[v3]') < report.indexOf('[cloud trace]'));
+
+  // 覆盖写入：新摘要替换旧摘要。
+  recordRangingSummary(VIN_A, rangingOf({ n: 12, p50: -80, trend: -1 }));
+  await flushHealthSnapshot();
+  assert.equal(snapshotOf(storage, bucketA)?.ble.ranging?.n, 12);
+  assert.equal(snapshotOf(storage, bucketA)?.ble.ranging?.trend, -1);
+  // 非法 survey（缺 at）→ no-op，不覆盖既有数据。
+  recordV3LinkSurvey(VIN_A, { found: false } as unknown as V3LinkSurvey);
+  recordV3CloudKeySurvey(VIN_A, { steps: [] } as unknown as V3CloudKeySurvey);
+  await flushHealthSnapshot();
+  assert.deepEqual(snapshotOf(storage, bucketA)?.ble.v3link, v3LinkOf());
+  assert.deepEqual(snapshotOf(storage, bucketA)?.ble.v3cloud, cloudKeyOf());
+});
+
+test('record* 串行/清空原子性：clear 排在 record 之后清干净；clear 后写入进新盐桶；登出后记录被丢弃', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  await flushHealthSnapshot();
+  const oldSalt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const oldBucket = shortHash(oldSalt, VIN_A.toLowerCase());
+  recordRangingSummary(VIN_A, rangingOf());
+  const pClear = clearHealthSnapshots();
+  // clear 之后排队的记录（仍为活跃车 A）：按队列顺序在清空完成后再写入新盐桶。
+  recordRangingSummary(VIN_A, rangingOf({ n: 99 }));
+  await pClear;
+  await flushHealthSnapshot();
+  assert.equal(storage.map.has(healthSnapshotKey(oldBucket)), false, '清空后旧桶不得残留');
+  const newSalt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  assert.notEqual(newSalt, oldSalt);
+  const newBucket = shortHash(newSalt, VIN_A.toLowerCase());
+  assert.equal(snapshotOf(storage, newBucket)?.ble.ranging?.n, 99, '清空后记录只进新盐桶');
+
+  // 登出（activeVin=null）后迟到的记录直接丢弃，不复活旧桶。
+  setActiveVehicle(null);
+  await clearHealthSnapshots();
+  recordRangingSummary(VIN_A, rangingOf({ n: 7 }));
+  recordV3CloudKeySurvey(VIN_A, cloudKeyOf());
+  recordV3LinkSurvey(VIN_A, v3LinkOf());
+  await flushHealthSnapshot();
+  assert.deepEqual(bucketKeys(storage), [], '登出后记录不得建桶或复活旧桶');
+});
+
+test('record* LRU ≤8：9 辆车各写入摘要后只保留 8 个桶', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  const vins = Array.from({ length: 9 }, (_, i) => `L1N000000000000${String(i).padStart(2, '0')}`);
+  for (let i = 0; i < vins.length; i += 1) {
+    clock += 1000;
+    setActiveVehicle(vins[i]);
+    recordRangingSummary(vins[i], rangingOf({ at: clock, n: i + 1 }));
+    await flushHealthSnapshot();
+  }
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  assert.equal(bucketKeys(storage).length, HEALTH_BUCKET_MAX, '摘要写入同样受 LRU ≤8 约束');
+  const oldest = shortHash(salt, vins[0].toLowerCase());
+  assert.equal(storage.map.has(healthSnapshotKey(oldest)), false, '最旧的桶应被淘汰');
+  const newest = shortHash(salt, vins[8].toLowerCase());
+  assert.equal(snapshotOf(storage, newest)?.ble.ranging?.n, 9);
+  const index = JSON.parse(storage.map.get(StorageKey.healthSnapshotIndex) ?? '[]');
+  assert.equal(index.length, HEALTH_BUCKET_MAX);
+});
+
+test('buildHealthReport：典型满载 + 三段 ≤4000 五段标题齐；饱和 trace + 三段 ≤4000 且标条已省略', async () => {
+  const CAP19 = [
+    'AUTO_HOLD', 'AUTO_PARK', 'BLE_FLASH_LIGHT_HORN', 'DRIVER_SEAT_HEAT_HARDWARE',
+    'HVAC_ON', 'HVAC_OFF', 'LOCK', 'UNLOCK', 'TRUNK_OPEN', 'TRUNK_CLOSE',
+    'CHARGE_START', 'CHARGE_STOP', 'FIND_CAR', 'WINDOW_OPEN', 'WINDOW_CLOSE',
+    'SUNROOF_OPEN', 'SUNROOF_CLOSE', 'MIRROR_HEAT', 'STEERING_HEAT',
+  ];
+  const salt = 'e'.repeat(32);
+  const bucket = shortHash(salt, VIN_A.toLowerCase());
+  const baseCloud = {
+    cloudCap:
+      'cloudcap type=DF src=frontSeatHeat:function,frontSeatWind:function,backSeatHeat:table,backSeatWind:table,frontDeforest:table,rearDeforest:table,mqttTrunk:table,quickCool:table,quickWarm:table,highTemp:table,steeringHeat:function,mirrorHeat:function seatHeat=1 seatWind=1 backHeat=0 backWind=0 defrostF=0 defrostR=0 trunk=0 quick=1/1/1 steer=0 mirror=0 zone=1/0/3/4',
+    vehicleFunctions: {
+      type: 'DF',
+      total: 96,
+      on: ['AUTO_HOLD', 'BLE_FLASH_LIGHT_HORN', 'DRIVER_SEAT_HEAT_HARDWARE'],
+      at: BASE,
+    },
+    statusSchema: {
+      fields: 312,
+      domains: 'digital_vehicle(4/23),instant(8/188),interval(2/41)',
+      sig: '9c1e77a0',
+      at: BASE,
+    },
+    remoteCapabilities: { result: 'ok', count: 19, keys: CAP19, at: BASE },
+  };
+  const cap = {
+    typeCode: 'DF',
+    bleKeyVersion: 2,
+    mtu: 160,
+    findCar: false,
+    mqttTrunk: false,
+    tier: 'verified',
+    at: BASE,
+  };
+
+  // 典型满载：2 条 ble trace + 2 条 cloud trace + 三段。
+  const typicalStorage = setup();
+  typicalStorage.map.set(StorageKey.healthSnapshotSalt, salt);
+  typicalStorage.map.set(
+    healthSnapshotKey(bucket),
+    JSON.stringify({
+      v: 1,
+      bucket,
+      updatedAt: BASE,
+      typeCode: 'DF',
+      cloud: baseCloud,
+      ble: {
+        cap,
+        trace: [
+          { at: BASE - 60_000, line: 'ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-' },
+          { at: BASE - 30_000, line: 'fallback reason=outOfRange elapsedMs=1512' },
+        ],
+        ranging: rangingOf(),
+        v3cloud: cloudKeyOf(),
+        v3link: v3LinkOf(),
+      },
+      cloudTrace: [
+        { at: BASE - 60_000, line: 'cloudcmd cap=hvacDefrost cmd=hvac.defrostFront.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=5d0c1a2b' },
+        { at: BASE - 30_000, line: 'cloudack cap=hvacDefrost cmd=hvac.defrostFront.on ref=5d0c1a2b ok=1 elapsedMs=842' },
+      ],
+    }),
+  );
+  initHealthSnapshotCapture();
+  const typical = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.ok(typical.length <= 4000, `典型满载报告长度 ${typical.length}`);
+  for (const title of ['=== 小鹏友', '[cloud]', '[ble]', '[ranging]', '[cloud key]', '[v3]', '[cloud trace]']) {
+    assert.ok(typical.includes(title), `典型满载报告缺少标题「${title}」`);
+  }
+  assert.ok(typical.includes('trace (2):'));
+  assert.ok(typical.includes('ctl cmd=1 ack=200'));
+  for (const key of CAP19) assert.ok(typical.includes(key), `19 个能力键被误伤：${key}`);
+
+  // 饱和 trace：24 条 ble（每行近 180 字符）+ 12 条 cloud trace + 三段。
+  const markers = Array.from({ length: 6 }, () => 'XPBKTH:***').join(' ');
+  const filler = 'ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=- trace=' + 'x'.repeat(90);
+  const satTrace = Array.from({ length: 24 }, (_, i) => ({
+    at: BASE + i,
+    line: `${markers} n=${i} ${filler}`,
+  }));
+  const satCloudTrace = Array.from({ length: 12 }, (_, i) => ({
+    at: BASE + i,
+    line: `cloudcmd cap=hvacDefrost cmd=hvac.defrostFront.on ref=abcd${i} src=cloud ${'y'.repeat(80)}`,
+  }));
+  const satStorage = setup();
+  satStorage.map.set(StorageKey.healthSnapshotSalt, salt);
+  satStorage.map.set(
+    healthSnapshotKey(bucket),
+    JSON.stringify({
+      v: 1,
+      bucket,
+      updatedAt: BASE,
+      typeCode: 'DF',
+      cloud: baseCloud,
+      ble: {
+        cap,
+        trace: satTrace,
+        ranging: rangingOf(),
+        v3cloud: cloudKeyOf(),
+        v3link: v3LinkOf(),
+      },
+      cloudTrace: satCloudTrace,
+    }),
+  );
+  initHealthSnapshotCapture();
+  const saturated = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.ok(saturated.length <= 4000, `饱和报告长度 ${saturated.length}`);
+  assert.ok(saturated.includes('条已省略'), '饱和场景应由既有 trace 逐行裁剪吸收并标省略');
+  for (const title of ['[ranging]', '[cloud key]', '[v3]', '[cloud trace]']) {
+    assert.ok(saturated.includes(title), `饱和报告缺少标题「${title}」`);
+  }
+  assert.ok(!saturated.includes(VIN_A), '报告不得含明文 VIN');
+
+  // 固定段护栏：0 trace + 满固定段（含 keyMeta）严格 < 4000。
+  const fixedStorage = setup();
+  fixedStorage.map.set(StorageKey.healthSnapshotSalt, salt);
+  fixedStorage.map.set(
+    healthSnapshotKey(bucket),
+    JSON.stringify({
+      v: 1,
+      bucket,
+      updatedAt: BASE,
+      typeCode: 'FE',
+      cloud: {
+        cloudCap: baseCloud.cloudCap,
+        vehicleFunctions: baseCloud.vehicleFunctions,
+        statusSchema: baseCloud.statusSchema,
+        remoteCapabilities: baseCloud.remoteCapabilities,
+        keyMeta: {
+          at: BASE,
+          result: 'ok',
+          createCheck: {
+            hasBleKey: true,
+            hasNfcPhoneKey: false,
+            fields: Array.from({ length: 40 }, (_, i) => `field_${i}:string(${i + 1})`).join(','),
+          },
+          cardInfo: {
+            cardCount: 2,
+            fields: 'cardNo:string(16),nickName:string(2),status:number',
+            cardNoHashes: ['4a1c9f02', '7f3a1b02'],
+            statuses: [1, 0],
+          },
+          bleInfo: {
+            slaveCount: 2,
+            fields:
+              'hv:string(3),macAddress:string(17),partNo:string(15),slaveMacList:array(2),uid:number,vin:string(17)',
+            slaveFields: 'mac:string(17),name:string(4)',
+            macHash: '7f3a1b02',
+            hasPartNo: true,
+            hvShape: 'string(3)',
+          },
+        },
+      },
+      ble: {
+        cap,
+        trace: [],
+        ranging: rangingOf({
+          hist: [1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000],
+        }),
+        v3cloud: {
+          at: BASE,
+          keyIdHit: true,
+          authDataCount: 3,
+          steps: Array.from({ length: 8 }, (_, i) => ({
+            api: `getKeyInfoList${i}`,
+            status: 'ok' as const,
+            code: 0,
+            keyIdLen: 16,
+            keyIdHash: 'abcd1234',
+            count: 3,
+            shape: 'fieldShapeNameA:array(3),fieldShapeNameB:string(17)',
+          })),
+        },
+        v3link: {
+          at: BASE,
+          found: true,
+          mtu: 247,
+          mtuTooSmall: true,
+          cccd: 'indication',
+          services: Array.from({ length: 4 }, (_, i) => ({
+            uuid: `0000ed2${i}-0000-1000-8000-00805f9b34fb`,
+            chars: Array.from({ length: 6 }, (_, j) => ({
+              uuid: `0000ed2${i}-000${j}-1000-8000-00805f9b34fb`,
+              props: ['WRITE', 'NOTIFY', 'INDICATE', 'READ'],
+            })),
+          })),
+          phases: Array.from({ length: 6 }, (_, i) => ({
+            stage: 'auth0' as const,
+            status: 'error',
+            code: i,
+          })),
+          fallbackReason: 'mtuTooSmall',
+          elapsedMs: 1200,
+        },
+      },
+      cloudTrace: [],
+    }),
+  );
+  initHealthSnapshotCapture();
+  const fixed = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'FE',
+    modelName: 'G7',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.ok(fixed.length < 4000, `固定段护栏 ${fixed.length} 应严格 < 4000`);
+  for (const title of ['[cloud]', '[ble]', '[ranging]', '[cloud key]', '[v3]']) {
+    assert.ok(fixed.includes(title), `固定段护栏场景缺少标题「${title}」`);
+  }
+  assert.ok(!fixed.includes('条已省略'));
+});

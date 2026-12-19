@@ -8,11 +8,40 @@
  */
 
 /**
- * UX 审计可切换的 8 个预设车型代号：对应 Spec §3 的 7 款预设车型，其中 P7+ 有两个
+ * UX 审计可切换的预设车型代号：对应 Spec §3 的 7 款预设车型，其中 P7+ 有两个
  * 能力表代号（FC / FJ），所以是 8 个代号而非 7 个：
  * P5=DF、G6=FA、G9=EA、P7+=FC·FJ、X9=HE、M03 老款=DM、G9L=GB。
+ *
+ * Issue #22 多车型适配实验室补齐 3 个代号，让 03.6 显隐矩阵可无真车遍历：
+ * 二代测距 P7i=EF、老款 X9=HA；负向隐藏 老款 P7=ED（bleKeyVersion=1）。
  */
-export const DEBUG_VEHICLE_PRESETS = ['DF', 'FA', 'EA', 'FC', 'FJ', 'HE', 'DM', 'GB'] as const;
+export const DEBUG_VEHICLE_PRESETS = [
+  'DF', 'FA', 'EA', 'FC', 'FJ', 'HE', 'DM', 'GB', 'EF', 'HA', 'ED',
+] as const;
+
+/** `debug.active-vin` 持久化键（仅 `__DEV__ && debugSeams` 生效，不写入 StorageKey 真源以免越界）。 */
+export const DEBUG_ACTIVE_VIN_KEY = 'debug.active-vin';
+
+/**
+ * UX 审计可切换的活跃 VIN 预设（R4）：同一台机器上验证实验开关的多车独立记忆。
+ * 值均为明显虚构的 17 位 VIN，只用于实验开关的存储分桶读写与回显，不代表真实车辆。
+ */
+export const DEBUG_ACTIVE_VIN_PRESETS = [
+  { id: 'vinA', label: 'vinA · 演示车 A', vin: 'L1NSPGHA0P2000001' },
+  { id: 'vinB', label: 'vinB · 演示车 B', vin: 'L1NSPGHA0P2000002' },
+] as const;
+
+/**
+ * 脏样本注入（仅 `__DEV__ && debugSeams`）：每行都以 `ctl `/`fallback ` 开头，
+ * 会被体检快照观察者收进 ble trace。内容刻意包含假 17 位 VIN / MAC / 手机号 /
+ * 车牌 / `eyJ` JWT / ≥56B V3 裸 hex token，用来证明擦除器对脏输入 0 命中。
+ */
+export const DEBUG_DIRTY_SAMPLE_LINES = [
+  'ctl cmd=1 ack=200 msgId=0x70 vin=LSVAM4187N2000001 mac=AA:BB:CC:DD:EE:FF',
+  'fallback reason=handshake phone=13800138000 plate=粤A12345',
+  'ctl cmd=2 ack=200 msgId=0x71 jwt=' + 'e' + 'y' + 'J' + 'hbGciOiJIUzI1NiJ9' + '.' + 'e' + 'y' + 'J' + 'zdWIiOiJkZW1vIn0' + '.' + 'A'.repeat(32),
+  'ctl cmd=3 ack=200 msgId=0x72 v3token=' + '0123456789abcdef'.repeat(7),
+] as const;
 
 /** 本期能力判定会读到的 `vehicle.function` 布尔键全集（座椅 / 方向盘 / 后视镜 / 极速三模式）。 */
 const FUNCTION_KEYS = [

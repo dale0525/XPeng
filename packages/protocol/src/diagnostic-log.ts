@@ -181,6 +181,15 @@ const SENSITIVE_KEYS = [
   'signature',
   'ticket',
   'camera_live_url',
+  // 三代（V3）密钥材料键名：authKey(32B)/sessionKey(256B)/hmacKey(16B)/keyId(16B)。
+  'authKey',
+  'auth_key',
+  'sessionKey',
+  'session_key',
+  'hmacKey',
+  'hmac_key',
+  'keyId',
+  'key_id',
 ];
 
 /** 正则转义：键名要当字面量匹配，不能当模式用。 */
@@ -276,7 +285,7 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     //   （`(?<![\w-])`），否则 `xp-uid` 会被 `uid` 的子匹配先吃掉一半。
     out = out.replace(
       new RegExp(
-        `(?<![\\w-])(?:${SENSITIVE_KEY_PATTERN.source})"?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s]|$))` +
+        `(?<![\\w-])(?:${SENSITIVE_KEY_PATTERN.source})"?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s)]|$))` +
         `("[^"]*"|'[^']*'|[^\\s,;}"'&]+)`,
         'gi',
       ),
@@ -311,7 +320,7 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     //    类型关键字时保持原样，避免把 `vehicleListLogLine` 里的 `vin=<hash>` 二次哈希。
     out = out.replace(
       new RegExp(
-        `(?<![\\w-])vin\\b["']?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s]|$))` +
+        `(?<![\\w-])vin\\b["']?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s)]|$))` +
         `(?:"([^"]*)"|'([^']*)'|([^\\s,;}"'&]+))`,
         'gi',
       ),
@@ -337,6 +346,10 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     // ⑤ BLE 原始帧：`tx 12B a1b2…` / `rx 24B …`。长度是排查所需，帧内容不是。
     //   必须在 VIN 之前做：一帧 17 字节的十六进制正好是 34 个 hex 字符，边界判断容易误撞。
     out = out.replace(/\b([rt]x)\s+(\d+)B\s+[0-9A-Fa-f]+\b/g, (_m, dir: string, size: string) => `${dir} ${size}B [redacted]`);
+    // ⑤b 三代（V3）裸 hex token 红线：V3 authData/token 是 hex（不是二代 base64 XPBKTH），
+    //    真实 token 布局最小 56B = 112 hex，任何 ≥112 连续 hex 一律当高危材料整段抹掉。
+    //    必须在 VIN/MAC 之前：整段 hex 不能被形状规则拆散。
+    out = out.replace(/(?<![0-9A-Fa-f])[0-9A-Fa-f]{112,}(?![0-9A-Fa-f])/g, 'v3token:***');
     // ⑥ 17 位车架号（VIN 字符集排除 I/O/Q）。小写 VIN 同样要擦：日志里的 vin 大小写不定。
     out = out.replace(/\b[A-HJ-NPR-Z0-9]{17}\b/gi, (vin) => `vin:${shortHash(salt, vin.toLowerCase())}`);
     // ⑦ 蓝牙 MAC：`:` 与 `-` 两种分隔都算（`AA-BB-CC-DD-EE-FF` 是 Windows 侧的常见写法）。

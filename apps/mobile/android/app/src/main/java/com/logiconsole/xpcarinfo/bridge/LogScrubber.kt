@@ -75,6 +75,11 @@ object LogScrubber {
     //    同样排在 VIN/MAC 之前。支持 JSON 引号形态 `{"ki":"0011…"}` / `ed='aabb…'`。
     //    `\b` 前缀保证 `0000ed28…` 这类 UUID 里的 `ed` 不会被误撞。
     private val PRESIGN = Regex("""\b(ki|ed|sn)["']?\s*[:=]\s*["']?[0-9A-Fa-f]+["']?""", IGNORE_CASE)
+    // ③b 三代（V3）裸 hex token 红线：V3 authData/token 是 hex 字符串（不是二代的 base64
+    //    XPBKTH 前缀），无键名时现有形状规则接不住。真实 V3 token 布局
+    //    `indicator(8)|keyId(16)|authKey(32)|message(>=0)` 最小 56B = 112 hex 字符，
+    //    因此任何 ≥112 连续 hex 一律当高危材料整段抹掉（在 VIN/MAC 之前）。
+    private val V3_TOKEN_HEX = Regex("""(?<![0-9A-Fa-f])[0-9A-Fa-f]{112,}(?![0-9A-Fa-f])""")
 
     // ① 多段 Cookie / Set-Cookie：值里天然带 `;`，必须擦到行尾，不能在第一个分号截断。
     private val COOKIE = Regex("""\b(set-cookie|setCookie|cookie)\b\s*[:=][^\r\n]*""", IGNORE_CASE)
@@ -96,6 +101,8 @@ object LogScrubber {
         "signature", "ticket", "camera_live_url",
         "nickName", "nickname", "userName", "username",
         "clientId", "deviceId", "mac", "authDataList",
+        // 三代（V3）密钥材料键名：authKey(32B)/sessionKey(256B)/hmacKey(16B)/keyId(16B)。
+        "authKey", "auth_key", "sessionKey", "session_key", "hmacKey", "hmac_key", "keyId", "key_id",
     )
 
     /**
@@ -113,7 +120,7 @@ object LogScrubber {
 
     private val SENSITIVE = Regex(
         """(?<![\w-])(?:""" + SENSITIVE_KEYS.joinToString("|") { Regex.escape(it) } +
-            """)"?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s]|$))("[^"]*"|'[^']*'|[^\s,;}"'&]+)""",
+            """)"?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s)]|$))("[^"]*"|'[^']*'|[^\s,;}"'&]+)""",
         IGNORE_CASE,
     )
 
@@ -135,7 +142,7 @@ object LogScrubber {
     // 值来自 JS 侧已脱敏日志，原样放行以避免导出时二次哈希、保持哈希一致。
     // 形状声明（`vin:string(17)`）放行，与 SENSITIVE 口径一致。
     private val VIN_KEY = Regex(
-        """(?<![\w-])vin["']?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s]|$))["']?([^"'\s,;&}]+)["']?""",
+        """(?<![\w-])vin["']?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s)]|$))["']?([^"'\s,;&}]+)["']?""",
         IGNORE_CASE,
     )
 
@@ -149,6 +156,7 @@ object LogScrubber {
         out = XPBKTH_B64.replace(out, "XPBKTH:***")
         out = XPBKTH_HEX.replace(out, "XPBKTH:***")
         out = PRESIGN.replace(out) { "${it.groupValues[1]}=***" }
+        out = V3_TOKEN_HEX.replace(out, "v3token:***")
         out = COOKIE.replace(out) { "${it.groupValues[1]}=***" }
         out = BEARER.replace(out, "Bearer ***")
         out = JWT.replace(out, "jwt:***")

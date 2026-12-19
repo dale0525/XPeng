@@ -46,12 +46,21 @@ test('覆盖生效条件是 __DEV__ && debugSeams && DEBUG_TYPE_CODES 三条件'
 
 test('覆盖只派生 capabilityVehicle 的能力判定输入，不改真实车、不碰车控链路', () => {
   const app = read(APP);
-  // 派生对象只替换 vehicleTypeCode；否则原样返回真实 vehicle。
+  // 派生对象在唯一入口用 toKeyTypeCode 把 vehicleTypeCode 归一（carTypeCode → 配置键），
+  // 无覆盖时仍返回真实 vehicle；原值保留给信息行展示（见下方 SettingsScreen 断言）。
   assert.match(
     app,
-    /const capabilityVehicle =[\s\S]{0,160}?vehicleTypeCode: typeOverride[\s\S]{0,40}?: vehicle;/,
-    'capabilityVehicle 必须是非空时换车型码、否则原样返回 vehicle',
+    /const capabilityVehicle = vehicle[\s\S]{0,60}?vehicleTypeCode: toKeyTypeCode\(typeOverride \?\? vehicle\.vehicleTypeCode\)[\s\S]{0,180}?: vehicle;/,
+    'capabilityVehicle 必须在唯一入口用 toKeyTypeCode 归一 vehicleTypeCode',
   );
+  // 归一函数来自 vehicle-capability 真源。
+  assert.match(
+    app,
+    /import \{[^}]*toKeyTypeCode[^}]*\} from '@xpeng\/protocol\/src\/vehicle-capability';/,
+    'App 未从 vehicle-capability 导入 toKeyTypeCode',
+  );
+  // 原值保留用于展示：SettingsScreen 同时收到真实 vehicle 与归一后的 capabilityVehicle。
+  assert.match(app, /<SettingsScreen[\s\S]{0,120}?vehicle=\{vehicle\}/, 'SettingsScreen 未保留真实 vehicle 供信息行展示');
   // 传给 SettingsScreen 的新 prop（能力判定用）；其它组件/后台服务不接这个覆盖。
   assert.match(app, /capabilityVehicle=\{capabilityVehicle \?\? vehicle\}/, 'App 未把 capabilityVehicle 传给 SettingsScreen');
   // 覆盖值经存储键读写；关闭时删键。

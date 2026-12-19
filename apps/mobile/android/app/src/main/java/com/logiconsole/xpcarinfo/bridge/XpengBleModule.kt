@@ -129,6 +129,11 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         var writeId = vehicleWriteId
         var readId = vehicleReadId
         /**
+         * 三代 V3 实验链路（Issue #22）：允许无预设 profile 自发现，匹配失败时把真实
+         * GATT 拓扑回传 JS 后立即 close() 回退云端（绝不盲假定 ED28）。
+         */
+        var v3Discover = false
+        /**
          * 这条链路是否是车辆数字钥匙 GATT 链路。充电桩用 `connectProfile` 显式 profile
          * 建链，收到的字节不是车辆 10B 定长记录，不能在 `incoming` 里交给 observeIncoming
          * 按 auth/msgid 解析（否则会把充电桩字节误当 car_n/0x0800 污染观测）。
@@ -229,7 +234,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 @Suppress("DEPRECATION") g.writeCharacteristic(wr)
             }
             if (!started) close("Characteristic write failed to start")
-            else if (diagnosticsVerbose) observeAuthWrite(bytes)
+            else if (diagnosticsVerbose && vehicleDigitalKey) observeAuthWrite(bytes)
         }
 
         /**
@@ -268,6 +273,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 if (g !== gatt) return@post
                 XpengLog.log("ble", "services discovered status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) { close("Service discovery failed: $status"); return@post }
+                if (v3Discover) { onV3ServicesDiscovered(g); return@post }
                 val byHandle = resolveByHandle(g)
                 val service = byHandle.service ?: g.getService(serviceId)
                 val rd = byHandle.read ?: service?.getCharacteristic(readId)
@@ -310,12 +316,13 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { handler.post {
                 if (g !== gatt || connecting == null) return@post
                 if (descriptor != ccDescriptor && descriptor.uuid != cccdId) return@post
-                if (diagnosticsVerbose) {
+                if (diagnosticsVerbose || v3Discover) {
                     val ok = status == BluetoothGatt.GATT_SUCCESS
                     logBleDiag("gatt services=$servicesSummary mtu=$negotiatedMtu cccd=${if (ok) cccdKind else "fail"}")
                 }
                 if (status != BluetoothGatt.GATT_SUCCESS) close("CCCD write failed: $status") else {
-                    clearDeadline(); val p = connecting; connecting = null; p?.resolve(null)
+                    clearDeadline(); val p = connecting; connecting = null
+                    if (v3Discover) p?.resolve(buildV3Result(g, matched = true)) else p?.resolve(null)
                 }
             } }
             override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) { handler.post {
@@ -348,6 +355,52 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     if (!ok) putInt("status", status)
                 })
             } }
+        }
+
+        /**
+         * 三代 V3 服务发现：复用既有 UUID 无关 GATT 栈。
+         *
+         * - 预设特征（显式 profile 或 ED28 默认）匹配成功 → 继续通知/MTU/CCCD 订阅；
+         * - 匹配失败 → 把真实 Service/Char UUID + properties + negotiatedMtu + cccd 落
+         *   原生明细环（`gatt …` 行）并回传 JS，随后立即 close() 断开回退云端。
+         */
+        private fun onV3ServicesDiscovered(g: BluetoothGatt) {
+            val byHandle = resolveByHandle(g)
+            val service = byHandle.service ?: g.getService(serviceId)
+            val rd = byHandle.read ?: service?.getCharacteristic(readId)
+            val wr = byHandle.write ?: service?.getCharacteristic(writeId)
+            val desc = rd?.getDescriptor(cccdId)
+            servicesSummary = describeGatt(g)
+            if (rd == null || wr == null || desc == null) {
+                cccdKind = "-"
+                logBleDiag("gatt services=$servicesSummary mtu=$negotiatedMtu cccd=$cccdKind")
+                val result = buildV3Result(g, matched = false)
+                clearDeadline()
+                val pending = connecting
+                connecting = null
+                pending?.resolve(result)
+                close("V3 topology recorded (preset not found)")
+                return
+            }
+            readId = rd.uuid
+            writeId = wr.uuid
+            writer = wr
+            if (!g.setCharacteristicNotification(rd, true)) { close("Notification registration failed"); return }
+            cccdKind = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) "indicate" else "notify"
+            ccDescriptor = desc
+            cccdValue = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0)
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            if (!g.requestMtu(160)) close("MTU request failed to start")
+        }
+
+        /** 把当前 GATT 拓扑与协商参数打包回 JS（`matched` 标明是否命中预设 profile）。 */
+        private fun buildV3Result(g: BluetoothGatt, matched: Boolean): WritableMap {
+            val raw = readRawTopology(g)
+            val topology = BleV3Bridge.buildTopology(raw, negotiatedMtu, cccdKind)
+            return Arguments.createMap().apply {
+                putBoolean("matched", matched)
+                putMap("topology", v3TopologyToMap(topology))
+            }
         }
 
         fun incoming(g: BluetoothGatt, uuid: UUID, value: ByteArray) { handler.post {
@@ -487,13 +540,32 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
     /** BluetoothGattCharacteristic 的 properties 位 → 可读名（顺序固定，便于跨次 diff）。 */
     private fun characteristicProps(props: Int): String {
-        val names = ArrayList<String>()
-        if (props and BluetoothGattCharacteristic.PROPERTY_READ != 0) names.add("READ")
-        if (props and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) names.add("WRITE")
-        if (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) names.add("WRITE_NO_RESPONSE")
-        if (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) names.add("NOTIFY")
-        if (props and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) names.add("INDICATE")
+        val names = BleV3Bridge.propertiesToNames(props)
         return if (names.isEmpty()) "-" else names.joinToString(",")
+    }
+
+    /** 纯拓扑 → React Native 可传对象（`GattTopology` 契约字段名）。 */
+    private fun v3TopologyToMap(topology: BleV3Bridge.Topology): WritableMap = Arguments.createMap().apply {
+        val services = Arguments.createArray()
+        for (svc in topology.services) {
+            val chars = Arguments.createArray()
+            for (c in svc.characteristics) {
+                chars.pushMap(Arguments.createMap().apply {
+                    putString("uuid", c.uuid)
+                    putInt("handle", c.handle)
+                    val props = Arguments.createArray()
+                    for (p in c.properties) props.pushString(p)
+                    putArray("properties", props)
+                })
+            }
+            services.pushMap(Arguments.createMap().apply {
+                putString("service", svc.service)
+                putArray("characteristics", chars)
+            })
+        }
+        putArray("services", services)
+        putInt("negotiatedMtu", topology.negotiatedMtu)
+        putString("cccd", topology.cccd)
     }
 
     private fun msgIdHex(id: Int): String = "0x" + id.toString(16).padStart(2, '0')
@@ -741,6 +813,72 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         if (link.gatt == null) link.close("Connection could not start")
     } }
 
+    /**
+     * 三代 V3 实验链路建连（Issue #22 · WP-B）：复用既有 UUID 无关 GATT 栈。
+     *
+     * 与 `connectProfile` 的差别：profile 可缺省（走自发现），且服务发现未命中预设特征时
+     * 不直接 reject，而是 resolve `{ matched: false, topology: … }` 并在原生侧立即 close()，
+     * 由 JS 把真实拓扑写入 `[v3]` 快照后回退云端。
+     */
+    @ReactMethod fun connectV3(
+        mac: String,
+        serviceUuid: String?,
+        writeUuid: String?,
+        readUuid: String?,
+        writeHandle: Double?,
+        readHandle: Double?,
+        timeoutMs: Double,
+        p: Promise,
+    ) { handler.post {
+        if (!ready(p)) return@post
+        if (!BluetoothAdapter.checkBluetoothAddress(mac)) { p.reject("E_ADDRESS", "Invalid BLE address"); return@post }
+        val ms = if (timeoutMs.isFinite() && timeoutMs >= 1) timeoutMs.toLong() else 3000L
+        val service = serviceUuid?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        val write = writeUuid?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        val read = readUuid?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        val link = openLink(mac, p) ?: return@post
+        link.vehicleDigitalKey = false
+        link.v3Discover = true
+        link.serviceId = service ?: vehicleServiceId
+        link.writeId = write ?: vehicleWriteId
+        link.readId = read ?: vehicleReadId
+        link.pendingWriteHandle = writeHandle?.toInt()
+        link.pendingReadHandle = readHandle?.toInt()
+        link.connecting = p; link.armDeadline(ms); link.attemptsLeft = 3
+        try { link.gatt = adapter!!.getRemoteDevice(link.mac).connectGatt(ctx, false, link.callback, BluetoothDevice.TRANSPORT_LE) }
+        catch (e: Exception) { link.close(e.message ?: "Connect failed") }
+        if (link.gatt == null) link.close("Connection could not start")
+    } }
+
+    /** 枚举当前 GATT 拓扑为原始 Service/Char 列表（`buildV3Result` / `dumpV3Topology` 共用）。 */
+    private fun readRawTopology(g: BluetoothGatt): ArrayList<BleV3Bridge.RawService> {
+        val raw = ArrayList<BleV3Bridge.RawService>()
+        for (svc in g.services) {
+            val chars = ArrayList<BleV3Bridge.RawChar>()
+            for (c in svc.characteristics) {
+                chars.add(
+                    BleV3Bridge.RawChar(
+                        uuid = c.uuid.toString(),
+                        handle = c.instanceId,
+                        properties = BleV3Bridge.propertiesToNames(c.properties),
+                    ),
+                )
+            }
+            raw.add(BleV3Bridge.RawService(uuid = svc.uuid.toString(), characteristics = chars))
+        }
+        return raw
+    }
+
+    /** 三代 V3 链路当前拓扑（服务发现后的真实 Service/Char + 协商 MTU + CCCD 类型）。 */
+    @ReactMethod fun dumpV3Topology(mac: String, p: Promise) { handler.post {
+        val link = linkOrReject(mac, p) ?: return@post
+        val g = link.gatt
+        if (g == null) { p.reject("E_NOT_READY", "No GATT link"); return@post }
+        val raw = readRawTopology(g)
+        val topology = BleV3Bridge.buildTopology(raw, link.negotiatedMtu, link.cccdKind)
+        p.resolve(v3TopologyToMap(topology))
+    } }
+
     /** 为一条新链路占位；同一 MAC 已有链路时按 E_BUSY 拒绝，不同 MAC 互不阻塞。 */
     private fun openLink(mac: String, p: Promise): Link? {
         val key = mac.uppercase()
@@ -782,6 +920,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             p.reject("E_HEX", "Invalid hexadecimal frame"); return@post
         }
         val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        // R7：V3 单帧必须放得进协商 MTU（<= negotiatedMtu - 3），超限直接拒绝，绝不盲截断坏帧。
+        if (link.v3Discover && !BleV3Bridge.frameFitsMtu(bytes.size, link.negotiatedMtu)) {
+            p.reject("E_MTU", "Frame exceeds negotiatedMtu - 3"); return@post
+        }
         XpengLog.log("ble", "tx ${bytes.size}B [redacted]")
         link.writes.addLast(Write(bytes, p)); link.drain()
     } }

@@ -29,6 +29,9 @@ import {
   HEALTH_TRACE_MAX_LINES,
   appendTraceLine,
   compactDiagLineForSnapshot,
+  normalizeRangingSummary,
+  normalizeV3CloudKeySurvey,
+  normalizeV3LinkSurvey,
   parseHealthSnapshot,
   renderHealthReport,
   serializeHealthSnapshot,
@@ -40,6 +43,11 @@ import { probeKeyMeta } from './key-meta-probe.ts';
 import { StorageKey, healthSnapshotKey } from './storage-keys.ts';
 import { shortHash } from '@xpeng/protocol/src/diagnostic-log.ts';
 import { bleKeyConfigOf, bleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
+import type {
+  RangingSummary,
+  V3CloudKeySurvey,
+  V3LinkSurvey,
+} from '@xpeng/protocol/src/health-ranging-types.ts';
 
 /** 90 天未更新的桶在初始化时清理。 */
 const HEALTH_BUCKET_RETENTION_MS = 90 * 24 * 3600_000;
@@ -913,6 +921,76 @@ export async function debugApplyTypeCodeOverride(typeCode: string): Promise<void
       // debug 接缝失败静默。
     }
   });
+}
+
+// ---- 多车型适配实验室记录接口（WP-D 真实实现） -------------------------------------
+
+/**
+ * 串行队列内把一个已归一化的三段摘要合并进指定 vin 的桶（不跨 await 交错）。
+ *
+ * 与诊断行观察者同口径：仅当 `activeVin === vin` 时写入（切车/登出/清空后迟到的旧车
+ * 记录直接丢弃，不建桶、不复活旧桶）；写后标脏并走去抖落盘（500ms），LRU ≤8 / 盐分桶 /
+ * 90 天清理由现有 flush/cleanup 路径统一承担。任何异常静默。
+ */
+async function recordSurveyInner(
+  vin: string,
+  apply: (ble: HealthSnapshot['ble']) => void,
+): Promise<void> {
+  try {
+    const id = typeof vin === 'string' ? vin.trim() : '';
+    if (!id || activeVin !== id) return;
+    const saltValue = await ensureSaltInner();
+    if (!saltValue || activeVin !== id) return;
+    const bucket = shortHash(saltValue, id.toLowerCase());
+    await hydrateBucketInner(bucket);
+    if (activeVin !== id) return;
+    const snap = ensureSnapshot(bucket);
+    apply(snap.ble);
+    snap.updatedAt = now();
+    markBucketDirty(bucket);
+  } catch {
+    // 记录失败静默：不影响采集业务与后续报告拼装。
+  }
+}
+
+/**
+ * 二代只测距采集摘要写入：只接受归一化后的纯聚合数值（不落 MAC/VIN/坐标/材料）。
+ * 保持 store 不 import ble 的既有约束，由采集侧调用本函数写入当前活跃车的桶。
+ */
+export function recordRangingSummary(vin: string, summary: RangingSummary): void {
+  const normalized = normalizeRangingSummary(summary);
+  if (!normalized) return;
+  void runExclusive(() =>
+    recordSurveyInner(vin, (ble) => {
+      ble.ranging = normalized;
+    }),
+  );
+}
+
+/**
+ * 三代云端只读凭证探测结果写入：只接受脱敏后的状态/码值/形状，绝不含任何材料明文。
+ */
+export function recordV3CloudKeySurvey(vin: string, survey: V3CloudKeySurvey): void {
+  const normalized = normalizeV3CloudKeySurvey(survey);
+  if (!normalized) return;
+  void runExclusive(() =>
+    recordSurveyInner(vin, (ble) => {
+      ble.v3cloud = normalized;
+    }),
+  );
+}
+
+/**
+ * 三代实车蓝牙链路摘要写入：只接受拓扑/阶段状态/回退原因，绝不含报文内容与材料。
+ */
+export function recordV3LinkSurvey(vin: string, survey: V3LinkSurvey): void {
+  const normalized = normalizeV3LinkSurvey(survey);
+  if (!normalized) return;
+  void runExclusive(() =>
+    recordSurveyInner(vin, (ble) => {
+      ble.v3link = normalized;
+    }),
+  );
 }
 
 // ---- 测试接缝（生产代码不调用）-------------------------------------------------------
