@@ -647,7 +647,8 @@ test('原生 BLE 环增量合并：同一明细只入快照一次，不挤出 ct
   });
   initHealthSnapshotCapture();
   setActiveVehicle(VIN_A);
-  // setActiveVehicle 会先清一次原生环（防旧车残留），测试数据在切车之后再注入。
+  // setActiveVehicle 会串行清一次原生环（防旧车残留），等清环完成后再注入测试数据。
+  await delay(0);
   entries = [
     { seq: 1, line: 'gatt services=3 mtu=160 cccd=indicate' },
     { seq: 2, line: 'auth stage=car_n ok=true authState=- failedReason=-' },
@@ -674,6 +675,7 @@ test('原生 BLE 环增量合并：同一明细只入快照一次，不挤出 ct
   await clearHealthSnapshots();
   assert.equal(clearBleCalls, clearCallsBefore + 1, 'clear 应清空原生环');
   setActiveVehicle(VIN_B);
+  await delay(0);
   entries = [{ seq: 4, line: 'gatt services=1 mtu=200 cccd=fail' }];
   await captureNativeBleTrace(VIN_B);
   await flushHealthSnapshot();
@@ -1021,16 +1023,12 @@ test('并发清空串行化：第二次清空等待第一次完成', async () =>
   assert.deepEqual(remaining, []);
 });
 
-test('loadIndex 代次校验：清空与在途 loadIndex 竞态后 flush 不复活旧桶索引', async () => {
+test('loadIndex 代次校验：清空前在途 init 的 loadIndex 不复活旧索引，清空期间新读盘等待清空结束', async () => {
   const salt = 'b'.repeat(32);
   const oldBucket = shortHash(salt, VIN_A.toLowerCase());
   let releaseFirstIndex!: () => void;
   const firstIndexGate = new Promise<void>((resolve) => {
     releaseFirstIndex = resolve;
-  });
-  let releaseSecondIndex!: () => void;
-  const secondIndexGate = new Promise<void>((resolve) => {
-    releaseSecondIndex = resolve;
   });
   let indexReads = 0;
   const map = new Map<string, string>();
@@ -1055,16 +1053,7 @@ test('loadIndex 代次校验：清空与在途 loadIndex 竞态后 flush 不复�
     storageGet: async (key) => {
       if (key === StorageKey.healthSnapshotIndex) {
         indexReads += 1;
-        const value = map.get(key) ?? null;
-        if (indexReads === 1) {
-          await firstIndexGate;
-          return value;
-        }
-        if (indexReads === 2) {
-          await secondIndexGate;
-          return value;
-        }
-        return map.get(key) ?? null;
+        if (indexReads === 1) await firstIndexGate;
       }
       return map.get(key) ?? null;
     },
@@ -1080,31 +1069,27 @@ test('loadIndex 代次校验：清空与在途 loadIndex 竞态后 flush 不复�
   __resetHealthSnapshotStoreForTest();
   clock = BASE;
   __setHealthSnapshotStoreDepsForTest(deps);
-  // 第一次清空：卡在自己的 index 读取。
-  const pClearA = clearHealthSnapshots();
-  await delay(5);
-  assert.equal(indexReads, 1);
-  // 清空 A 期间启动新 init：它的 loadIndex 卡在第二次 index 读取（旧代次 G1）。
+  // 清空前启动 init：它的 loadIndex 卡在第一次 index 读取（旧代次）。
   initHealthSnapshotCapture();
   await delay(5);
-  assert.equal(indexReads, 2);
+  assert.equal(indexReads, 1);
+  // 清空启动：等待在途 init 看到代次过期退出（不得与 clearChain 互等死锁）。
+  const pClear = clearHealthSnapshots();
+  await delay(5);
+  // 清空期间读盘路径全部被挡住，不得再读旧索引。
+  assert.equal(indexReads, 1, '清空期间不得读旧索引');
   releaseFirstIndex();
-  await pClearA;
-  // 第二次清空：代次再 +1；此时 init 的 loadIndex 仍在途。
-  await clearHealthSnapshots();
-  // 让在途 loadIndex 以旧代次返回。
-  releaseSecondIndex();
-  await delay(10);
-  // 新写一个桶并 flush：旧索引不得被缓存复活。
-  setActiveVehicle(VIN_B);
-  diagLog('ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-');
+  await pClear;
+  // 在途 loadIndex 以旧代次返回后不得缓存/写回旧索引；旧桶/旧索引/旧盐均已删除。
   await flushHealthSnapshot();
+  assert.ok(indexReads >= 1);
   const index = JSON.parse(map.get(StorageKey.healthSnapshotIndex) ?? '[]');
   assert.ok(
     !index.some((entry: { bucket: string }) => entry.bucket === oldBucket),
     '旧桶索引不得复活',
   );
-  assert.equal(map.has(healthSnapshotKey(oldBucket)), false);
+  assert.equal(map.has(healthSnapshotKey(oldBucket)), false, '旧桶键应已删除');
+  assert.notEqual(map.get(StorageKey.healthSnapshotSalt), salt, '旧盐不得保留或复活');
 });
 
 test('captureNativeBleTrace：A→B 切车后迟到调用不串车、不推 B 游标', async () => {
@@ -1237,4 +1222,191 @@ test('flush 写盘期间新脏数据不被抹掉', async () => {
   const snap = parseHealthSnapshot(map.get(healthSnapshotKey(bucket)) ?? null);
   assert.equal(snap?.ble.trace.length, 2, '写盘期间新增的脏行不得丢失');
   assert.match(snap?.ble.trace[1].line ?? '', /cmd=2/);
+});
+
+test('单次清空窗口：旧盐/旧桶/旧索引不复活，清空期间并发 init/ensureSalt/hydrate/capture 等待清空结束且无 isClearing 空隙', async () => {
+  const oldSalt = 'c'.repeat(32);
+  const oldBucket = shortHash(oldSalt, VIN_A.toLowerCase());
+  const map = new Map<string, string>();
+  map.set(StorageKey.healthSnapshotSalt, oldSalt);
+  map.set(
+    healthSnapshotKey(oldBucket),
+    JSON.stringify({
+      v: 1,
+      bucket: oldBucket,
+      updatedAt: BASE,
+      typeCode: 'DF',
+      cloud: { cloudCap: 'cloudcap type=DF src=old seatHeat=1' },
+      ble: { trace: [{ at: BASE, line: 'ctl cmd=7 ack=200 msgId=0x70 controlId=- controlState=-' }] },
+      cloudTrace: [],
+    }),
+  );
+  map.set(
+    StorageKey.healthSnapshotIndex,
+    JSON.stringify([{ bucket: oldBucket, updatedAt: BASE }]),
+  );
+  const getCalls: string[] = [];
+  const setCalls: string[] = [];
+  let releaseRemove!: () => void;
+  const removeGate = new Promise<void>((resolve) => {
+    releaseRemove = resolve;
+  });
+  let removeGateArmed = true;
+  let removeHit!: () => void;
+  const removeHitPromise = new Promise<void>((resolve) => {
+    removeHit = resolve;
+  });
+  const deps: HealthSnapshotStoreDeps = {
+    storageGet: async (key) => {
+      getCalls.push(key);
+      return map.get(key) ?? null;
+    },
+    storageSet: async (key, value) => {
+      setCalls.push(key);
+      map.set(key, value);
+    },
+    storageRemove: async (key) => {
+      if (removeGateArmed && key === healthSnapshotKey(oldBucket)) {
+        removeGateArmed = false;
+        removeHit();
+        await removeGate;
+      }
+      map.delete(key);
+    },
+    recentBleDiag: async () => [],
+    recentBleDiagSince: async (cursor) => ({ seq: cursor, lines: [] }),
+    clearBleDiag: async () => {},
+    now,
+  };
+  __resetHealthSnapshotStoreForTest();
+  clock = BASE;
+  __setHealthSnapshotStoreDepsForTest(deps);
+  const g = globalThis as { __DEV__?: boolean };
+  const previousDev = g.__DEV__;
+  g.__DEV__ = true;
+  try {
+    const pClear = clearHealthSnapshots();
+    // 同步入口即进入清空态：紧接着的并发调用不得在清空窗口内读盘（isClearing 无空隙）。
+    initHealthSnapshotCapture();
+    setActiveVehicle(VIN_A);
+    const pHint = getHealthHintState(VIN_A, 'DF');
+    const pCapture = captureNativeBleTrace(VIN_A);
+    const pAppend = debugAppendTrace(VIN_A);
+    await removeHitPromise;
+    const readsAtGate = getCalls.slice();
+    assert.ok(!readsAtGate.includes(StorageKey.healthSnapshotSalt), '清空窗口内不得读旧盐');
+    assert.ok(
+      !readsAtGate.includes(healthSnapshotKey(oldBucket)),
+      '清空窗口内不得读旧桶',
+    );
+    await delay(10);
+    assert.equal(getCalls.length, readsAtGate.length, '清空暂停期间并发调用不得读盘');
+    assert.equal(map.get(StorageKey.healthSnapshotSalt), oldSalt, '清空尚未删盐');
+    releaseRemove();
+    await pClear;
+    await Promise.all([pHint, pCapture, pAppend]);
+    await flushHealthSnapshot();
+    const saltAfter = map.get(StorageKey.healthSnapshotSalt);
+    assert.notEqual(saltAfter, oldSalt, '旧盐不得保留或复活');
+    assert.equal(map.has(healthSnapshotKey(oldBucket)), false, '旧桶不得复活');
+    const indexAfter = JSON.parse(map.get(StorageKey.healthSnapshotIndex) ?? '[]');
+    assert.ok(
+      !indexAfter.some((entry: { bucket: string }) => entry.bucket === oldBucket),
+      '旧索引不得复活',
+    );
+    assert.ok(!setCalls.includes(healthSnapshotKey(oldBucket)), '清空后不得再写旧桶');
+    assert.equal(await getHealthHintState(VIN_A, 'DF'), 'none', '旧快照内容不得残留');
+  } finally {
+    if (previousDev === undefined) delete g.__DEV__;
+    else g.__DEV__ = previousDev;
+  }
+});
+
+test('切车清环串行：清环延迟时新 B 的 capture 必须等清环完成，A 原生行绝不入 B 桶', async () => {
+  let ring: string[] = [];
+  let releaseClearB!: () => void;
+  const clearBGate = new Promise<void>((resolve) => {
+    releaseClearB = resolve;
+  });
+  let clearCount = 0;
+  let captureCalls = 0;
+  let clearBDone = false;
+  let captureSawRing: string[] = [];
+  const storage = setup({
+    recentBleDiagSince: async (cursor) => {
+      captureCalls += 1;
+      captureSawRing = [...ring];
+      if (ring.length > 0) {
+        return { seq: cursor + ring.length, lines: [...ring] };
+      }
+      return { seq: cursor, lines: [] };
+    },
+    clearBleDiag: async () => {
+      clearCount += 1;
+      if (clearCount === 2) {
+        await clearBGate;
+        clearBDone = true;
+        ring = ['gatt B-new mtu=200'];
+      } else {
+        ring = [];
+      }
+    },
+  });
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  await delay(0);
+  ring = ['gatt A-old mtu=160'];
+  setActiveVehicle(VIN_B);
+  const pB = captureNativeBleTrace(VIN_B);
+  await delay(10);
+  assert.equal(captureCalls, 0, '清环未完成前 B 的 capture 不得读原生环');
+  assert.equal(clearBDone, false);
+  releaseClearB();
+  await pB;
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketB = shortHash(salt, VIN_B.toLowerCase());
+  const snapB = snapshotOf(storage, bucketB);
+  assert.equal(snapB?.ble.trace.length, 1);
+  assert.match(snapB?.ble.trace[0].line ?? '', /B-new/);
+  assert.ok(!(snapB?.ble.trace ?? []).some((l) => l.line.includes('A-old')), 'A 原生行不得入 B 桶');
+  assert.ok(!captureSawRing.some((l) => l.includes('A-old')), 'capture 不得在清环前看到 A 行');
+});
+
+test('captureNativeBleTrace：A→B→A 极快切车（ABA）旧任务不得写桶或推游标', async () => {
+  let releaseA!: () => void;
+  const aGate = new Promise<void>((resolve) => {
+    releaseA = resolve;
+  });
+  const seenCursors: number[] = [];
+  let call = 0;
+  const storage = setup({
+    recentBleDiagSince: async (cursor) => {
+      seenCursors.push(cursor);
+      call += 1;
+      if (call === 1) {
+        await aGate;
+        return { seq: 77, lines: ['gatt A-stale mtu=160'] };
+      }
+      return { seq: cursor + 1, lines: ['gatt A-fresh mtu=160'] };
+    },
+  });
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  const pOld = captureNativeBleTrace(VIN_A);
+  await delay(5);
+  setActiveVehicle(VIN_B);
+  setActiveVehicle(VIN_A);
+  releaseA();
+  await pOld;
+  // 旧任务不得推游标：新 capture 仍从 0 开始，且只收新行。
+  await captureNativeBleTrace(VIN_A);
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const snapA = snapshotOf(storage, bucketA);
+  assert.equal(snapA?.ble.trace.length, 1);
+  assert.match(snapA?.ble.trace[0].line ?? '', /A-fresh/);
+  assert.ok(!(snapA?.ble.trace ?? []).some((l) => l.line.includes('A-stale')));
+  assert.deepEqual(seenCursors, [0, 0], 'ABA 后新 capture 必须从游标 0 开始');
 });
