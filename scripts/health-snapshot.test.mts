@@ -485,7 +485,7 @@ test('summarizeBleInfo：数量/形状/mac 哈希/partNo 存在性/hv 形状，�
   assert.equal(out.slaveCount, 2);
   assert.equal(out.fields, 'hv:string(3),macAddress:string(17),partNo:string(15),slaveMacList:array(2),uid:number,vin:string(17)');
   assert.equal(out.slaveFields, 'mac:string(17),name:string(7)');
-  assert.equal(out.macHash, shortHash('test-salt', FAKE_MAC));
+  assert.equal(out.macHash, shortHash('test-salt', 'aabbccddeeff'));
   assert.ok(/^[0-9a-f]{8}$/.test(out.macHash ?? ''));
   assert.equal(out.hasPartNo, true);
   assert.equal(out.hvShape, 'string(3)');
@@ -501,6 +501,33 @@ test('summarizeBleInfo：数量/形状/mac 哈希/partNo 存在性/hv 形状，�
     hasPartNo: false,
     hvShape: null,
   });
+});
+
+test('summarizeBleInfo：MAC 去分隔符/小写归一后哈希，同安装稳定、跨盐不可关联、只出 8 位 hex', () => {
+  const payloadUpper = { macAddress: 'AA:BB:CC:DD:EE:FF', slaveMacList: [] };
+  const payloadLowerDash = { macAddress: 'aa-bb-cc-dd-ee-ff', slaveMacList: [] };
+  const hashSaltA = (value: string): string => shortHash('salt-install-a', value);
+  const hashSaltB = (value: string): string => shortHash('salt-install-b', value);
+  const a1 = summarizeBleInfo(payloadUpper, hashSaltA);
+  const a2 = summarizeBleInfo(payloadLowerDash, hashSaltA);
+  assert.equal(a1.macHash, a2.macHash, '同一 MAC 不同大小写/分隔符必须同哈希');
+  assert.equal(a1.macHash, shortHash('salt-install-a', 'aabbccddeeff'));
+  assert.match(a1.macHash ?? '', /^[0-9a-f]{8}$/);
+  const b = summarizeBleInfo(payloadUpper, hashSaltB);
+  assert.notEqual(a1.macHash, b.macHash, '跨盐不可关联');
+  const json = JSON.stringify(a1);
+  assert.ok(!json.includes(FAKE_MAC));
+  assert.ok(!json.includes('aabbccddeeff'));
+});
+
+test('summarizeCardInfoOwn：cardNo 哈希只出 8 位 hex 且跨盐不可关联', () => {
+  const payload = { cardList: [{ cardNo: '6222000012345678', status: 1 }] };
+  const a = summarizeCardInfoOwn(payload, (v) => shortHash('salt-a', v));
+  const b = summarizeCardInfoOwn(payload, (v) => shortHash('salt-b', v));
+  assert.match(a.cardNoHashes[0] ?? '', /^[0-9a-f]{8}$/);
+  assert.match(b.cardNoHashes[0] ?? '', /^[0-9a-f]{8}$/);
+  assert.notEqual(a.cardNoHashes[0], b.cardNoHashes[0]);
+  assert.ok(!JSON.stringify(a).includes('6222000012345678'));
 });
 
 // ── 6. 报告渲染 ──
@@ -634,6 +661,67 @@ test('renderHealthReport：unsupported 车型输出 cloudkey 摘要段（无原�
   assert.ok(report.includes('slaveFields=mac:string(17),name:string(4)'));
   assert.ok(report.includes('mac=7f3a1b02'));
   assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
+});
+
+test('renderHealthReport：cloudkey 分段控长，优先保留 bleinfo/cards 且不截半个字段形状', () => {
+  const longFields = Array.from({ length: 40 }, (_, i) => `field_${i}:string(${i + 1})`).join(',');
+  const snap = baseSnapshot({
+    typeCode: 'FE',
+    cloud: {
+      keyMeta: {
+        at: NOW,
+        result: 'ok',
+        createCheck: { hasBleKey: true, hasNfcPhoneKey: false, fields: longFields },
+        cardInfo: {
+          cardCount: 2,
+          fields: 'cardNo:string(16),nickName:string(2),status:number',
+          cardNoHashes: ['4a1c9f02'],
+          statuses: [1, 0],
+        },
+        bleInfo: {
+          slaveCount: 2,
+          fields:
+            'hv:string(3),macAddress:string(17),partNo:string(15),slaveMacList:array(2),uid:number,vin:string(17)',
+          slaveFields: 'mac:string(17),name:string(4)',
+          macHash: '7f3a1b02',
+          hasPartNo: true,
+          hvShape: 'string(3)',
+        },
+      },
+    },
+    ble: {
+      cap: {
+        typeCode: 'FE',
+        bleKeyVersion: 3,
+        mtu: 200,
+        findCar: true,
+        mqttTrunk: true,
+        tier: 'unsupported',
+        at: NOW,
+      },
+      trace: [],
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+    capturedAt: NOW,
+    modelName: 'G7',
+    typeCode: 'FE',
+    snapshot: snap,
+  });
+  const keyLine = report.split('\n').find((line) => line.startsWith('cloudkey: '));
+  assert.ok(keyLine, '报告缺少 cloudkey 行');
+  assert.ok(keyLine!.length <= 400, `cloudkey 行超长：${keyLine!.length}`);
+  assert.ok(keyLine!.includes('bleinfo slaves=2'), '超长时丢失 bleinfo');
+  assert.ok(keyLine!.includes('mac=7f3a1b02'), '超长时丢失 bleinfo mac');
+  assert.ok(keyLine!.includes('cards=2'), '超长时丢失 cards 摘要');
+  assert.ok(keyLine!.includes('cardNo:string(16)'), '超长时丢失 cards 字段形状');
+  // 任何 `name:type(n)` 形状都必须是完整的，不得出现 `vin:string(1` 这类截断。
+  for (const token of keyLine!.match(/[A-Za-z0-9_]+:string\(\d+\)?/g) ?? []) {
+    assert.match(token, /:string\(\d+\)$/, `字段形状被截断：${token}`);
+  }
+  assert.ok(!keyLine!.includes('vin:string(1)'), '字段形状被二次改写');
 });
 
 test('renderHealthReport：remotecap error 行保留 shape=', () => {

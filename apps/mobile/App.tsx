@@ -66,6 +66,7 @@ import {
   buildHealthReport,
   clearHealthSnapshots,
   debugAppendTrace,
+  debugApplyTypeCodeOverride,
   flushHealthSnapshot,
   getHealthHintState,
   initHealthSnapshotCapture,
@@ -890,6 +891,7 @@ function Shell() {
       // 登出/登录失效（C2）：清空体检快照桶与索引，不残留上一个账号的采集数据。
       if (prevSessionKind === 'active') {
         setActiveVehicle(null);
+        setLastReportPreview(null);
         void clearHealthSnapshots().catch(() => {});
       }
       return;
@@ -905,6 +907,8 @@ function Shell() {
       setVehicle(selected);
       vehicleRef.current = selected;
       vehicleOwnerUid.current = uid;
+      // 单车 Demo 也要设活跃车：否则诊断观察者不建桶，体检快照/cloudcap 永远采不到。
+      setActiveVehicle(selected?.vin ?? null);
       setProfile(demo.getProfile());
       setStatus(demo.getStatus());
       setLink('online');
@@ -1275,10 +1279,14 @@ function Shell() {
   const copyHealthReport = useCallback(async (): Promise<void> => {
     if (reportBusy) return;
     const v = vehicleRef.current;
-    if (!v) return;
+    if (!v) {
+      setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+      return;
+    }
     setReportBusy(true);
     try {
       await ensureRemoteCapabilities();
+      await flushHealthSnapshot();
       const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
       const hintState = await getHealthHintState(v.vin, code);
       if (hintState === 'none') {
@@ -1292,6 +1300,10 @@ function Shell() {
         appVersion: updater.version?.versionName ?? '—',
         appVersionCode: updater.version?.versionCode,
       });
+      if (!report.trim()) {
+        setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+        return;
+      }
       const written = await copyReportToClipboard(report);
       if (debugSeamsOn) setLastReportPreview(report);
       const chars = written > 0 ? written : report.length;
@@ -1308,10 +1320,14 @@ function Shell() {
   const shareHealthReport = useCallback(async (): Promise<void> => {
     if (reportBusy) return;
     const v = vehicleRef.current;
-    if (!v) return;
+    if (!v) {
+      setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+      return;
+    }
     setReportBusy(true);
     try {
       await ensureRemoteCapabilities();
+      await flushHealthSnapshot();
       const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
       const hintState = await getHealthHintState(v.vin, code);
       if (hintState === 'none') {
@@ -1325,6 +1341,10 @@ function Shell() {
         appVersion: updater.version?.versionName ?? '—',
         appVersionCode: updater.version?.versionCode,
       });
+      if (!report.trim()) {
+        setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+        return;
+      }
       if (debugSeamsOn) setLastReportPreview(report);
       await Share.share({ title: '小鹏友车型体检报告', message: report });
     } catch (e) {
@@ -1399,6 +1419,7 @@ function Shell() {
       await clearLog();
       // C2：清空日志同时清空体检快照桶与索引，提示回到空态。
       await clearHealthSnapshots().catch(() => {});
+      setLastReportPreview(null);
       setNotice('日志已清空');
     } catch (e) {
       setNotice(`清空失败：${e instanceof Error ? e.message : String(e)}`);
@@ -1523,7 +1544,15 @@ function Shell() {
     } else {
       native.storageRemove(StorageKey.debugVehicleTypeOverride).catch(() => {});
     }
-  }, []);
+    // 调试接缝：同步把体检快照的 ble.cap/typeCode 切到模拟车型（纯查表、零 BLE 动作），
+    // 否则 FE 等 unsupported 车型的 cap 断言拿不到快照里的 bleKeyVersion/mtu/tier。
+    if (debugSeamsOn) {
+      const targetCode = code || vehicleRef.current?.vehicleTypeCode || '';
+      void debugApplyTypeCodeOverride(targetCode)
+        .then(() => refreshHealthHint())
+        .catch(() => {});
+    }
+  }, [debugSeamsOn, refreshHealthHint]);
 
   const debugRemoteStart = useCallback(
     (kind: DebugInjectKind) => {

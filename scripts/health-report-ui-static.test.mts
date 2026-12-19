@@ -174,6 +174,8 @@ test('调试接缝：debugSeams 守卫内追加 debug-health-trace 与 debug-hea
   // 预览仅 lastReportPreview 非空时渲染，内容为报告文本。
   assert.match(src, /\{lastReportPreview \? \(/);
   assert.match(src, /\{lastReportPreview\}/);
+  // Release/无 props 时整张调试卡不渲染（避免空卡）。
+  assert.match(src, /\{onDebugHealthTrace \|\| lastReportPreview \? \(/);
 });
 
 test('沿用 no-dynamic-classname 口径：无 hex 颜色、无动态 className、无车型码字面量', () => {

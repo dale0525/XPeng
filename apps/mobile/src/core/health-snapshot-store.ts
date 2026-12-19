@@ -8,6 +8,10 @@
  *
  * 所有存储/解析/网络失败一律静默（内存态继续工作，报告仍可从内存拼装）；落盘按 500ms
  * 去抖合并；桶键 `diag.health.<8hex>`（安装级盐 + VIN 小写哈希），键与 JSON 均不含明文 VIN。
+ *
+ * 并发约定：`storeGeneration` 在清空/重置时单调递增，所有跨 await 的异步写入在每个
+ * await 后校验 generation 与 activeVin，旧账号/清空后返回不得写回旧桶或 scheduleFlush；
+ * `activeResolving` 绑定 vin，切车后旧解析不得卡住新车的 activeBucket。
  */
 import { redactor, setDiagLineObserver } from './diag.ts';
 import {
@@ -27,7 +31,7 @@ import {
 import { probeKeyMeta } from './key-meta-probe.ts';
 import { StorageKey, healthSnapshotKey } from './storage-keys.ts';
 import { shortHash } from '@xpeng/protocol/src/diagnostic-log.ts';
-import { bleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
+import { bleKeyConfigOf, bleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
 
 /** 90 天未更新的桶在初始化时清理。 */
 const HEALTH_BUCKET_RETENTION_MS = 90 * 24 * 3600_000;
@@ -53,12 +57,19 @@ interface BucketIndexEntry {
   updatedAt: number;
 }
 
+export interface NativeBleDiagBatch {
+  seq: number;
+  lines: string[];
+}
+
 /** 可注入的运行时依赖（Node 单测注入；生产从 `./native` 惰性取）。 */
 export interface HealthSnapshotStoreDeps {
   storageGet(key: string): Promise<string | null>;
   storageSet(key: string, value: string): Promise<void>;
   storageRemove(key: string): Promise<void>;
   recentBleDiag(): Promise<string[]>;
+  recentBleDiagSince?(seq: number): Promise<NativeBleDiagBatch>;
+  clearBleDiag?(): Promise<void>;
   now(): number;
 }
 
@@ -69,6 +80,18 @@ interface NativeHealthBridge {
     storageRemove?(key: string): Promise<void>;
   };
   recentBleDiag?(): Promise<string[]>;
+  recentBleDiagSince?(seq: number): Promise<NativeBleDiagBatch>;
+  clearBleDiag?(): Promise<void>;
+}
+
+interface ResolvedDeps {
+  storageGet(key: string): Promise<string | null>;
+  storageSet(key: string, value: string): Promise<void>;
+  storageRemove(key: string): Promise<void>;
+  recentBleDiag(): Promise<string[]>;
+  recentBleDiagSince: ((seq: number) => Promise<NativeBleDiagBatch>) | null;
+  clearBleDiag(): Promise<void>;
+  now(): number;
 }
 
 let nativeBridgeCache: NativeHealthBridge | null | undefined;
@@ -88,7 +111,7 @@ function loadNativeBridge(): NativeHealthBridge | null {
 
 let depsOverride: Partial<HealthSnapshotStoreDeps> | null = null;
 
-function runtime(): HealthSnapshotStoreDeps {
+function runtime(): ResolvedDeps {
   const override = depsOverride;
   const bridge = override ? null : loadNativeBridge();
   const nativeStorage = bridge?.native;
@@ -99,6 +122,14 @@ function runtime(): HealthSnapshotStoreDeps {
     : null;
   const nativeRecent =
     bridge && typeof bridge.recentBleDiag === 'function' ? bridge.recentBleDiag.bind(bridge) : null;
+  const nativeRecentSince =
+    bridge && typeof bridge.recentBleDiagSince === 'function'
+      ? bridge.recentBleDiagSince.bind(bridge)
+      : null;
+  const nativeClearBleDiag =
+    bridge && typeof bridge.clearBleDiag === 'function'
+      ? bridge.clearBleDiag.bind(bridge)
+      : null;
   return {
     storageGet: override?.storageGet ?? (nativeGet ? (key) => nativeGet(key) : async () => null),
     storageSet:
@@ -106,6 +137,11 @@ function runtime(): HealthSnapshotStoreDeps {
     storageRemove:
       override?.storageRemove ?? (nativeRemove ? (key) => nativeRemove(key) : async () => {}),
     recentBleDiag: override?.recentBleDiag ?? (nativeRecent ? () => nativeRecent() : async () => []),
+    recentBleDiagSince:
+      override?.recentBleDiagSince ??
+      (nativeRecentSince ? (seq) => nativeRecentSince(seq) : null),
+    clearBleDiag:
+      override?.clearBleDiag ?? (nativeClearBleDiag ? () => nativeClearBleDiag() : async () => {}),
     now: override?.now ?? (() => Date.now()),
   };
 }
@@ -140,14 +176,9 @@ async function safeRemove(key: string): Promise<void> {
   }
 }
 
-async function readRecentBleDiag(): Promise<string[]> {
-  try {
-    const lines = await runtime().recentBleDiag();
-    if (!Array.isArray(lines)) return [];
-    return lines.filter((line): line is string => typeof line === 'string');
-  } catch {
-    return [];
-  }
+function filterLines(lines: unknown): string[] {
+  if (!Array.isArray(lines)) return [];
+  return lines.filter((line): line is string => typeof line === 'string');
 }
 
 // ---- 模块级状态 -----------------------------------------------------------------------
@@ -156,6 +187,7 @@ const buckets = new Map<string, HealthSnapshot>();
 const loadedBuckets = new Set<string>();
 const loadingBuckets = new Map<string, Promise<void>>();
 const dirtyBuckets = new Set<string>();
+const keyMetaInflight = new Map<string, Promise<void>>();
 
 let salt: string | null = null;
 let saltTask: Promise<string> | null = null;
@@ -165,7 +197,19 @@ let initTask: Promise<void> | null = null;
 let activeVin: string | null = null;
 let activeBucket: string | null = null;
 let activeResolving: Promise<void> | null = null;
+let activeResolvingVin: string | null = null;
 const pendingActive: string[] = [];
+
+/** 单调递增代次：清空/重置时 +1；异步写入在每个 await 后校验它。 */
+let storeGeneration = 0;
+/** 清空进行中：阻止新的去抖/落盘把旧桶写回。 */
+let clearing = false;
+/** 原生 BLE 环全局游标（环只有一份，保证同一原生明细只入快照一次）。 */
+let nativeBleDiagCursor = 0;
+/** 旧版全量接口（无 recentBleDiagSince）的重叠去重快照。 */
+let legacyNativeSnapshot: string[] = [];
+/** 串行化落盘，防并发 flush 把 index 乱序覆盖。 */
+let flushChain: Promise<void> = Promise.resolve();
 
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -201,9 +245,11 @@ function generateSalt(): string {
 function ensureSalt(): Promise<string> {
   if (salt) return Promise.resolve(salt);
   if (saltTask) return saltTask;
-  saltTask = (async (): Promise<string> => {
+  const gen = storeGeneration;
+  const task = (async (): Promise<string> => {
     try {
       const stored = await safeGet(StorageKey.healthSnapshotSalt);
+      if (gen !== storeGeneration) return '';
       const trimmed = typeof stored === 'string' ? stored.trim() : '';
       if (/^[0-9a-f]{16,}$/i.test(trimmed)) {
         salt = trimmed;
@@ -212,15 +258,18 @@ function ensureSalt(): Promise<string> {
     } catch {
       // 读失败按未生成处理。
     }
+    if (gen !== storeGeneration) return '';
     if (salt) return salt;
     const generated = generateSalt();
     salt = generated;
     await safeSet(StorageKey.healthSnapshotSalt, generated);
     return generated;
-  })().finally(() => {
-    saltTask = null;
+  })();
+  saltTask = task;
+  void task.finally(() => {
+    if (saltTask === task) saltTask = null;
   });
-  return saltTask;
+  return task;
 }
 
 async function loadIndex(): Promise<BucketIndexEntry[]> {
@@ -252,10 +301,12 @@ async function hydrateBucket(bucket: string): Promise<void> {
   if (loadedBuckets.has(bucket)) return;
   const inflight = loadingBuckets.get(bucket);
   if (inflight) return inflight;
+  const gen = storeGeneration;
   const task = (async (): Promise<void> => {
     try {
       if (!dirtyBuckets.has(bucket)) {
         const raw = await safeGet(healthSnapshotKey(bucket));
+        if (gen !== storeGeneration) return;
         const parsed = parseHealthSnapshot(raw);
         if (parsed && parsed.bucket === bucket && !dirtyBuckets.has(bucket) && !buckets.has(bucket)) {
           buckets.set(bucket, parsed);
@@ -264,22 +315,27 @@ async function hydrateBucket(bucket: string): Promise<void> {
     } catch {
       // 读/解析失败当空桶。
     } finally {
-      loadedBuckets.add(bucket);
-      loadingBuckets.delete(bucket);
+      if (gen === storeGeneration) loadedBuckets.add(bucket);
     }
   })();
   loadingBuckets.set(bucket, task);
+  void task.finally(() => {
+    if (loadingBuckets.get(bucket) === task) loadingBuckets.delete(bucket);
+  });
   return task;
 }
 
 /** 初始化时清理：90 天过期桶 + LRU ≤8 桶。 */
 async function cleanupBuckets(): Promise<void> {
+  const gen = storeGeneration;
   const entries = await loadIndex();
+  if (gen !== storeGeneration) return;
   const nowMs = now();
   const kept: BucketIndexEntry[] = [];
   for (const entry of entries) {
     if (nowMs - entry.updatedAt > HEALTH_BUCKET_RETENTION_MS) {
       await safeRemove(healthSnapshotKey(entry.bucket));
+      if (gen !== storeGeneration) return;
       buckets.delete(entry.bucket);
       loadedBuckets.delete(entry.bucket);
     } else {
@@ -290,6 +346,7 @@ async function cleanupBuckets(): Promise<void> {
   const finalEntries = kept.slice(0, HEALTH_BUCKET_MAX);
   for (const old of kept.slice(HEALTH_BUCKET_MAX)) {
     await safeRemove(healthSnapshotKey(old.bucket));
+    if (gen !== storeGeneration) return;
     buckets.delete(old.bucket);
     loadedBuckets.delete(old.bucket);
   }
@@ -298,6 +355,7 @@ async function cleanupBuckets(): Promise<void> {
 }
 
 function scheduleFlush(): void {
+  if (clearing) return;
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = setTimeout(() => {
     flushTimer = null;
@@ -338,13 +396,15 @@ function ensureActiveBucket(): Promise<void> | null {
   const vin = activeVin;
   if (!vin) return null;
   if (activeBucket) return Promise.resolve();
-  if (activeResolving) return activeResolving;
+  if (activeResolving && activeResolvingVin === vin) return activeResolving;
+  const gen = storeGeneration;
   const task = (async (): Promise<void> => {
     try {
       const saltValue = await ensureSalt();
+      if (gen !== storeGeneration || activeVin !== vin) return;
       const bucket = shortHash(saltValue, vin.toLowerCase());
       await hydrateBucket(bucket);
-      if (activeVin !== vin) return;
+      if (gen !== storeGeneration || activeVin !== vin) return;
       activeBucket = bucket;
       drainPendingActive();
     } catch {
@@ -352,8 +412,12 @@ function ensureActiveBucket(): Promise<void> | null {
     }
   })();
   activeResolving = task;
+  activeResolvingVin = vin;
   void task.finally(() => {
-    if (activeResolving === task) activeResolving = null;
+    if (activeResolving === task) {
+      activeResolving = null;
+      if (activeResolvingVin === vin) activeResolvingVin = null;
+    }
   });
   return task;
 }
@@ -379,11 +443,15 @@ function handleDiagLine(line: string): void {
 
 /**
  * App 挂载调用一次：注册诊断行观察者、读取/创建安装盐、清理过期与超限桶。
- * 重复调用幂等；内部失败一律静默。
+ * 重复调用幂等（StrictMode/重复挂载不会并发跑两次初始化）；内部失败一律静默。
  */
 export function initHealthSnapshotCapture(): void {
   try {
     setDiagLineObserver(handleDiagLine);
+    if (initTask) {
+      if (activeVin) void ensureActiveBucket();
+      return;
+    }
     initTask = (async (): Promise<void> => {
       try {
         await ensureSalt();
@@ -408,7 +476,16 @@ export function setActiveVehicle(vin: string | null): void {
     }
     activeVin = normalized;
     activeBucket = null;
+    // 旧 vin 的解析任务即使还没结束也不得阻塞新 vin；它回来后会因 activeVin 不符而放弃。
+    activeResolving = null;
+    activeResolvingVin = null;
     pendingActive.length = 0;
+    // 切车/登出：清掉原生 BLE 环与游标，旧车原生明细不得带入新车桶。
+    nativeBleDiagCursor = 0;
+    legacyNativeSnapshot = [];
+    void runtime()
+      .clearBleDiag()
+      .catch(() => {});
     if (normalized) void ensureActiveBucket();
   } catch {
     // 切车失败静默。
@@ -416,17 +493,59 @@ export function setActiveVehicle(vin: string | null): void {
 }
 
 /**
- * 拉取原生 BLE 明细环（gatt / auth / msgid）并入指定 vin 的桶；`ble.ts` 在每次
- * `executeV2` 收尾调用。原生不可用/失败返回空，静默。
+ * 拉取原生 BLE 明细环（gatt / auth / msgid）的新增行并入指定 vin 的桶；`ble.ts` 在每次
+ * `executeV2` 收尾调用。按全局游标增量合并，同一原生明细只进快照一次，多次车控不会把
+ * 既有 ctl/fallback 挤出。原生不可用/失败返回空，静默。
  */
 export async function captureNativeBleTrace(vin: string): Promise<void> {
   try {
     const id = typeof vin === 'string' ? vin.trim() : '';
     if (!id) return;
+    const gen = storeGeneration;
     const saltValue = await ensureSalt();
+    if (gen !== storeGeneration) return;
     const bucket = shortHash(saltValue, id.toLowerCase());
     await hydrateBucket(bucket);
-    const lines = await readRecentBleDiag();
+    if (gen !== storeGeneration) return;
+    const deps = runtime();
+    let lines: string[] = [];
+    let nextSeq = nativeBleDiagCursor;
+    if (deps.recentBleDiagSince) {
+      const cursor = nativeBleDiagCursor;
+      const batch = await deps.recentBleDiagSince(cursor);
+      if (gen !== storeGeneration) return;
+      lines = filterLines(batch?.lines);
+      nextSeq =
+        typeof batch?.seq === 'number' && Number.isFinite(batch.seq) && batch.seq >= cursor
+          ? batch.seq
+          : cursor;
+      legacyNativeSnapshot = [];
+    } else {
+      const all = await deps.recentBleDiag();
+      if (gen !== storeGeneration) return;
+      const rawLines = filterLines(all);
+      // 旧接口只给最近窗口：按与上次窗口的最大后缀重叠去重，只取新增尾部。
+      let overlap = 0;
+      const maxOverlap = Math.min(legacyNativeSnapshot.length, rawLines.length);
+      for (let k = maxOverlap; k > 0; k -= 1) {
+        let same = true;
+        for (let i = 0; i < k; i += 1) {
+          if (legacyNativeSnapshot[legacyNativeSnapshot.length - k + i] !== rawLines[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          overlap = k;
+          break;
+        }
+      }
+      lines = rawLines.slice(overlap);
+      legacyNativeSnapshot = rawLines.slice(-NATIVE_BLE_TRACE_LIMIT);
+      nextSeq = nativeBleDiagCursor;
+    }
+    if (gen !== storeGeneration) return;
+    nativeBleDiagCursor = nextSeq;
     if (lines.length === 0) return;
     const snap = ensureSnapshot(bucket);
     for (const raw of lines.slice(-NATIVE_BLE_TRACE_LIMIT)) {
@@ -450,7 +569,8 @@ export async function captureNativeBleTrace(vin: string): Promise<void> {
 
 /**
  * unsupported 车型的云端钥匙元数据概况探测（节流 24h/6h；失败静默）。
- * 只调 `probeKeyMeta` 的 3 个只读白名单路径，`call` 由 App 注入（本模块不依赖 session）。
+ * 只调 `probeKeyMeta` 的 3 个只读白名单路径，`call` 由 App 注入（本模块不依赖 session）；
+ * 哈希由安装级随机盐 `diag.health.salt` 派生；同一 bucket 的并发探测去重。
  */
 export async function probeUnsupportedKeyMeta(
   vin: string,
@@ -462,43 +582,61 @@ export async function probeUnsupportedKeyMeta(
     if (!id || typeof call !== 'function') return;
     const tier = bleTier(typeCode);
     if (tier !== 'unsupported') return;
+    const gen = storeGeneration;
     const saltValue = await ensureSalt();
+    if (gen !== storeGeneration) return;
     const bucket = shortHash(saltValue, id.toLowerCase());
-    await hydrateBucket(bucket);
-    const existingSnap = buckets.get(bucket);
-    const existing = existingSnap?.cloud.keyMeta;
-    const attemptAt = now();
-    if (
-      !shouldProbeKeyMeta({
-        tier,
-        lastAttemptAt: existing?.at ?? null,
-        lastResult: existing?.result ?? null,
-        now: attemptAt,
-      })
-    ) {
-      return;
-    }
-    let result: KeyMetaSnapshot | null = null;
-    try {
-      result = await probeKeyMeta(call, id);
-    } catch {
-      result = null;
-    }
-    const snap = ensureSnapshot(bucket);
-    snap.cloud.keyMeta = result ? { ...result, at: now() } : { at: now(), result: 'error' };
-    const code = typeof typeCode === 'string' ? typeCode.trim().slice(0, 16) : '';
-    if (code) snap.typeCode = code;
-    snap.updatedAt = now();
-    dirtyBuckets.add(bucket);
-    scheduleFlush();
+    const inflight = keyMetaInflight.get(bucket);
+    if (inflight) return inflight;
+    const task = (async (): Promise<void> => {
+      try {
+        await hydrateBucket(bucket);
+        if (gen !== storeGeneration) return;
+        const existingSnap = buckets.get(bucket);
+        const existing = existingSnap?.cloud.keyMeta;
+        const attemptAt = now();
+        if (
+          !shouldProbeKeyMeta({
+            tier,
+            lastAttemptAt: existing?.at ?? null,
+            lastResult: existing?.result ?? null,
+            now: attemptAt,
+          })
+        ) {
+          return;
+        }
+        let result: KeyMetaSnapshot | null = null;
+        try {
+          result = await probeKeyMeta(call, id, (value) => shortHash(saltValue, value));
+        } catch {
+          result = null;
+        }
+        if (gen !== storeGeneration) return;
+        const snap = ensureSnapshot(bucket);
+        snap.cloud.keyMeta = result ? { ...result, at: now() } : { at: now(), result: 'error' };
+        const code = typeof typeCode === 'string' ? typeCode.trim().slice(0, 16) : '';
+        if (code) snap.typeCode = code;
+        snap.updatedAt = now();
+        dirtyBuckets.add(bucket);
+        scheduleFlush();
+      } catch {
+        // 探测失败静默：不写任何原始响应、不影响 UI。
+      }
+    })();
+    keyMetaInflight.set(bucket, task);
+    void task.finally(() => {
+      if (keyMetaInflight.get(bucket) === task) keyMetaInflight.delete(bucket);
+    });
+    return task;
   } catch {
     // 探测失败静默：不写任何原始响应、不影响 UI。
   }
 }
 
-/** 强制把脏桶落盘（报告前 / 切后台 / 清空前）；失败静默。 */
-export async function flushHealthSnapshot(): Promise<void> {
+/** 落盘实现（由 `flushHealthSnapshot` 串行调用）；每个 await 后校验 generation。 */
+async function flushHealthSnapshotInner(): Promise<void> {
   try {
+    if (clearing) return;
     if (initTask) {
       try {
         await initTask;
@@ -506,6 +644,7 @@ export async function flushHealthSnapshot(): Promise<void> {
         // 忽略初始化失败
       }
     }
+    if (clearing) return;
     if (activeVin) {
       const resolving = ensureActiveBucket();
       if (resolving) {
@@ -516,14 +655,18 @@ export async function flushHealthSnapshot(): Promise<void> {
         }
       }
     }
+    const gen = storeGeneration;
+    if (clearing || gen !== storeGeneration) return;
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
     if (dirtyBuckets.size === 0) return;
     const entries = [...(await loadIndex())];
+    if (clearing || gen !== storeGeneration) return;
     const dirty = [...dirtyBuckets];
     for (const bucket of dirty) {
+      if (clearing || gen !== storeGeneration) return;
       const snap = buckets.get(bucket);
       if (!snap) {
         dirtyBuckets.delete(bucket);
@@ -532,6 +675,7 @@ export async function flushHealthSnapshot(): Promise<void> {
       const updatedAt = snap.updatedAt || now();
       const json = serializeHealthSnapshot({ ...snap, updatedAt });
       const written = await safeSet(healthSnapshotKey(bucket), json);
+      if (clearing || gen !== storeGeneration) return;
       if (!written) continue;
       dirtyBuckets.delete(bucket);
       const entry: BucketIndexEntry = { bucket, updatedAt };
@@ -539,10 +683,12 @@ export async function flushHealthSnapshot(): Promise<void> {
       if (idx >= 0) entries[idx] = entry;
       else entries.push(entry);
     }
+    if (clearing || gen !== storeGeneration) return;
     entries.sort((a, b) => b.updatedAt - a.updatedAt);
     const kept = entries.slice(0, HEALTH_BUCKET_MAX);
     for (const old of entries.slice(HEALTH_BUCKET_MAX)) {
       await safeRemove(healthSnapshotKey(old.bucket));
+      if (clearing || gen !== storeGeneration) return;
       buckets.delete(old.bucket);
       loadedBuckets.delete(old.bucket);
       dirtyBuckets.delete(old.bucket);
@@ -554,44 +700,102 @@ export async function flushHealthSnapshot(): Promise<void> {
   }
 }
 
-/** 清空全部快照桶、索引与安装盐（「清空日志」与登出时调用，C2）。 */
+/** 强制把脏桶落盘（报告前 / 切后台 / 清空前）；失败静默。并发调用串行化。 */
+export function flushHealthSnapshot(): Promise<void> {
+  const run = flushChain.then(
+    () => flushHealthSnapshotInner(),
+    () => flushHealthSnapshotInner(),
+  );
+  flushChain = run.catch(() => {});
+  return run;
+}
+
+/** 清空全部快照桶、索引、安装盐、游标与原生环（「清空日志」与登出时调用，C2）。 */
 export async function clearHealthSnapshots(): Promise<void> {
   try {
+    storeGeneration += 1;
+    clearing = true;
+    const pendingInit = initTask;
+    const pendingSalt = saltTask;
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
+    }
+    // 等在途初始化/盐/落盘结束：它们会在下一个 await 后看到 generation 变化并放弃。
+    try {
+      await flushChain;
+    } catch {
+      // 忽略
+    }
+    if (pendingInit) {
+      try {
+        await pendingInit;
+      } catch {
+        // 忽略
+      }
+    }
+    if (pendingSalt) {
+      try {
+        await pendingSalt;
+      } catch {
+        // 忽略
+      }
     }
     const targets = new Set<string>();
     for (const bucket of buckets.keys()) targets.add(bucket);
     for (const bucket of loadedBuckets) targets.add(bucket);
     for (const bucket of dirtyBuckets) targets.add(bucket);
     for (const entry of await loadIndex()) targets.add(entry.bucket);
-    for (const bucket of targets) await safeRemove(healthSnapshotKey(bucket));
-    await safeRemove(StorageKey.healthSnapshotIndex);
-    await safeRemove(StorageKey.healthSnapshotSalt);
+    // await 期间可能又有新桶进入内存，补收一遍。
+    for (const bucket of buckets.keys()) targets.add(bucket);
+    for (const bucket of loadedBuckets) targets.add(bucket);
+    for (const bucket of dirtyBuckets) targets.add(bucket);
     buckets.clear();
     loadedBuckets.clear();
     loadingBuckets.clear();
     dirtyBuckets.clear();
+    keyMetaInflight.clear();
     pendingActive.length = 0;
     indexCache = [];
     salt = null;
     saltTask = null;
     activeBucket = null;
     activeResolving = null;
+    activeResolvingVin = null;
     initTask = null;
+    nativeBleDiagCursor = 0;
+    legacyNativeSnapshot = [];
+    for (const bucket of targets) await safeRemove(healthSnapshotKey(bucket));
+    await safeRemove(StorageKey.healthSnapshotIndex);
+    await safeRemove(StorageKey.healthSnapshotSalt);
+    try {
+      await runtime().clearBleDiag();
+    } catch {
+      // 原生环清空失败静默。
+    }
   } catch {
     // 清空失败静默。
+  } finally {
+    clearing = false;
   }
 }
 
 function cloudHasContent(cloud: HealthSnapshot['cloud']): boolean {
+  const rc = cloud.remoteCapabilities;
+  // 失败探测（尤其无 code/shape 的 `code=-`）不是有效内容，不得绕过空态保护。
+  const rcHasContent = Boolean(
+    rc &&
+      rc.result === 'ok' &&
+      ((typeof rc.count === 'number' && rc.count > 0) || (rc.keys?.length ?? 0) > 0),
+  );
+  const km = cloud.keyMeta;
+  const kmHasContent = Boolean(km && km.result !== 'error');
   return Boolean(
     cloud.cloudCap ||
       cloud.vehicleFunctions ||
       cloud.statusSchema ||
-      cloud.remoteCapabilities ||
-      cloud.keyMeta,
+      rcHasContent ||
+      kmHasContent,
   );
 }
 
@@ -601,6 +805,7 @@ export async function getHealthHintState(vin: string, typeCode: string): Promise
     const id = typeof vin === 'string' ? vin.trim() : '';
     if (!id) return 'none';
     const saltValue = await ensureSalt();
+    if (!saltValue) return 'none';
     const bucket = shortHash(saltValue, id.toLowerCase());
     await hydrateBucket(bucket);
     const snap = buckets.get(bucket) ?? parseHealthSnapshot(await safeGet(healthSnapshotKey(bucket)));
@@ -629,6 +834,7 @@ export async function buildHealthReport(input: HealthReportBuildInput): Promise<
     let snapshot: HealthSnapshot;
     if (id) {
       const saltValue = await ensureSalt();
+      if (!saltValue) return '';
       const bucket = shortHash(saltValue, id.toLowerCase());
       await hydrateBucket(bucket);
       const stored = buckets.get(bucket) ?? parseHealthSnapshot(await safeGet(healthSnapshotKey(bucket)));
@@ -656,9 +862,12 @@ export async function debugAppendTrace(vin: string): Promise<void> {
     if (!(typeof __DEV__ !== 'undefined' && __DEV__)) return;
     const id = typeof vin === 'string' ? vin.trim() : '';
     if (!id) return;
+    const gen = storeGeneration;
     const saltValue = await ensureSalt();
+    if (gen !== storeGeneration) return;
     const bucket = shortHash(saltValue, id.toLowerCase());
     await hydrateBucket(bucket);
+    if (gen !== storeGeneration) return;
     const snap = ensureSnapshot(bucket);
     const at = now();
     snap.ble.trace = appendTraceLine(
@@ -666,6 +875,45 @@ export async function debugAppendTrace(vin: string): Promise<void> {
       { at, line: 'ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-' },
       HEALTH_TRACE_MAX_LINES,
     );
+    snap.updatedAt = at;
+    dirtyBuckets.add(bucket);
+    scheduleFlush();
+  } catch {
+    // debug 接缝失败静默。
+  }
+}
+
+/**
+ * 仅 `__DEV__` 调试接缝：按「模拟车型」覆盖当前活跃车快照的 `ble.cap` 与 `typeCode`。
+ * 纯 `bleKeyConfigOf` + `bleTier` 查表，零 BLE 动作、零网络；供 UX 验收验证 FE 等车型的
+ * `cap` 断言（真实切车路径仍用真实 `next.vehicleTypeCode`）。
+ */
+export async function debugApplyTypeCodeOverride(typeCode: string): Promise<void> {
+  try {
+    if (!(typeof __DEV__ !== 'undefined' && __DEV__)) return;
+    const code = typeof typeCode === 'string' ? typeCode.trim().slice(0, 16) : '';
+    const vin = activeVin;
+    if (!code || !vin) return;
+    const gen = storeGeneration;
+    const saltValue = await ensureSalt();
+    if (gen !== storeGeneration || activeVin !== vin) return;
+    const bucket = shortHash(saltValue, vin.toLowerCase());
+    await hydrateBucket(bucket);
+    if (gen !== storeGeneration || activeVin !== vin) return;
+    const snap = ensureSnapshot(bucket);
+    const cfg = bleKeyConfigOf(code);
+    const tier = bleTier(code);
+    const at = now();
+    snap.ble.cap = {
+      typeCode: code,
+      bleKeyVersion: cfg ? cfg.bleKeyVersion : null,
+      mtu: cfg ? cfg.bleMtu : null,
+      findCar: cfg ? cfg.isSupportBleFindCar : false,
+      mqttTrunk: cfg ? cfg.isSupportMqttTrunk : false,
+      tier,
+      at,
+    };
+    snap.typeCode = code;
     snap.updatedAt = at;
     dirtyBuckets.add(bucket);
     scheduleFlush();
@@ -685,12 +933,15 @@ export function __setHealthSnapshotStoreDepsForTest(
 
 /** 测试专用：清空模块级内存态（模拟进程重启；不触碰注入的假存储内容）。 */
 export function __resetHealthSnapshotStoreForTest(): void {
+  storeGeneration += 1;
+  clearing = false;
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   buckets.clear();
   loadedBuckets.clear();
   loadingBuckets.clear();
   dirtyBuckets.clear();
+  keyMetaInflight.clear();
   pendingActive.length = 0;
   salt = null;
   saltTask = null;
@@ -699,6 +950,10 @@ export function __resetHealthSnapshotStoreForTest(): void {
   activeVin = null;
   activeBucket = null;
   activeResolving = null;
+  activeResolvingVin = null;
+  nativeBleDiagCursor = 0;
+  legacyNativeSnapshot = [];
+  flushChain = Promise.resolve();
   depsOverride = null;
   nativeBridgeCache = undefined;
   setDiagLineObserver(null);

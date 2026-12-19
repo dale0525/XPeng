@@ -1143,8 +1143,20 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
      * 界面会显示旧的非零大小，用户以为没清掉、再点一次。
      */
     @ReactMethod fun clearLog(p: Promise) { handler.post {
+        // C2：清空日志同时清空原生 BLE 诊断环，登出/清空后不留残余明细。
+        bleDiagRing.clear()
         XpengLog.clear { p.resolve(null) }
     } }
+
+    /** 清空原生 BLE 诊断环（登出/清空体检快照时调用，避免旧账号明细残留）。 */
+    @ReactMethod fun clearBleDiag(p: Promise) {
+        try {
+            bleDiagRing.clear()
+            p.resolve(null)
+        } catch (e: Throwable) {
+            p.resolve(null)
+        }
+    }
 
     /**
      * 返回原生 BLE 诊断环最近 ≤24 条（gatt / auth / msgid），每条再经 LogScrubber.scrubLine。
@@ -1162,12 +1174,38 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     }
 
     /**
+     * 增量返回原生 BLE 诊断环中游标 `seq` 之后的新增行（≤24 条），每条再经
+     * LogScrubber.scrubLine；返回 `{ seq, lines }` 供 JS 保存游标，避免同一明细重复入快照。
+     */
+    @ReactMethod fun recentBleDiagSince(seq: Double, p: Promise) {
+        val since = if (seq.isFinite() && seq >= 0) seq.toLong() else 0L
+        try {
+            val batch = bleDiagRing.snapshotSince(since, BleDiagRing.RECENT_LIMIT)
+            val arr = Arguments.createArray()
+            for (line in batch.lines) arr.pushString(LogScrubber.scrubLine(line))
+            p.resolve(Arguments.createMap().apply {
+                putDouble("seq", batch.seq.toDouble())
+                putArray("lines", arr)
+            })
+        } catch (e: Throwable) {
+            p.resolve(Arguments.createMap().apply {
+                putDouble("seq", since.toDouble())
+                putArray("lines", Arguments.createArray())
+            })
+        }
+    }
+
+    /**
      * 把体检报告逐行经 LogScrubber 二次脱敏后写入剪贴板，resolve 实际写入字符数。
      * 主线程执行；无 Activity 也可（用 ctx 的 ClipboardManager）。
      */
     @ReactMethod fun copyReportToClipboard(text: String, p: Promise) { handler.post {
         try {
             val scrubbed = text.split("\n").joinToString("\n") { LogScrubber.scrubLine(it) }
+            if (scrubbed.isBlank()) {
+                p.reject("E_CLIPBOARD", "报告内容为空")
+                return@post
+            }
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             if (clipboard == null) {
                 p.reject("E_CLIPBOARD", "剪贴板不可用")

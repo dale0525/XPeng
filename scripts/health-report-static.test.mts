@@ -27,18 +27,19 @@ const FORBIDDEN_PATH_TOKENS = [
   'createKey',
   'deleteKey',
   'shareKey',
+  'getAuthData',
+  'getEmergencyAuthData',
 ];
 
 /**
- * core 下**既有**合法引用写/物料接口的文件：
- * - `ble-v2-material.ts`：数字钥匙物料服务的既有实现（合法物料路径）；
- * - `remote-start-service.ts`：远程启动既有授权帧通道（既有功能，不在本次改动范围）；
- * - `ble.ts`：既有失败原因分类正则里出现 `getXpKeyAuthData|getVerifyCode` 字面量（错误信息分类用，非请求）。
+ * 按 `(file, token)` 精确豁免既有合法引用：
+ * - `ble.ts`：既有失败原因分类正则里的 `getXpKeyAuthData|getVerifyCode`（错误分类，非请求）；
+ * - `remote-start-service.ts`：远程启动既有授权帧通道（不在本次改动范围）。
  */
-const PRE_EXISTING_CORE_ALLOWLIST = new Set([
-  'ble-v2-material.ts',
-  'remote-start-service.ts',
-  'ble.ts',
+const PRE_EXISTING_ALLOWLIST = new Set([
+  'ble.ts:getXpKeyAuthData',
+  'ble.ts:getVerifyCode',
+  'remote-start-service.ts:getXpKeyAuthData',
 ]);
 
 test('App 接线：采集初始化/切车/后台刷新/清空/登出/复制/分享/外链/调试接缝', () => {
@@ -74,7 +75,15 @@ test('App 接线：采集初始化/切车/后台刷新/清空/登出/复制/分�
   assert.match(app, /import \{ useUpdater, REPO, type UpdateState \} from '\.\/src\/core\/update';/, 'REPO 未从 update.ts 导入');
   assert.match(read('src/core/update.ts'), /export const REPO = /, 'update.ts 未导出 REPO');
   assert.match(app, /debugAppendTrace\(v\.vin\)/, 'App 调试接缝未调用 debugAppendTrace');
+  assert.match(app, /debugApplyTypeCodeOverride\(targetCode\)/, 'App 调试车型切换未调用 debugApplyTypeCodeOverride');
   assert.match(app, /onDebugHealthTrace=\{debugSeamsOn \? debugHealthTrace : undefined\}/, 'onDebugHealthTrace 未按 debugSeams 门控');
+  // Demo 初始加载也要设活跃车（否则单车 Demo 采不到快照）。
+  const demoSelectedAt = app.indexOf('const selected = selectVehicle(list, null)');
+  assert.ok(demoSelectedAt > 0, '找不到 Demo 初始化分支');
+  const demoBlock = app.slice(demoSelectedAt, demoSelectedAt + 500);
+  assert.match(demoBlock, /setActiveVehicle\(selected\?\.vin \?\? null\)/, 'Demo 初始加载未调用 setActiveVehicle');
+  // 清空日志/登出清理报告预览。
+  assert.ok((app.match(/setLastReportPreview\(null\)/g) ?? []).length >= 2, 'clearDiagnostics/登出未清 lastReportPreview');
 
   // 四态文案与空态保护。
   for (const text of [
@@ -96,15 +105,43 @@ test('App 接线：采集初始化/切车/后台刷新/清空/登出/复制/分�
     ['copyHealthReport', copyBody, 'copyReportToClipboard(report)'],
     ['shareHealthReport', shareBody, 'Share.share('],
   ] as const) {
+    // !v 早退：未选车时给空态 notice，不写剪贴板/不分享。
+    const noVehicleAt = body.indexOf('if (!v) {');
+    const noVehicleReturn = body.indexOf('return;', noVehicleAt);
+    assert.ok(noVehicleAt > 0, `${name} 缺少 !v 分支`);
+    assert.ok(noVehicleReturn > noVehicleAt, `${name} !v 未早退`);
+    assert.ok(
+      body.slice(noVehicleAt, noVehicleReturn).includes('EMPTY_HEALTH_REPORT_NOTICE'),
+      `${name} !v 分支未给空态 notice`,
+    );
+    // 调用顺序：ensureRemoteCapabilities → flushHealthSnapshot → getHealthHintState。
+    const ensureAt = body.indexOf('await ensureRemoteCapabilities();');
+    const flushAt = body.indexOf('await flushHealthSnapshot();');
     const hintAt = body.indexOf('getHealthHintState(');
+    assert.ok(ensureAt > 0, `${name} 未调用 ensureRemoteCapabilities`);
+    assert.ok(flushAt > ensureAt, `${name} 未在 ensureRemoteCapabilities 之后 flushHealthSnapshot`);
+    assert.ok(hintAt > flushAt, `${name} 未在 flush 之后调用 getHealthHintState`);
+    // none 分支早退。
     const noneAt = body.indexOf("if (hintState === 'none')");
-    const noticeAt = body.indexOf('EMPTY_HEALTH_REPORT_NOTICE');
-    const earlyReturnAt = body.indexOf('return;', noneAt);
+    const noneReturn = body.indexOf('return;', noneAt);
     const sinkAt = body.indexOf(sink);
-    assert.ok(hintAt > 0, `${name} 未调用 getHealthHintState`);
     assert.ok(noneAt > hintAt, `${name} 缺少 none 分支`);
-    assert.ok(noticeAt > noneAt, `${name} none 分支未给出空态 notice`);
-    assert.ok(earlyReturnAt > noneAt && earlyReturnAt < sinkAt, `${name} 在 none 分支未早退`);
+    assert.ok(noneReturn > noneAt && noneReturn < sinkAt, `${name} 在 none 分支未早退`);
+    assert.ok(
+      body.slice(noneAt, noneReturn).includes('EMPTY_HEALTH_REPORT_NOTICE'),
+      `${name} none 分支未给空态 notice`,
+    );
+    // 空报告早退：buildHealthReport 结果 !report.trim() 时同样不写剪贴板/不分享。
+    const buildAt = body.indexOf('await buildHealthReport({');
+    const emptyAt = body.indexOf('if (!report.trim())');
+    const emptyReturn = body.indexOf('return;', emptyAt);
+    assert.ok(buildAt > 0, `${name} 未调用 buildHealthReport`);
+    assert.ok(emptyAt > buildAt, `${name} 缺少空报告早退`);
+    assert.ok(emptyReturn > emptyAt && emptyReturn < sinkAt, `${name} 空报告分支未早退`);
+    assert.ok(
+      body.slice(emptyAt, emptyReturn).includes('EMPTY_HEALTH_REPORT_NOTICE'),
+      `${name} 空报告分支未给空态 notice`,
+    );
   }
 
   // props 透传给 SettingsScreen（W3 契约）。
@@ -138,9 +175,14 @@ test('key-meta-probe.ts 只含 3 个只读白名单路径且无禁止字面量',
   assert.ok(!probe.includes('xp-smart-digital-key-boot'), 'key-meta-probe.ts 出现数字钥匙 boot 路径');
   assert.match(probe, /export async function probeKeyMeta\(/, '缺少 probeKeyMeta 导出');
   assert.match(probe, /KEY_META_PATHS/, '缺少 KEY_META_PATHS 白名单常量');
+  // P1-2：不得使用固定盐 `keymeta` + 非密码学短哈希；哈希由外部注入。
+  assert.ok(!probe.includes('HASH_SALT'), 'key-meta-probe.ts 仍有固定盐');
+  assert.ok(!/['"]keymeta['"]/.test(probe), 'key-meta-probe.ts 仍出现固定盐字面量 keymeta');
+  assert.ok(!probe.includes('shortHash'), 'key-meta-probe.ts 不应自行 shortHash（须外部注入 hash）');
+  assert.match(probe, /hash: KeyMetaHash/, 'probeKeyMeta 未接受注入 hash');
 });
 
-test('禁止路径静态扫描：core 下除既有合法文件外无写/物料接口字面量', () => {
+test('禁止路径静态扫描：core 下除精确豁免外无写/物料接口字面量，且纳入 App.tsx', () => {
   const coreDir = join(APP, 'src/core');
   const files: string[] = [];
   const walk = (dir: string): void => {
@@ -153,19 +195,29 @@ test('禁止路径静态扫描：core 下除既有合法文件外无写/物料�
   walk(coreDir);
   assert.ok(files.length > 10, 'core 目录扫描结果异常');
   const hits: string[] = [];
-  for (const file of files) {
-    const relative = file.slice(coreDir.length + 1);
-    if (PRE_EXISTING_CORE_ALLOWLIST.has(relative)) continue;
+  const scan = (file: string, relative: string): void => {
     const source = readFileSync(file, 'utf8');
     for (const token of FORBIDDEN_PATH_TOKENS) {
-      if (source.includes(token)) hits.push(`${relative}: ${token}`);
+      if (!source.includes(token)) continue;
+      if (PRE_EXISTING_ALLOWLIST.has(`${relative}:${token}`)) continue;
+      hits.push(`${relative}: ${token}`);
     }
+  };
+  for (const file of files) {
+    const relative = file.slice(coreDir.length + 1);
+    scan(file, relative);
   }
-  assert.deepEqual(hits, [], `core 出现禁止路径字面量：\n${hits.join('\n')}`);
+  // apps/mobile/App.tsx 纳入同一套禁止路径扫描。
+  scan(join(APP, 'App.tsx'), 'App.tsx');
+  assert.deepEqual(hits, [], `出现禁止路径字面量：\n${hits.join('\n')}`);
   // 新增的体检相关文件必须在扫描范围内且 0 命中。
   for (const rel of ['health-snapshot.ts', 'health-snapshot-store.ts', 'key-meta-probe.ts']) {
     assert.ok(files.some((f) => f.endsWith(rel)), `${rel} 未被扫描`);
   }
+  // 豁免必须精确到 token：ble.ts 只允许既有正则里的两个词，不得被整文件豁免。
+  assert.ok(!PRE_EXISTING_ALLOWLIST.has('ble.ts:ble/create'));
+  assert.ok(!PRE_EXISTING_ALLOWLIST.has('ble.ts:createKey'));
+  assert.ok(!PRE_EXISTING_ALLOWLIST.has('ble-v2-material.ts:getXpKeyAuthData'));
 });
 
 test('health-snapshot-store.ts：依赖面与导出契约（不依赖 ble / session / transport）', () => {
@@ -187,6 +239,7 @@ test('health-snapshot-store.ts：依赖面与导出契约（不依赖 ble / sess
     'getHealthHintState',
     'buildHealthReport',
     'debugAppendTrace',
+    'debugApplyTypeCodeOverride',
   ]) {
     assert.match(store, new RegExp(`export (async )?function ${fn}\\(`), `store 缺少导出 ${fn}`);
   }
@@ -208,8 +261,12 @@ test('diag.ts / native.ts / storage-keys.ts 新增接口', () => {
 
   const native = read('src/core/native.ts');
   assert.match(native, /recentBleDiag\(\): Promise<string\[\]>;/, 'LogNative 缺少 recentBleDiag');
+  assert.match(native, /recentBleDiagSince\(seq: number\)/, 'LogNative 缺少 recentBleDiagSince');
+  assert.match(native, /clearBleDiag\(\): Promise<null>;/, 'LogNative 缺少 clearBleDiag');
   assert.match(native, /copyReportToClipboard\(text: string\): Promise<number>;/, 'LogNative 缺少 copyReportToClipboard');
   assert.match(native, /export async function recentBleDiag\(\): Promise<string\[\]>/, 'native 缺少 recentBleDiag 导出');
+  assert.match(native, /export async function recentBleDiagSince\(/, 'native 缺少 recentBleDiagSince 导出');
+  assert.match(native, /export async function clearBleDiag\(\): Promise<void>/, 'native 缺少 clearBleDiag 导出');
   assert.match(native, /export async function copyReportToClipboard\(text: string\): Promise<number>/, 'native 缺少 copyReportToClipboard 导出');
 
   const keys = read('src/core/storage-keys.ts');
@@ -274,12 +331,19 @@ test('原生桥：logBleDiag 只用于 gatt/auth/msgid，环容量 32，recent �
   assert.match(moduleSrc, /XpengLog\.log\("ble", "rx \$\{value\.size\}B \[redacted\]"\)/);
   assert.match(moduleSrc, /XpengLog\.log\("ble", "tx \$\{bytes\.size\}B \[redacted\]"\)/);
 
-  // recentBleDiag：≤24 条 + 逐行 scrubLine。
+  // recentBleDiag：≤24 条 + 逐行 scrubLine；增量接口带游标。
   assert.match(moduleSrc, /@ReactMethod fun recentBleDiag\(p: Promise\)/);
   assert.match(moduleSrc, /bleDiagRing\.snapshot\(BleDiagRing\.RECENT_LIMIT\)\.map \{ LogScrubber\.scrubLine\(it\) \}/);
-  // copyReportToClipboard：逐行 scrubLine 后写剪贴板，返回 scrubbed 长度。
+  assert.match(moduleSrc, /@ReactMethod fun recentBleDiagSince\(seq: Double, p: Promise\)/);
+  assert.match(moduleSrc, /bleDiagRing\.snapshotSince\(since, BleDiagRing\.RECENT_LIMIT\)/);
+  // clearLog 清空原生环 + 登出/清空接口。
+  const clearLogStart = moduleSrc.indexOf('@ReactMethod fun clearLog(p: Promise)');
+  assert.match(moduleSrc.slice(clearLogStart, clearLogStart + 300), /bleDiagRing\.clear\(\)/, 'clearLog 未清空原生 BLE 环');
+  assert.match(moduleSrc, /@ReactMethod fun clearBleDiag\(p: Promise\)/);
+  // copyReportToClipboard：空报告 reject；逐行 scrubLine 后写剪贴板，返回 scrubbed 长度。
   assert.match(moduleSrc, /@ReactMethod fun copyReportToClipboard\(text: String, p: Promise\)/);
   assert.match(moduleSrc, /text\.split\("\\n"\)\.joinToString\("\\n"\) \{ LogScrubber\.scrubLine\(it\) \}/);
+  assert.match(moduleSrc, /if \(scrubbed\.isBlank\(\)\) \{\s*p\.reject\("E_CLIPBOARD", "报告内容为空"\)\s*return@post\s*\}/);
   assert.match(moduleSrc, /ClipData\.newPlainText\("小鹏友车型体检报告", scrubbed\)/);
   assert.match(moduleSrc, /p\.resolve\(scrubbed\.length\)/);
   // 既有 exportLog / shareLog / logInfo / clearLog 仍在。
@@ -291,6 +355,7 @@ test('原生桥：logBleDiag 只用于 gatt/auth/msgid，环容量 32，recent �
   assert.match(ringSrc, /const val RECENT_LIMIT = 24/, 'recent 上限应为 24');
   assert.match(ringSrc, /fun push\(line: String\)/, 'BleDiagRing 缺 push');
   assert.match(ringSrc, /fun snapshot\(limit: Int = capacity\): List<String>/, 'BleDiagRing 缺 snapshot');
+  assert.match(ringSrc, /fun snapshotSince\(sinceSeq: Long, limit: Int = RECENT_LIMIT\): Batch/, 'BleDiagRing 缺 snapshotSince');
   assert.match(ringSrc, /fun clear\(\)/, 'BleDiagRing 缺 clear');
   assert.ok(existsSync(join(APP, 'android/app/src/test/java/com/logiconsole/xpcarinfo/bridge/BleDiagRingTest.kt')));
 });

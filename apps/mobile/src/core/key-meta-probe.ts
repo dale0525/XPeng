@@ -8,7 +8,6 @@
  * 返回值只含字段形状、布尔存在性、数量、`status` 数值枚举与 8 位 hex 哈希，绝不复制
  * 原始 `vin/uid/mac/macAddress/partNo/nickName/deviceId/userId/shareFrom/cardNo/...` 值。
  */
-import { shortHash } from '@xpeng/protocol/src/diagnostic-log.ts';
 import {
   summarizeBleInfo,
   summarizeCardInfoOwn,
@@ -28,12 +27,8 @@ const DEFAULT_TIMEOUT_MS = 1500;
 
 type KeyMetaCall = (path: string, body?: unknown) => Promise<unknown>;
 
-/** 哈希盐固定（只用于不可逆短哈希；不参与任何传输）。 */
-const HASH_SALT = 'keymeta';
-
-function keyMetaHash(value: string): string {
-  return shortHash(HASH_SALT, value);
-}
+/** 外部注入的不可逆短哈希（生产由安装级随机盐 `diag.health.salt` 派生；本模块不持固定盐）。 */
+export type KeyMetaHash = (value: string) => string;
 
 /**
  * 单请求带超时：超时或异常返回 `{ ok: false }`，绝不抛。
@@ -64,6 +59,7 @@ async function requestOnce(
  * 探测某 vin 的云端钥匙元数据概况。
  *
  * - 只调 `KEY_META_PATHS` 三个只读路径，三路并发、单请求 `timeoutMs`（默认 1500ms）；
+ * - `hash` 由调用方注入（基于安装级随机盐，本模块不使用任何固定盐）；
  * - 三路全失败/超时 → 返回 `null`（不抛）；
  * - 部分成功（例如 getBleInfo 失败）→ `result: 'partial'`，不连累其它两路结果；
  * - 三路全成功 → `result: 'ok'`。
@@ -71,10 +67,11 @@ async function requestOnce(
 export async function probeKeyMeta(
   call: KeyMetaCall,
   vin: string,
+  hash: KeyMetaHash,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<KeyMetaSnapshot | null> {
   const id = typeof vin === 'string' ? vin.trim() : '';
-  if (!id || typeof call !== 'function') return null;
+  if (!id || typeof call !== 'function' || typeof hash !== 'function') return null;
   const ms = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs
     : DEFAULT_TIMEOUT_MS;
@@ -84,8 +81,8 @@ export async function probeKeyMeta(
     requestOnce(call, KEY_META_PATHS[2], id, ms),
   ]);
   const createCheck = createResult.ok ? summarizeCreateCheck(createResult.payload) : undefined;
-  const cardInfo = cardResult.ok ? summarizeCardInfoOwn(cardResult.payload, keyMetaHash) : undefined;
-  const bleInfo = bleInfoResult.ok ? summarizeBleInfo(bleInfoResult.payload, keyMetaHash) : undefined;
+  const cardInfo = cardResult.ok ? summarizeCardInfoOwn(cardResult.payload, hash) : undefined;
+  const bleInfo = bleInfoResult.ok ? summarizeBleInfo(bleInfoResult.payload, hash) : undefined;
   if (!createCheck && !cardInfo && !bleInfo) return null;
   const result: KeyMetaSnapshot['result'] =
     createCheck && cardInfo && bleInfo ? 'ok' : 'partial';

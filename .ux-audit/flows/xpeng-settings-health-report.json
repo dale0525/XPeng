@@ -34,7 +34,7 @@
     { "name": "下滑回设置顶部 5", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
     { "name": "上滑露出 03 诊断与日志卡片顶部", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 380, "durationMs": 500 },
     { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言 DF(verified) 云端态提示(cloudOnly，云端快照为空时为空态，二者均为 reportHint 四态之一)", "action": "assert", "screenshot": "viewport", "expect": { "text": "已自动采集云端数据，下次车旁正常开关一次车门将自动补齐蓝牙记录" } },
+    { "name": "断言 DF(verified) 提示为 cloudOnly 或 none 二者之一(新装/离线无云端快照时为 none 文案，两者均含「自动采集」)", "action": "assert", "screenshot": "viewport", "expect": { "text": "自动采集" } },
 
     { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
     { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },

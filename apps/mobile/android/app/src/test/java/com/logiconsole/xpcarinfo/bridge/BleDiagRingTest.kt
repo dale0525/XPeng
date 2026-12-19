@@ -70,4 +70,46 @@ class BleDiagRingTest {
         ring.push("d")
         assertEquals(listOf("b", "c", "d"), ring.snapshot())
     }
+
+    @Test
+    fun snapshotSinceReturnsOnlyNewLinesWithCursor() {
+        val ring = BleDiagRing()
+        ring.push("a")
+        ring.push("b")
+        val first = ring.snapshotSince(0)
+        assertEquals(2L, first.seq)
+        assertEquals(listOf("a", "b"), first.lines)
+        // 同一游标再拉：不重复交付。
+        val repeat = ring.snapshotSince(first.seq)
+        assertEquals(first.seq, repeat.seq)
+        assertTrue(repeat.lines.isEmpty())
+        ring.push("c")
+        val second = ring.snapshotSince(first.seq)
+        assertEquals(3L, second.seq)
+        assertEquals(listOf("c"), second.lines)
+        // 增量接口也受单次 limit 限制，且游标推进到已交付的最后一条。
+        val ring2 = BleDiagRing()
+        for (i in 0 until 30) ring2.push("line-$i")
+        val limited = ring2.snapshotSince(0, BleDiagRing.RECENT_LIMIT)
+        assertEquals(24, limited.lines.size)
+        assertEquals("line-6", limited.lines.first())
+        assertEquals("line-29", limited.lines.last())
+        assertEquals(30L, limited.seq)
+    }
+
+    @Test
+    fun clearKeepsSequenceMonotonicSoOldCursorStillSeesNewLines() {
+        val ring = BleDiagRing()
+        ring.push("a")
+        ring.push("b")
+        val before = ring.snapshotSince(0)
+        ring.clear()
+        assertTrue(ring.snapshotSince(before.seq).lines.isEmpty())
+        ring.push("c")
+        val after = ring.snapshotSince(before.seq)
+        assertEquals(listOf("c"), after.lines)
+        assertTrue(after.seq > before.seq)
+        // 即使游标重置为 0，清空前的旧行也不会重新交付。
+        assertEquals(listOf("c"), ring.snapshotSince(0).lines)
+    }
 }

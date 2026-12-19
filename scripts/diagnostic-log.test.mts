@@ -864,7 +864,7 @@ test('snapshot lines never leak raw VIN, plate, mobile, name, token or coordinat
   assert.equal(errorShapeDash, `remotecap vin=${redactor.hash(VIN_A)} result=error code=- shape=-`);
 });
 
-test('already-hashed vin/mac shapes and vin=- pass through text() unchanged', () => {
+test('already-hashed vin/mac shapes and vin=- / mac=- pass through text() unchanged', () => {
   const redactor = createRedactor('salt-a');
   const stable = [
     'vin:abcd1234',
@@ -873,6 +873,8 @@ test('already-hashed vin/mac shapes and vin=- pass through text() unchanged', ()
     'vin=***',
     'mac:abcd1234',
     'mac=abcd1234',
+    'mac=-',
+    'mac=***',
     '{"vin":"abcd1234"}',
     '{"mac":"abcd1234"}',
   ];

@@ -290,7 +290,13 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
         // 把 JS 侧已哈希的 MAC 再擦掉/再哈希，导致跨层哈希不一致。
         if (name.replace(/^["']+/, '').toLowerCase() === 'mac') {
           const rawValue = (sep >= 0 ? match.slice(sep + 1) : '').trim().replace(/^["']+|["']+$/g, '');
-          if (/^[0-9a-f]{8}$/i.test(rawValue) || /^mac:[0-9a-f]{8}$/i.test(rawValue)) {
+          // 与 `vin=-` 同口径：无值占位 `-` 与已擦除 `***` 原样放行，不改写成 `mac=***`。
+          if (
+            rawValue === '-' ||
+            rawValue === '***' ||
+            /^[0-9a-f]{8}$/i.test(rawValue) ||
+            /^mac:[0-9a-f]{8}$/i.test(rawValue)
+          ) {
             return match;
           }
           if (/^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(rawValue)) {

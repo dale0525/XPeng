@@ -941,6 +941,7 @@ export function SettingsScreen(props: {
             </Card>
           </Section>
           {/* 车型体检报告调试接缝：仅当 App 在 `__DEV__ && debugSeams` 下传入对应 props 时渲染。 */}
+          {onDebugHealthTrace || lastReportPreview ? (
           <Section title="08 // 车型体检报告调试">
             <Card>
               <View className="px-3 py-2.5 border-b border-outline-variant">
@@ -968,6 +969,7 @@ export function SettingsScreen(props: {
               ) : null}
             </Card>
           </Section>
+          ) : null}
         </View>
       ) : null}
     </ScreenScroll>

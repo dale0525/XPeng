@@ -680,7 +680,9 @@ export function summarizeCardInfoOwn(
   const cardNoHashes: string[] = [];
   for (const card of cards.slice(0, 8)) {
     const cardNo = card.cardNo;
-    cardNoHashes.push(typeof cardNo === 'string' && cardNo.trim() ? hash(cardNo) : '-');
+    cardNoHashes.push(
+      typeof cardNo === 'string' && cardNo.trim() ? hash(cardNo).slice(0, 8) : '-',
+    );
   }
   return {
     cardCount: rawList.length,
@@ -701,13 +703,17 @@ export function summarizeBleInfo(
   const rec = isRecord(payload) ? payload : null;
   const slaveList = rec && Array.isArray(rec.slaveMacList) ? rec.slaveMacList : [];
   const slaveRecords = slaveList.filter(isRecord);
-  const macAddress = rec && typeof rec.macAddress === 'string' && rec.macAddress ? rec.macAddress : null;
+  const macAddress =
+    rec && typeof rec.macAddress === 'string' && rec.macAddress.trim() ? rec.macAddress : null;
+  // 与 `LogScrubber.macHash` 同口径：先去分隔符（`:`/`-`）并小写归一，再交给安装级盐哈希；
+  // 同一根 MAC 的大小写/分隔符写法必须落到同一个 8 位 hex。
+  const normalizedMac = macAddress ? macAddress.trim().replace(/[:-]/g, '').toLowerCase() : '';
   const hv = rec ? rec.hv : undefined;
   return {
     slaveCount: slaveList.length,
     fields: shapeFieldsOf(payload),
     slaveFields: slaveRecords.length > 0 ? fieldShapes(slaveRecords[0]) : '-',
-    macHash: macAddress ? hash(macAddress) : null,
+    macHash: normalizedMac ? hash(normalizedMac).slice(0, 8) : null,
     hasPartNo: !!(rec && typeof rec.partNo === 'string'),
     hvShape: hv === undefined ? null : fieldShape(hv),
   };
@@ -841,28 +847,92 @@ function renderBleCap(cap: NonNullable<HealthSnapshot['ble']['cap']>): string {
   );
 }
 
+const KEY_META_MAX_CHARS = 400;
+
+/**
+ * 按逗号边界裁剪字段形状/枚举列表，绝不把单个 `name:type` 形状截成半个
+ * （例如 `vin:string(1`）；被裁掉的项目用 `(+N)` 标出。
+ */
+function truncateCsvTokens(text: string, maxChars: number): string {
+  const source = typeof text === 'string' && text ? text : '-';
+  if (source.length <= maxChars) return source;
+  if (maxChars <= 0) return '-';
+  const items = source.split(',');
+  const kept: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const extra = (kept.length > 0 ? 1 : 0) + item.length;
+    // 预留 `(+N)` 尾部空间。
+    if (used + extra > maxChars - 6) {
+      omitted = items.length - i;
+      break;
+    }
+    kept.push(item);
+    used += extra;
+  }
+  if (kept.length === 0) return `(+${items.length})`;
+  return omitted > 0 ? `${kept.join(',')}(+${omitted})` : kept.join(',');
+}
+
 function renderKeyMeta(meta: KeyMetaSnapshot): string {
-  const create = meta.createCheck
-    ? `create/check hasBleKey=${boolBit(meta.createCheck.hasBleKey)}` +
-      ` hasNfcPhoneKey=${boolBit(meta.createCheck.hasNfcPhoneKey)}` +
-      ` fields=${meta.createCheck.fields}`
-    : 'create/check -';
-  let cards = 'cards=- fields=-';
-  if (meta.cardInfo) {
-    const ci = meta.cardInfo;
-    const parts = [`cards=${ci.cardCount}`, `fields=${ci.fields}`];
-    if (ci.cardNoHashes.length > 0) parts.push(`hashes=${ci.cardNoHashes.join(',')}`);
-    if (ci.statuses.length > 0) parts.push(`statuses=${ci.statuses.join(',')}`);
-    cards = parts.join(' ');
+  const build = (
+    createFieldsMax: number,
+    cardFieldsMax: number,
+    bleFieldsMax: number,
+    slaveFieldsMax: number,
+    hashesMax: number,
+    statusesMax: number,
+  ): string => {
+    const create = meta.createCheck
+      ? `create/check hasBleKey=${boolBit(meta.createCheck.hasBleKey)}` +
+        ` hasNfcPhoneKey=${boolBit(meta.createCheck.hasNfcPhoneKey)}` +
+        ` fields=${truncateCsvTokens(meta.createCheck.fields, createFieldsMax)}`
+      : 'create/check -';
+    let cards = 'cards=- fields=-';
+    if (meta.cardInfo) {
+      const ci = meta.cardInfo;
+      const parts = [
+        `cards=${ci.cardCount}`,
+        `fields=${truncateCsvTokens(ci.fields, cardFieldsMax)}`,
+      ];
+      if (ci.cardNoHashes.length > 0) {
+        const hashes = ci.cardNoHashes
+          .slice(0, 8)
+          .map((hash) => hash.slice(0, 8))
+          .join(',');
+        parts.push(`hashes=${truncateCsvTokens(hashes, hashesMax)}`);
+      }
+      if (ci.statuses.length > 0) {
+        parts.push(`statuses=${truncateCsvTokens(ci.statuses.slice(0, 32).join(','), statusesMax)}`);
+      }
+      cards = parts.join(' ');
+    }
+    let bleInfo = 'bleinfo -';
+    if (meta.bleInfo) {
+      const bi = meta.bleInfo;
+      bleInfo =
+        `bleinfo slaves=${bi.slaveCount}` +
+        ` fields=${truncateCsvTokens(bi.fields, bleFieldsMax)}` +
+        ` slaveFields=${truncateCsvTokens(bi.slaveFields, slaveFieldsMax)}` +
+        ` mac=${(bi.macHash ?? '-').slice(0, 8)}`;
+    }
+    return `cloudkey: ${create} | ${cards} | ${bleInfo}`;
+  };
+  // 分段控长：优先保留 bleinfo 与 cards 摘要（完整形状 token），create 字段预算最后压缩。
+  const levels: ReadonlyArray<[number, number, number, number, number, number]> = [
+    [120, 120, 160, 90, 80, 80],
+    [0, 90, 140, 70, 70, 60],
+    [0, 50, 110, 50, 50, 40],
+    [0, 0, 90, 40, 40, 30],
+    [0, 0, 40, 20, 20, 10],
+  ];
+  for (const [cf, kf, bf, sf, hf, stf] of levels) {
+    const out = build(cf, kf, bf, sf, hf, stf);
+    if (out.length <= KEY_META_MAX_CHARS) return out;
   }
-  let bleInfo = 'bleinfo -';
-  if (meta.bleInfo) {
-    const bi = meta.bleInfo;
-    bleInfo =
-      `bleinfo slaves=${bi.slaveCount} fields=${bi.fields} slaveFields=${bi.slaveFields}` +
-      ` mac=${bi.macHash ?? '-'}`;
-  }
-  return `cloudkey: ${create} | ${cards} | ${bleInfo}`.slice(0, 400);
+  return build(0, 0, 40, 20, 20, 10).slice(0, KEY_META_MAX_CHARS);
 }
 
 function renderTraceBlock(
@@ -949,9 +1019,6 @@ export function renderHealthReport(input: HealthReportInput): string {
   while (report.length > HEALTH_REPORT_MAX_CHARS && cloudLimit > 0) {
     cloudLimit -= 1;
     report = buildReport(input, snap, bleLimit, cloudLimit);
-  }
-  if (report.length > HEALTH_REPORT_MAX_CHARS) {
-    report = report.slice(0, HEALTH_REPORT_MAX_CHARS);
   }
   const redacted = redactReportText(report);
   return redacted.length > HEALTH_REPORT_MAX_CHARS

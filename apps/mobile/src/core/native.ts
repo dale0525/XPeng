@@ -91,6 +91,10 @@ interface LogNative {
   setDiagnosticsVerbose(enabled: boolean): void;
   /** 原生 BLE 诊断环最近 ≤24 条（已逐行经 LogScrubber 脱敏）。 */
   recentBleDiag(): Promise<string[]>;
+  /** 增量读取：返回游标 `seq` 之后的新增行与新的游标。 */
+  recentBleDiagSince(seq: number): Promise<{ seq?: number; lines?: string[] }>;
+  /** 清空原生 BLE 诊断环（登出/清空体检快照时调用）。 */
+  clearBleDiag(): Promise<null>;
   /** 逐行经 LogScrubber 二次脱敏后写入剪贴板，返回实际写入字符数。 */
   copyReportToClipboard(text: string): Promise<number>;
 }
@@ -135,6 +139,44 @@ export async function recentBleDiag(): Promise<string[]> {
     return Array.isArray(lines) ? lines.filter((line): line is string => typeof line === 'string') : [];
   } catch {
     return [];
+  }
+}
+
+/**
+ * 增量读取原生 BLE 诊断环：只返回游标 `seq` 之后的新增行（≤24 条）与新游标。
+ *
+ * 原生未注册 / 不支持增量接口时退回旧的全量接口（游标不变），调用失败返回空。
+ */
+export async function recentBleDiagSince(
+  seq: number,
+): Promise<{ seq: number; lines: string[] }> {
+  const cursor = typeof seq === 'number' && Number.isFinite(seq) && seq >= 0 ? seq : 0;
+  if (!logBridge || typeof logBridge.recentBleDiagSince !== 'function') {
+    const lines = await recentBleDiag();
+    return { seq: cursor, lines };
+  }
+  try {
+    const res = await logBridge.recentBleDiagSince(cursor);
+    const nextSeq =
+      typeof res?.seq === 'number' && Number.isFinite(res.seq) && res.seq >= cursor
+        ? res.seq
+        : cursor;
+    const lines = Array.isArray(res?.lines)
+      ? res.lines.filter((line): line is string => typeof line === 'string')
+      : [];
+    return { seq: nextSeq, lines };
+  } catch {
+    return { seq: cursor, lines: [] };
+  }
+}
+
+/** 清空原生 BLE 诊断环；原生未注册/失败静默。 */
+export async function clearBleDiag(): Promise<void> {
+  if (!logBridge || typeof logBridge.clearBleDiag !== 'function') return;
+  try {
+    await logBridge.clearBleDiag();
+  } catch {
+    // 清空失败静默：不影响登出/清空流程。
   }
 }
 
