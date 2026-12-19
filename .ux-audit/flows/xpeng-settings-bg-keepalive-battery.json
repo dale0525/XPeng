@@ -40,6 +40,15 @@
       "durationMs": 600
     },
     {
+      "name": "上滑到后台保活区 3（补偿 Issue#20 03 卡片增高导致的整体下移）",
+      "action": "swipe",
+      "x": 540,
+      "y": 1500,
+      "direction": "up",
+      "amount": 800,
+      "durationMs": 600
+    },
+    {
       "name": "等待滚动落定",
       "action": "wait",
       "ms": 500
