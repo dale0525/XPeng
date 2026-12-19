@@ -24,6 +24,7 @@ import { redactor, setDiagLineObserver } from './diag.ts';
 import {
   HEALTH_BUCKET_MAX,
   HEALTH_CLOUD_TRACE_MAX_LINES,
+  HEALTH_REPORT_MAX_CHARS,
   HEALTH_SNAPSHOT_VERSION,
   HEALTH_TRACE_MAX_LINES,
   appendTraceLine,
@@ -648,11 +649,13 @@ async function probeUnsupportedKeyMetaInner(
 /** 落盘实现（由 `flushHealthSnapshot` 串行调用）。 */
 async function flushHealthSnapshotInner(): Promise<void> {
   try {
+    // 先回放/合并 pendingActive（可能 markBucketDirty→scheduleFlush 重设定时器），再清定时器，
+    // 避免「清完定时器又被回放重设→多一次空转 flush」。
+    if (activeVin) await resolveActiveBucketInner(activeVin);
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    if (activeVin) await resolveActiveBucketInner(activeVin);
     if (dirtyBuckets.size === 0) return;
     const entries = [...(await loadIndexInner())];
     const dirty = [...dirtyBuckets];
@@ -836,7 +839,12 @@ export async function buildHealthReport(input: HealthReportBuildInput): Promise<
         typeCode: input?.typeCode ?? snapshot.typeCode ?? '-',
         snapshot,
       });
-      return redactor.text(report);
+      const redacted = redactor.text(report);
+      // 出口兜底：材料段若因历史脏数据/非幂等残留而膨胀，最终仍强制截到上限，
+      // 保证复制/分享的文本恒 ≤ HEALTH_REPORT_MAX_CHARS（4000）。
+      return redacted.length > HEALTH_REPORT_MAX_CHARS
+        ? redacted.slice(0, HEALTH_REPORT_MAX_CHARS)
+        : redacted;
     } catch {
       return '';
     }

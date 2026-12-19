@@ -750,7 +750,9 @@ function escapeRegExp(text: string): string {
 }
 
 const MATERIAL_PREFIX_PATTERN = new RegExp(
-  `(?:${['XPBKTH', ...XPBKTH_B64_PREFIXES].map(escapeRegExp).join('|')})[A-Za-z0-9+/=_-]*`,
+  // `(?::\*+)*`：吃掉已脱敏形态 `XPBKTH:***` / `XPBKTH:***:***` 后再归一回规范单形态，
+  // 保证多次对同一报告脱敏（render 内部一道 + buildHealthReport 出口再一道）时长度不增长。
+  `(?:${['XPBKTH', ...XPBKTH_B64_PREFIXES].map(escapeRegExp).join('|')})(?::\\*+)*[A-Za-z0-9+/=_-]*`,
   'g',
 );
 const EXTRA_SENSITIVE_PATTERN = new RegExp(

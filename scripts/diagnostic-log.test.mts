@@ -888,3 +888,29 @@ test('already-hashed vin/mac shapes and vin=- / mac=- pass through text() unchan
   assert.equal(redactor.text(first), first, '已哈希输出再处理必须幂等');
   assert.ok(!first.includes(VIN_A) && !first.includes(MAC));
 });
+
+test('XPBKTH 材料脱敏幂等：反复 redactor.text 后仍为规范单形态 XPBKTH:***，长度不增长', () => {
+  const b64Prefix = Buffer.from('XPBKTH', 'utf8').toString('base64');
+  const inputs = [
+    'material=XPBKTH' + 'A'.repeat(64),
+    `material=${b64Prefix}${'A'.repeat(64)}`,
+    'raw=5850424b5448' + '00112233445566778899aabb',
+    // 历史脏数据里可能已经出现的形态：规范化后不得再增长。
+    'already=XPBKTH:***',
+    'legacy=XPBKTH:***:***:***',
+    'mix=XPBKTH:*** ' + b64Prefix + 'BBBB ki=0011223344556677',
+  ];
+  for (const raw of inputs) {
+    const first = diagRedactor.text(raw);
+    assert.match(first, /XPBKTH:\*\*/, `首次应产出规范形态：${first}`);
+    // 关键：规范形态本身不含任何 `:***:***` 叠加。
+    assert.ok(!/XPBKTH:\*\*(?::\*\*)+/.test(first), `首次输出出现叠加形态：${first}`);
+    let prev = first;
+    for (let i = 0; i < 5; i += 1) {
+      const next = diagRedactor.text(prev);
+      assert.equal(next, prev, `第 ${i + 2} 轮 redactor 改变了已脱敏文本：${next}`);
+      assert.ok(next.length <= prev.length, `出现膨胀：${prev.length} -> ${next.length}`);
+      prev = next;
+    }
+  }
+});

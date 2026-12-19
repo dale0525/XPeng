@@ -95,7 +95,9 @@ function scrubMaterials(text: string): string {
   // 材料串的三种实际落盘形态，整段抹成 XPBKTH:***（顺序在最前）：
   // 1) 字面 XPBKTH 前缀；2) 真实 Base64 前缀 base64("XPBKTH")（8 个字符）；
   // 3) hex 落盘前缀 5850424b5448（XPBKTH 的十六进制）。
-  out = out.replace(/XPBKTH[A-Za-z0-9+/=_-]*/g, 'XPBKTH:***');
+  // 幂等：已脱敏形态 `XPBKTH:***`（以及历史遗留的 `XPBKTH:***:***`）再擦后必须保持
+  // 规范单形态 `XPBKTH:***`，不能每过一轮就多长一段 `:***`。
+  out = out.replace(/XPBKTH(?::\*+)*[A-Za-z0-9+/=_-]*/g, 'XPBKTH:***');
   out = out.replace(/(?:WFBCS1RI|WFBLS1RI)[A-Za-z0-9+/=_-]*/g, 'XPBKTH:***');
   out = out.replace(/5850424[bB]5448[0-9A-Fa-f]*/g, 'XPBKTH:***');
   // 预签帧三字节段：KI/ED/SN 的 hex 值（32 hex = 16B）。支持 JSON 引号形态

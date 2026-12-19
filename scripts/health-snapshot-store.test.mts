@@ -23,7 +23,7 @@ import {
   setActiveVehicle,
   type HealthSnapshotStoreDeps,
 } from '../apps/mobile/src/core/health-snapshot-store.ts';
-import { diagBleCapability, diagLog } from '../apps/mobile/src/core/diag.ts';
+import { diagBleCapability, diagLog, redactor as diagRedactor } from '../apps/mobile/src/core/diag.ts';
 import { KEY_META_PATHS, probeKeyMeta } from '../apps/mobile/src/core/key-meta-probe.ts';
 import { StorageKey, healthSnapshotKey } from '../apps/mobile/src/core/storage-keys.ts';
 import {
@@ -1405,4 +1405,65 @@ test('captureNativeBleTrace：A→B→A 极快切车（ABA）旧任务不得写�
   assert.match(snapA?.ble.trace[0].line ?? '', /A-fresh/);
   assert.ok(!(snapA?.ble.trace ?? []).some((l) => l.line.includes('A-stale')));
   assert.deepEqual(seenCursors, [0, 0], 'ABA 后新 capture 必须从游标 0 开始');
+});
+
+test('buildHealthReport：含 XPBKTH 满载快照出口 ≤4000、多轮脱敏幂等不增长、19 能力键保留、无明文泄漏', async () => {
+  const storage = setup();
+  const salt = 'd'.repeat(32);
+  const CAP19 = [
+    'AUTO_HOLD', 'AUTO_PARK', 'BLE_FLASH_LIGHT_HORN', 'DRIVER_SEAT_HEAT_HARDWARE',
+    'HVAC_ON', 'HVAC_OFF', 'LOCK', 'UNLOCK', 'TRUNK_OPEN', 'TRUNK_CLOSE',
+    'CHARGE_START', 'CHARGE_STOP', 'FIND_CAR', 'WINDOW_OPEN', 'WINDOW_CLOSE',
+    'SUNROOF_OPEN', 'SUNROOF_CLOSE', 'MIRROR_HEAT', 'STEERING_HEAT',
+  ];
+  // 贴近满载：每行 6 个已脱敏标记 `XPBKTH:***`（历史脏数据形态，再擦时必须保持规范单形态）
+  // + 长 filler，把 render 后的报告推到约 3900 字符。旧的非幂等正则会在这里把每个
+  // `XPBKTH:***` 再擦成 `XPBKTH:***:***`，膨胀到 4000+；修复后必须稳定且不增长。
+  const markers = Array.from({ length: 6 }, () => 'XPBKTH:***').join(' ');
+  const filler = 'ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=- trace=' + 'x'.repeat(90);
+  const lineOf = (i: number): string => `${markers} n=${i} ${filler}`;
+  const trace = Array.from({ length: 24 }, (_, i) => ({ at: BASE + i, line: lineOf(i) }));
+  // 同时塞一段真实未脱敏材料，验证最终报告不泄漏原文。
+  const rawMaterial = 'XPBKTH' + 'Z'.repeat(40);
+  const bucket = shortHash(salt, VIN_A.toLowerCase());
+  const snap = {
+    v: 1,
+    bucket,
+    updatedAt: BASE,
+    typeCode: 'DF',
+    cloud: {
+      cloudCap: `cloudcap type=DF material=${rawMaterial} XPBKTH:*** XPBKTH:*** seatHeat=1 zone=1/0/3/4`,
+      remoteCapabilities: { result: 'ok', count: 19, keys: CAP19, at: BASE },
+    },
+    ble: { trace },
+    cloudTrace: [],
+  };
+  storage.map.set(StorageKey.healthSnapshotSalt, salt);
+  storage.map.set(healthSnapshotKey(bucket), JSON.stringify(snap));
+  initHealthSnapshotCapture();
+
+  const report = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.ok(report.length > 3500, `满载报告应接近上限，实际 ${report.length}`);
+  assert.ok(report.length <= 4000, `报告长度 ${report.length} 超过 4000`);
+  for (const key of CAP19) {
+    assert.ok(report.includes(key), `19 个能力键被误伤：${key}`);
+  }
+  // 幂等：对已脱敏报告反复过 redactor，长度不增长、内容稳定，且不得出现 `XPBKTH:***:***` 叠加。
+  let prev = report;
+  for (let i = 0; i < 6; i += 1) {
+    const next = diagRedactor.text(prev);
+    assert.equal(next.length, prev.length, `第 ${i + 1} 轮再脱敏出现长度变化：${prev.length} -> ${next.length}`);
+    assert.equal(next, prev, '已脱敏报告多轮再脱敏应完全稳定');
+    assert.ok(!/XPBKTH:\*\*(?::\*\*)+/.test(next), `出现 XPBKTH 叠加膨胀：${next.slice(0, 120)}`);
+    prev = next;
+  }
+  // 无明文泄漏：真实材料不得出现在最终报告里。
+  assert.ok(!report.includes(rawMaterial), '报告泄漏原始 XPBKTH 材料');
+  assert.ok(!/XPBKTH[A-Za-z0-9+/=_-]{6,}/.test(report), '报告仍含未脱敏的 XPBKTH 串');
 });
