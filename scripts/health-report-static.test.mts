@@ -359,3 +359,34 @@ test('原生桥：logBleDiag 只用于 gatt/auth/msgid，环容量 32，recent �
   assert.match(ringSrc, /fun clear\(\)/, 'BleDiagRing 缺 clear');
   assert.ok(existsSync(join(APP, 'android/app/src/test/java/com/logiconsole/xpcarinfo/bridge/BleDiagRingTest.kt')));
 });
+
+test('demo/无真实会话：ensureRemoteCapabilities 不发起真实网络探测（复制/分享不触发 refreshSession/relogin）', () => {
+  const app = read('App.tsx');
+  const start = app.indexOf('const ensureRemoteCapabilities = useCallback');
+  assert.ok(start > 0, '找不到 ensureRemoteCapabilities');
+  const depAt = app.indexOf('}, [probeAndLogRemoteCapabilities', start);
+  const body = app.slice(start, depAt > 0 ? depAt : start + 900);
+  // 真实网络探测前必须先过 demo 守卫与「无真实会话」守卫。
+  const demoGuardAt = body.indexOf('demo?.isDemoActive()');
+  const sessionGuardAt = body.indexOf("session.kind !== 'active'");
+  const probeAt = body.indexOf('probeAndLogRemoteCapabilities(vin)');
+  assert.ok(demoGuardAt > 0, 'ensureRemoteCapabilities 缺少 demo 守卫');
+  assert.ok(sessionGuardAt > 0, 'ensureRemoteCapabilities 缺少无真实会话守卫');
+  assert.ok(
+    probeAt > demoGuardAt && probeAt > sessionGuardAt,
+    '真实 probeAndLogRemoteCapabilities 必须排在 demo/无会话守卫之后',
+  );
+  // 复制/分享都只经 ensureRemoteCapabilities（复用同一守卫），不直接调用真实 sessionStore.call / refreshSession。
+  const copyStart = app.indexOf('const copyHealthReport = useCallback');
+  const shareStart = app.indexOf('const shareHealthReport = useCallback');
+  const openStart = app.indexOf('const openCommunityPost = useCallback');
+  assert.ok(copyStart > 0 && shareStart > copyStart && openStart > shareStart, '报告回调顺序异常');
+  for (const [name, cb] of [
+    ['copyHealthReport', app.slice(copyStart, shareStart)],
+    ['shareHealthReport', app.slice(shareStart, openStart)],
+  ] as const) {
+    assert.ok(cb.includes('await ensureRemoteCapabilities();'), `${name} 应经 ensureRemoteCapabilities`);
+    assert.ok(!cb.includes('sessionStore.call'), `${name} 不得直接调用真实 sessionStore.call`);
+    assert.ok(!cb.includes('refreshSession'), `${name} 不得直接调用 refreshSession`);
+  }
+});

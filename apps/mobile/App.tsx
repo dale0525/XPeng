@@ -1261,13 +1261,22 @@ function Shell() {
     [],
   );
 
-  /** 导出/分享前确保当前车有一条 remotecap：无缓存才采集，最多等待约 1200ms，失败不阻断。 */
+  /**
+   * 导出/分享前确保当前车有一条 remotecap：无缓存才采集，最多等待约 1200ms，失败不阻断。
+   *
+   * 演示态 / 无真实登录会话下**绝不发起真实网络探测**：`probeAndLogRemoteCapabilities`
+   * 走 `sessionStore.call`，演示态注入的是假 token，真打服务端会 12010201 →
+   * `refreshSession` → `relogin`，把演示用户踢出登录。复制/分享报告是纯本地操作，
+   * 因此只在有真实 active 会话（且非演示态）时才补一次云端能力探测。
+   */
   const ensureRemoteCapabilities = useCallback(async (): Promise<void> => {
     const vin = vehicleRef.current?.vin;
     if (!vin) return;
     if (getCachedRemoteCapabilities(vin)) return;
+    if (demo?.isDemoActive()) return;
+    if (session.kind !== 'active') return;
     await probeAndLogRemoteCapabilities(vin).catch(() => {});
-  }, [probeAndLogRemoteCapabilities]);
+  }, [probeAndLogRemoteCapabilities, session.kind]);
 
   /**
    * 一键复制车型体检报告：ensureRemoteCapabilities → 空态早退 → buildHealthReport →

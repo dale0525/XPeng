@@ -739,7 +739,7 @@ test('A→B 快切车：旧 vin 解析不卡死新 vin，新行只归 B', async 
   assert.equal(snapshotOf(storage, bucketA), null, 'A 桶不应有内容');
 });
 
-test('并发清空：在途 nativeTrace/keyMeta 返回后不写回旧桶也不 scheduleFlush', async () => {
+test('串行队列：clear 排在在途 capture/keyMeta 之后先等其落定再清空，旧桶清干净，clear 之后写入进新盐桶', async () => {
   let releaseBatch!: () => void;
   let releaseCall!: () => void;
   const batchGate = new Promise<void>((resolve) => {
@@ -748,11 +748,12 @@ test('并发清空：在途 nativeTrace/keyMeta 返回后不写回旧桶也不 s
   const callGate = new Promise<void>((resolve) => {
     releaseCall = resolve;
   });
+  let batchSeq = 1;
   let clearBleCalls = 0;
   const storage = setup({
     recentBleDiagSince: async () => {
       await batchGate;
-      return { seq: 5, lines: ['gatt services=3 mtu=160 cccd=indicate'] };
+      return { seq: batchSeq, lines: ['gatt services=3 mtu=160 cccd=indicate'] };
     },
     clearBleDiag: async () => {
       clearBleCalls += 1;
@@ -761,6 +762,9 @@ test('并发清空：在途 nativeTrace/keyMeta 返回后不写回旧桶也不 s
   initHealthSnapshotCapture();
   setActiveVehicle(VIN_A);
   await flushHealthSnapshot();
+
+  // 在途 capture/keyMeta 排在 clear 之前：队列让它们先完整落定（写旧桶），随后 clear 把它
+  // 连盘一起清掉——旧桶绝不在 clear 之后复活。
   const pTrace = captureNativeBleTrace(VIN_A);
   const pMeta = probeUnsupportedKeyMeta(VIN_FE, 'FE', async (path) => {
     await callGate;
@@ -768,20 +772,28 @@ test('并发清空：在途 nativeTrace/keyMeta 返回后不写回旧桶也不 s
     if (path === KEY_META_PATHS[1]) return { cardList: [] };
     return { slaveMacList: [] };
   });
-  await delay(10);
+  const pClear = clearHealthSnapshots();
   const clearCallsBefore = clearBleCalls;
-  await clearHealthSnapshots();
-  assert.equal(clearBleCalls, clearCallsBefore + 1);
-  const writesAfterClear = storage.setCalls.length;
+  await delay(10);
+  // clear 排在两个在途任务之后：它们还没放行，clear 不得提前执行（唯一队列严格串行）。
+  assert.equal(clearBleCalls, clearCallsBefore, 'clear 必须排在在途 capture/probe 之后');
   releaseBatch();
   releaseCall();
-  await Promise.all([pTrace, pMeta]);
-  await delay(600);
-  assert.equal(bucketKeys(storage).length, 0, '在途任务不得写回旧桶');
-  const lateBucketWrites = storage.setCalls
-    .slice(writesAfterClear)
-    .filter((key) => /^diag\.health\.[0-9a-f]{8}$/.test(key));
-  assert.deepEqual(lateBucketWrites, [], '在途任务不得 scheduleFlush 写回旧桶');
+  await Promise.all([pTrace, pMeta, pClear]);
+  assert.ok(clearBleCalls >= clearCallsBefore + 1, 'clear 应清空原生环');
+  assert.equal(bucketKeys(storage).length, 0, 'clear 之前的写入必须被清干净');
+
+  // clear 之后的写入用新盐建新桶，不与任何旧桶混。
+  const saltBefore = storage.map.get(StorageKey.healthSnapshotSalt);
+  batchSeq = 2;
+  await captureNativeBleTrace(VIN_A);
+  await flushHealthSnapshot();
+  const saltAfter = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  assert.ok(saltAfter && /^[0-9a-f]{32}$/.test(saltAfter), 'clear 后新盐应为 32 位 hex');
+  assert.notEqual(saltAfter, saltBefore, 'clear 后不得复用旧盐');
+  const snapA = snapshotOf(storage, shortHash(saltAfter, VIN_A.toLowerCase()));
+  assert.equal(snapA?.ble.trace.length, 1, 'clear 之后的 capture 只收新行');
+  assert.match(snapA?.ble.trace[0].line ?? '', /gatt/);
 });
 
 test('keyMeta inflight 去重：同一 bucket 并发探测只发 3 次请求', async () => {
@@ -917,73 +929,54 @@ test('debugApplyTypeCodeOverride：调试切车型写 ble.cap/typeCode，零 BLE
   }
 });
 
-test('清空竞态：清空期间新调用不复用旧盐任务、不以空盐建桶，且新盐不被擦除', async () => {
-  let releaseSaltRead!: () => void;
-  const saltReadGate = new Promise<void>((resolve) => {
-    releaseSaltRead = resolve;
-  });
-  let saltReadCount = 0;
-  let releaseEmptyBucketRead!: () => void;
-  const emptyBucketGate = new Promise<void>((resolve) => {
-    releaseEmptyBucketRead = resolve;
-  });
-  let emptyBucketGateUsed = false;
-  const map = new Map<string, string>();
-  const emptyBucket = shortHash('', VIN_A.toLowerCase());
-  const emptyBucketKey = healthSnapshotKey(emptyBucket);
-  const deps: HealthSnapshotStoreDeps = {
-    storageGet: async (key) => {
-      if (key === StorageKey.healthSnapshotSalt) {
-        saltReadCount += 1;
-        if (saltReadCount === 1) await saltReadGate;
-        return map.get(key) ?? null;
-      }
-      if (key === emptyBucketKey && !emptyBucketGateUsed) {
-        emptyBucketGateUsed = true;
-        await emptyBucketGate;
-        return map.get(key) ?? null;
-      }
-      return map.get(key) ?? null;
-    },
-    storageSet: async (key, value) => {
-      map.set(key, value);
-    },
-    storageRemove: async (key) => {
-      map.delete(key);
-    },
-    recentBleDiag: async () => [],
-    recentBleDiagSince: async (cursor) => ({ seq: cursor, lines: [] }),
-    clearBleDiag: async () => {},
-    now,
-  };
-  __resetHealthSnapshotStoreForTest();
-  clock = BASE;
-  __setHealthSnapshotStoreDepsForTest(deps);
+test('队列交错：连续两次 clear 与 ensureSalt/loadIndex/hydrate/getHealthHintState/init/flush 并发调用不死锁，旧盐/旧桶不复活', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  capDf();
+  diagLog('cloudcap type=DF src=test seatHeat=1');
+  await flushHealthSnapshot();
+  const oldSalt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const oldBucket = shortHash(oldSalt, VIN_A.toLowerCase());
+  assert.ok(storage.map.has(healthSnapshotKey(oldBucket)), '清空前应有旧桶');
+
   const g = globalThis as { __DEV__?: boolean };
   const previousDev = g.__DEV__;
   g.__DEV__ = true;
   try {
-    initHealthSnapshotCapture();
-    await delay(5);
-    setActiveVehicle(VIN_A);
-    const pClear = clearHealthSnapshots();
-    await delay(5);
-    // 清空进行中发起新调用：旧实现会命中旧 saltTask 拿到空串并以空固定盐建桶。
-    const pAppend = debugAppendTrace(VIN_A);
-    const pCapture = captureNativeBleTrace(VIN_A);
-    const pOverride = debugApplyTypeCodeOverride('DF');
-    releaseSaltRead();
-    await delay(10);
-    await pClear;
-    releaseEmptyBucketRead();
-    await Promise.all([pAppend, pCapture, pOverride]);
-    await flushHealthSnapshot();
-    assert.equal(map.has(emptyBucketKey), false, '不得用空盐计算桶键并落盘');
-    const salt = map.get(StorageKey.healthSnapshotSalt);
-    assert.ok(salt && /^[0-9a-f]{32}$/.test(salt), '清空期间新建的盐不得被旧清空擦除');
+    // 同一批并发：两次连续 clear + 各种读/写/初始化/落盘全部排进同一条队列。
+    // 若能返回即证明无自等死锁；顺序即入队顺序，两次 clear 天然串行。
+    await Promise.all([
+      clearHealthSnapshots(),
+      getHealthHintState(VIN_A, 'DF'),
+      initHealthSnapshotCapture(),
+      flushHealthSnapshot(),
+      clearHealthSnapshots(),
+      debugAppendTrace(VIN_A),
+      getHealthHintState(VIN_A, 'DF'),
+      flushHealthSnapshot(),
+    ]);
   } finally {
     if (previousDev === undefined) delete g.__DEV__;
     else g.__DEV__ = previousDev;
+  }
+  await flushHealthSnapshot();
+
+  // 旧盐/旧桶绝不复活：两次 clear 各自删盐，最终盐是新生成的（或 debugAppendTrace 新建）。
+  const saltAfter = storage.map.get(StorageKey.healthSnapshotSalt);
+  assert.ok(saltAfter && /^[0-9a-f]{32}$/.test(saltAfter), '最终应存在 32 位 hex 盐');
+  assert.notEqual(saltAfter, oldSalt, '旧盐不得保留或复活');
+  assert.equal(
+    storage.map.has(healthSnapshotKey(oldBucket)),
+    false,
+    '基于旧盐的旧桶不得复活',
+  );
+  // 队列不丢任务：任何残留桶都必须由当前盐派生，且入选索引。
+  const index = JSON.parse(storage.map.get(StorageKey.healthSnapshotIndex) ?? '[]');
+  const indexed = new Set(index.map((entry: { bucket: string }) => entry.bucket));
+  for (const key of bucketKeys(storage)) {
+    const bucket = key.slice('diag.health.'.length);
+    assert.ok(indexed.has(bucket), `残留桶 ${bucket} 未进入索引（说明写到旧盐派生的桶或队列丢任务）`);
   }
 });
 
@@ -1023,7 +1016,7 @@ test('并发清空串行化：第二次清空等待第一次完成', async () =>
   assert.deepEqual(remaining, []);
 });
 
-test('loadIndex 代次校验：清空前在途 init 的 loadIndex 不复活旧索引，清空期间新读盘等待清空结束', async () => {
+test('队列语义：clear 之前的在途 init/loadIndex 完整落定后被清空，旧桶/旧索引/旧盐不复活', async () => {
   const salt = 'b'.repeat(32);
   const oldBucket = shortHash(salt, VIN_A.toLowerCase());
   let releaseFirstIndex!: () => void;
@@ -1069,27 +1062,23 @@ test('loadIndex 代次校验：清空前在途 init 的 loadIndex 不复活旧�
   __resetHealthSnapshotStoreForTest();
   clock = BASE;
   __setHealthSnapshotStoreDepsForTest(deps);
-  // 清空前启动 init：它的 loadIndex 卡在第一次 index 读取（旧代次）。
+  // 先启动 init：它的 loadIndex 卡在第一次 index 读取，排在 clear 之前。
   initHealthSnapshotCapture();
   await delay(5);
   assert.equal(indexReads, 1);
-  // 清空启动：等待在途 init 看到代次过期退出（不得与 clearChain 互等死锁）。
+  // clear 入队（排在 init 之后）：必须先等在途 init/loadIndex 落定才执行，不会与其互等。
   const pClear = clearHealthSnapshots();
   await delay(5);
-  // 清空期间读盘路径全部被挡住，不得再读旧索引。
-  assert.equal(indexReads, 1, '清空期间不得读旧索引');
+  // 队列严格串行：init 仍卡住时 clear 不会提前执行，旧索引尚未被删。
+  assert.notEqual(map.get(StorageKey.healthSnapshotIndex), null, 'clear 不应在 init 落定前提前删旧索引');
   releaseFirstIndex();
   await pClear;
-  // 在途 loadIndex 以旧代次返回后不得缓存/写回旧索引；旧桶/旧索引/旧盐均已删除。
-  await flushHealthSnapshot();
-  assert.ok(indexReads >= 1);
-  const index = JSON.parse(map.get(StorageKey.healthSnapshotIndex) ?? '[]');
-  assert.ok(
-    !index.some((entry: { bucket: string }) => entry.bucket === oldBucket),
-    '旧桶索引不得复活',
-  );
-  assert.equal(map.has(healthSnapshotKey(oldBucket)), false, '旧桶键应已删除');
-  assert.notEqual(map.get(StorageKey.healthSnapshotSalt), salt, '旧盐不得保留或复活');
+  // 在途 init 依旧索引完成清理后，clear 随后把旧桶/旧索引/旧盐全部删掉。
+  assert.equal(map.has(healthSnapshotKey(oldBucket)), false, '旧桶应已删除');
+  assert.ok(!map.has(StorageKey.healthSnapshotSalt), '旧盐应已删除');
+  assert.ok(!map.has(StorageKey.healthSnapshotIndex), '旧索引应已删除');
+  // 后续读盘从头开始（新盐 + 空索引），不读回旧索引。
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'none');
 });
 
 test('captureNativeBleTrace：A→B 切车后迟到调用不串车、不推 B 游标', async () => {
@@ -1224,7 +1213,7 @@ test('flush 写盘期间新脏数据不被抹掉', async () => {
   assert.match(snap?.ble.trace[1].line ?? '', /cmd=2/);
 });
 
-test('单次清空窗口：旧盐/旧桶/旧索引不复活，清空期间并发 init/ensureSalt/hydrate/capture 等待清空结束且无 isClearing 空隙', async () => {
+test('清空原子性：清空删键 await 期间并发 init/setActiveVehicle/hint/capture/append 全部排队等清空结束，旧盐/旧桶/旧索引不复活', async () => {
   const oldSalt = 'c'.repeat(32);
   const oldBucket = shortHash(oldSalt, VIN_A.toLowerCase());
   const map = new Map<string, string>();
@@ -1286,7 +1275,7 @@ test('单次清空窗口：旧盐/旧桶/旧索引不复活，清空期间并发
   g.__DEV__ = true;
   try {
     const pClear = clearHealthSnapshots();
-    // 同步入口即进入清空态：紧接着的并发调用不得在清空窗口内读盘（isClearing 无空隙）。
+    // clear 已在队列里：紧随其后的并发调用都被排在它之后，绝不会在清空删键窗口内读旧盘。
     initHealthSnapshotCapture();
     setActiveVehicle(VIN_A);
     const pHint = getHealthHintState(VIN_A, 'DF');
@@ -1294,28 +1283,35 @@ test('单次清空窗口：旧盐/旧桶/旧索引不复活，清空期间并发
     const pAppend = debugAppendTrace(VIN_A);
     await removeHitPromise;
     const readsAtGate = getCalls.slice();
+    // clear 只在同步段清内存，异步段仅读索引并删键；期间排队的操作一个都没跑到。
     assert.ok(!readsAtGate.includes(StorageKey.healthSnapshotSalt), '清空窗口内不得读旧盐');
     assert.ok(
       !readsAtGate.includes(healthSnapshotKey(oldBucket)),
       '清空窗口内不得读旧桶',
     );
     await delay(10);
-    assert.equal(getCalls.length, readsAtGate.length, '清空暂停期间并发调用不得读盘');
+    assert.equal(getCalls.length, readsAtGate.length, '清空暂停期间排队操作不得读盘');
     assert.equal(map.get(StorageKey.healthSnapshotSalt), oldSalt, '清空尚未删盐');
     releaseRemove();
     await pClear;
     await Promise.all([pHint, pCapture, pAppend]);
     await flushHealthSnapshot();
     const saltAfter = map.get(StorageKey.healthSnapshotSalt);
+    assert.ok(saltAfter && /^[0-9a-f]{32}$/.test(saltAfter), '清空后排队操作应重建 32 位 hex 盐');
     assert.notEqual(saltAfter, oldSalt, '旧盐不得保留或复活');
     assert.equal(map.has(healthSnapshotKey(oldBucket)), false, '旧桶不得复活');
+    assert.ok(!setCalls.includes(healthSnapshotKey(oldBucket)), '清空后不得再写旧桶');
     const indexAfter = JSON.parse(map.get(StorageKey.healthSnapshotIndex) ?? '[]');
     assert.ok(
       !indexAfter.some((entry: { bucket: string }) => entry.bucket === oldBucket),
       '旧索引不得复活',
     );
-    assert.ok(!setCalls.includes(healthSnapshotKey(oldBucket)), '清空后不得再写旧桶');
-    assert.equal(await getHealthHintState(VIN_A, 'DF'), 'none', '旧快照内容不得残留');
+    // 清空之后排队的 debugAppendTrace 只写新盐派生的桶（本地合成 ctl 行），旧内容不残留。
+    const newBucket = shortHash(saltAfter!, VIN_A.toLowerCase());
+    const newSnap = parseHealthSnapshot(map.get(healthSnapshotKey(newBucket)) ?? null);
+    assert.equal(newSnap?.ble.trace.length, 1, '只有 clear 之后写入的那条 ctl');
+    assert.match(newSnap?.ble.trace[0].line ?? '', /^ctl cmd=1/);
+    assert.equal(await getHealthHintState(VIN_A, 'DF'), 'cloudAndBle', '新桶只含 clear 后的新行');
   } finally {
     if (previousDev === undefined) delete g.__DEV__;
     else g.__DEV__ = previousDev;
