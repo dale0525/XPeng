@@ -1,213 +1,5392 @@
 {
-  "name": "xpeng-multimodel-lab",
-  "description": "XPeng Issue #22 设置页「03.6 // 多车型适配实验室」无真车动态验收（Android 原生，零网络/零蓝牙/零真车发令）。覆盖：① 03.6 车型显隐矩阵（EF/EA/FA/HA 仅见二代测距开关；FC/FJ/HE/GB 仅见三代实验开关；DF/DG/DB/DM/ED 整段隐藏）；② 两开关默认关闭、按车分桶持久化与 debug.active-vin 切 vinA/vinB 验证多车独立记忆；③ debug-exp-state 回显（rangingVisible=/v3Visible=/ranging=/v3=/vinHash=）；④ debug-health-dirty-sample 注入假 VIN/MAC/手机号/车牌/eyJ/V3 裸 hex 后，报告预览 0 命中（运行后 adb shell uiautomator dump 对 debug-health-report-preview 文本复核，FlowStep 无法表达不包含）；⑤ 明暗双主题复用 07 切色；⑥ 历史回归引用既有 xpeng-settings-health-report.json（03 诊断与日志 / 报告四态 / 清空日志）与 xpeng-settings-diag-log.json。前置：App 已登录或处于演示态、调试接缝已开启（设置 → 08 关于客户端 → 3 秒内连点「当前版本」5 次，或 StorageKey.debug.seams=1）；debug 构建（__DEV__）下 App 才向 Settings 传入 debugExpState/onDebugHealthDirtySample/debugActiveVin 与报告预览。",
-  "targetType": "android",
-  "deviceId": "{{deviceId}}",
-  "appPackage": "com.logiconsole.xpcarinfo",
-  "networkPolicy": "none",
-  "steps": [
-    { "name": "等待 App 冷启动就绪", "action": "wait", "ms": 2200 },
-    { "name": "进入设置页", "action": "click", "target": "设置" },
-    { "name": "等待设置页渲染", "action": "wait", "ms": 900 },
-
-    { "name": "上滑到 03.6 区块(先确认当前真实/演示车型下的初始态)", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 900, "durationMs": 450 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言 03.5 蓝牙数字钥匙区块仍在", "action": "assert", "expect": { "text": "蓝牙数字钥匙" } },
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 4", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 600 },
-    { "name": "断言模拟车型选择器存在", "action": "assert", "expect": { "text": "模拟车型（仅调试" } },
-    { "name": "断言新增二代测距预设 EF(P7i) 存在", "action": "assert", "expect": { "visible": "EF(P7i) · 二代测距" } },
-    { "name": "断言新增二代测距预设 HA(老款 X9) 存在", "action": "assert", "expect": { "visible": "HA(老款 X9) · 二代测距" } },
-    { "name": "断言新增负向预设 ED(老款 P7) 存在", "action": "assert", "expect": { "visible": "ED(老款 P7) · 硬件不支持" } },
-
-    { "name": "切模拟车型 EF(P7i 二代测距)", "action": "click", "target": "EF(P7i) · 二代测距" },
-    { "name": "等待能力切换 EF", "action": "wait", "ms": 700 },
-    { "name": "上滑到多车型适配实验室调试区", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言 EF 下 debug-exp-state 显示测距可见且开关默认关", "action": "assert", "expect": { "text": "rangingVisible=true v3Visible=false ranging=0 v3=0 vinHash=" } },
-    { "name": "下滑回 03.6 区块 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言 03.6 区块标题存在(EF)", "action": "assert", "expect": { "text": "03.6 // 多车型适配实验室" } },
-    { "name": "断言二代测距开关标题照 Issue 原文(EF)", "action": "assert", "screenshot": "viewport", "expect": { "visible": "参与靠近解闭锁测距采集（只测距、不动车）" } },
-    { "name": "断言二代测距大白话说明(EF)", "action": "assert", "expect": { "text": "绝不会自动解锁或锁车" } },
-    { "name": "EF 截图确认仅见二代测距开关、无三代开关(负向用 uiautomator dump 复核无「开启三代蓝牙实验模式」)", "action": "wait", "ms": 200, "screenshot": "viewport" },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "切模拟车型 EA(G9 二代测距)", "action": "click", "target": "EA(G9) · 理论" },
-    { "name": "等待能力切换 EA", "action": "wait", "ms": 600 },
-    { "name": "断言 EA 下 debug-exp-state 仍为二代测距可见", "action": "assert", "expect": { "text": "rangingVisible=true v3Visible=false" } },
-    { "name": "切模拟车型 FA(G6 二代测距)", "action": "click", "target": "FA(G6) · 理论" },
-    { "name": "等待能力切换 FA", "action": "wait", "ms": 600 },
-    { "name": "断言 FA 下 debug-exp-state 仍为二代测距可见", "action": "assert", "expect": { "text": "rangingVisible=true v3Visible=false" } },
-    { "name": "切模拟车型 HA(老款 X9 二代测距)", "action": "click", "target": "HA(老款 X9) · 二代测距" },
-    { "name": "等待能力切换 HA", "action": "wait", "ms": 600 },
-    { "name": "断言 HA 下 debug-exp-state 仍为二代测距可见", "action": "assert", "expect": { "text": "rangingVisible=true v3Visible=false" } },
-
-    { "name": "切模拟车型 FC(P7+ 三代)", "action": "click", "target": "FC(P7+) · 理论" },
-    { "name": "等待能力切换 FC", "action": "wait", "ms": 700 },
-    { "name": "断言 FC 下 debug-exp-state 仅三代可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true ranging=0 v3=0 vinHash=" } },
-    { "name": "下滑回 03.6 区块 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言三代实验开关标题照 Issue 原文(FC)", "action": "assert", "screenshot": "viewport", "expect": { "visible": "开启三代蓝牙实验模式（未实车验证）" } },
-    { "name": "断言三代实验 2 行说明首行(FC)", "action": "assert", "expect": { "text": "自动获取三代一次性蓝牙凭证并尝试近场控车（解锁、锁车、车窗、尾门）" } },
-    { "name": "断言三代实验 2 行说明次行(FC)", "action": "assert", "expect": { "text": "若失败或不在车旁会自动退回云端网络，且绝不创建或删除车辆钥匙。随时可一键关闭。" } },
-    { "name": "FC 截图确认仅见三代实验开关、无二代测距开关(负向用 uiautomator dump 复核)", "action": "wait", "ms": 200, "screenshot": "viewport" },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "切模拟车型 FJ(P7+ 三代)", "action": "click", "target": "FJ(P7+) · 理论" },
-    { "name": "等待能力切换 FJ", "action": "wait", "ms": 600 },
-    { "name": "断言 FJ 下 debug-exp-state 仅三代可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true" } },
-    { "name": "切模拟车型 HE(X9 三代)", "action": "click", "target": "HE(X9) · 理论" },
-    { "name": "等待能力切换 HE", "action": "wait", "ms": 600 },
-    { "name": "断言 HE 下 debug-exp-state 仅三代可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true" } },
-    { "name": "切模拟车型 GB(G9L 三代无车控)", "action": "click", "target": "GB(G9L) · 理论" },
-    { "name": "等待能力切换 GB", "action": "wait", "ms": 700 },
-    { "name": "断言 GB 下 debug-exp-state 仅三代可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true" } },
-    { "name": "下滑回 03.6 区块 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "断言 GB(无车控) 显示只读凭证/蓝牙信息采集说明", "action": "assert", "screenshot": "viewport", "expect": { "visible": "当前车型仅作只读凭证与蓝牙信息采集、绝不发车控指令。" } },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "切模拟车型 DF(P5 负向隐藏)", "action": "click", "target": "DF · P5 已验证" },
-    { "name": "等待能力切换 DF", "action": "wait", "ms": 700 },
-    { "name": "断言 DF 下 debug-exp-state 两开关均不可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=false ranging=0 v3=0 vinHash=" } },
-    { "name": "切模拟车型 DG(G3i 负向隐藏)", "action": "click", "target": "DG(G3i) · 理论/近场" },
-    { "name": "等待能力切换 DG", "action": "wait", "ms": 600 },
-    { "name": "断言 DG 下 debug-exp-state 两开关均不可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=false" } },
-    { "name": "切模拟车型 DB(老 G3 负向隐藏)", "action": "click", "target": "DB · 硬件不支持" },
-    { "name": "等待能力切换 DB", "action": "wait", "ms": 600 },
-    { "name": "断言 DB 下 debug-exp-state 两开关均不可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=false" } },
-    { "name": "切模拟车型 DM(老 M03 负向隐藏)", "action": "click", "target": "DM(M03 老款) · 理论" },
-    { "name": "等待能力切换 DM", "action": "wait", "ms": 600 },
-    { "name": "断言 DM 下 debug-exp-state 两开关均不可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=false" } },
-    { "name": "切模拟车型 ED(老 P7 负向隐藏)", "action": "click", "target": "ED(老款 P7) · 硬件不支持" },
-    { "name": "等待能力切换 ED", "action": "wait", "ms": 600 },
-    { "name": "断言 ED 下 debug-exp-state 两开关均不可见", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=false" } },
-    { "name": "下滑到 03.6 原位置", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑到 03.6 原位置 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "ED 隐藏验证：截屏确认 03.5 与 04 之间无 03.6 区块(负向用 uiautomator dump 复核无「多车型适配实验室」)", "action": "wait", "ms": 200, "screenshot": "viewport" },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "切模拟车型 EF(P7i) 开始多车独立记忆验证", "action": "click", "target": "EF(P7i) · 二代测距" },
-    { "name": "等待能力切换 EF", "action": "wait", "ms": 600 },
-    { "name": "选择活跃 VIN vinA(演示车 A)", "action": "click", "target": "vinA · 演示车 A" },
-    { "name": "等待 vinA 分桶读回", "action": "wait", "ms": 600 },
-    { "name": "断言 vinA 初始默认关", "action": "assert", "expect": { "text": "ranging=0 v3=0" } },
-    { "name": "下滑回 03.6 区块 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "在 vinA 打开二代测距开关", "action": "click", "target": "参与靠近解闭锁测距采集（只测距、不动车）" },
-    { "name": "等待落盘", "action": "wait", "ms": 600 },
-    { "name": "断言 vinA 开关已开启", "action": "assert", "expect": { "text": "绝不会自动解锁或锁车" } },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "断言 vinA 开启后回显 ranging=1", "action": "assert", "expect": { "text": "ranging=1 v3=0" } },
-    { "name": "切活跃 VIN 到 vinB(演示车 B)", "action": "click", "target": "vinB · 演示车 B" },
-    { "name": "等待 vinB 分桶读回", "action": "wait", "ms": 600 },
-    { "name": "断言 vinB 独立记忆仍为默认关", "action": "assert", "expect": { "text": "ranging=0 v3=0" } },
-    { "name": "断言 vinHash 随活跃 VIN 变化", "action": "assert", "expect": { "text": "vinHash=" } },
-    { "name": "切回活跃 VIN vinA", "action": "click", "target": "vinA · 演示车 A" },
-    { "name": "等待 vinA 分桶读回", "action": "wait", "ms": 600 },
-    { "name": "断言切回 vinA 仍保持开启", "action": "assert", "expect": { "text": "ranging=1 v3=0" } },
-    { "name": "关闭 vinA 二代测距开关回归默认", "action": "click", "target": "参与靠近解闭锁测距采集（只测距、不动车）" },
-    { "name": "等待落盘", "action": "wait", "ms": 500 },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "活跃 VIN 回到真实车辆", "action": "click", "target": "真实车辆" },
-    { "name": "等待回显", "action": "wait", "ms": 500 },
-
-    { "name": "切模拟车型 FC(P7+ 三代) 验证三代开关持久", "action": "click", "target": "FC(P7+) · 理论" },
-    { "name": "等待能力切换 FC", "action": "wait", "ms": 600 },
-    { "name": "断言 FC 默认三代开关关闭", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true ranging=0 v3=0" } },
-    { "name": "下滑回 03.6 区块 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回 03.6 区块 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "打开三代蓝牙实验开关", "action": "click", "target": "开启三代蓝牙实验模式（未实车验证）" },
-    { "name": "等待落盘与只读采集触发(无真车/离线时静默失败不阻断 UI)", "action": "wait", "ms": 800 },
-    { "name": "断言三代开关已开启", "action": "assert", "expect": { "text": "若失败或不在车旁会自动退回云端网络" } },
-
-    { "name": "上滑到调试区 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到调试区 3", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待调试区渲染", "action": "wait", "ms": 500 },
-    { "name": "断言 FC 三代开关回显 v3=1", "action": "assert", "expect": { "text": "rangingVisible=false v3Visible=true ranging=0 v3=1" } },
-    { "name": "关闭三代蓝牙实验开关(触发内存材料擦除)", "action": "click", "target": "开启三代蓝牙实验模式（未实车验证）" },
-    { "name": "等待落盘与擦除", "action": "wait", "ms": 600 },
-    { "name": "断言关闭后回显 v3=0", "action": "assert", "expect": { "text": "ranging=0 v3=0" } },
-
-    { "name": "注入脏样本(假 VIN/MAC/手机号/车牌/eyJ/V3 裸 hex)", "action": "click", "target": "注入脏样本验证脱敏" },
-    { "name": "等待脏样本写入快照并重建报告预览", "action": "wait", "ms": 900 },
-    { "name": "上滑到报告预览 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到报告预览 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1400, "durationMs": 400 },
-    { "name": "等待报告预览渲染", "action": "wait", "ms": 600 },
-    { "name": "断言脏样本报告预览含报告头", "action": "assert", "screenshot": "viewport", "expect": { "text": "=== 小鹏友 · 车型体检报告 v1 ===" } },
-    { "name": "断言报告预览含 ble trace 段(脏样本已脱敏形态落在此段)", "action": "assert", "expect": { "text": "[ble]" } },
-    { "name": "断言脱敏后的 v3token 占位形态存在(裸 hex 已擦)", "action": "assert", "expect": { "text": "v3token:***" } },
-    { "name": "断言脱敏后的 jwt 占位形态存在(eyJ 已擦)", "action": "assert", "expect": { "text": "jwt:***" } },
-    { "name": "隐私负向：运行后 adb shell uiautomator dump 复核 debug-health-report-preview 不含 LSVAM4187N2000001 / AA:BB:CC:DD:EE:FF / 13800138000 / 粤A12345 / eyJ / 裸 112 hex", "action": "wait", "ms": 200, "screenshot": "viewport" },
-
-    { "name": "下滑回外观与主题 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "下滑回外观与主题 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1400, "durationMs": 400 },
-    { "name": "上滑到外观与主题 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1100, "durationMs": 400 },
-    { "name": "上滑到外观与主题 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1100, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 600 },
-    { "name": "断言外观与主题分区(复用 07 切色)", "action": "assert", "expect": { "text": "外观与主题" } },
-    { "name": "切换深色主题", "action": "click", "target": "深色" },
-    { "name": "等待深色主题生效", "action": "wait", "ms": 800 },
-    { "name": "下滑回 03.6 深色 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "下滑回 03.6 深色 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "下滑回 03.6 深色 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "深色主题截屏 03.6(开关与说明文案对比度达标/无截断/无重叠)", "action": "assert", "screenshot": "viewport", "expect": { "visible": "开启三代蓝牙实验模式（未实车验证）" } },
-    { "name": "上滑到外观与主题 1", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1100, "durationMs": 400 },
-    { "name": "上滑到外观与主题 2", "action": "swipe", "x": 540, "y": 1500, "direction": "up", "amount": 1100, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 600 },
-    { "name": "切换浅色主题", "action": "click", "target": "浅色" },
-    { "name": "等待浅色主题生效", "action": "wait", "ms": 800 },
-    { "name": "下滑回 03.6 浅色 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "下滑回 03.6 浅色 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "下滑回 03.6 浅色 3", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "浅色主题截屏 03.6(开关与说明文案对比度达标/无截断/无重叠)", "action": "assert", "screenshot": "viewport", "expect": { "visible": "开启三代蓝牙实验模式（未实车验证）" } },
-
-    { "name": "历史回归：03 诊断与日志主按钮仍在(详见既有 xpeng-settings-health-report.json)", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "历史回归：下滑回 03 卡片 1", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "历史回归：下滑回 03 卡片 2", "action": "swipe", "x": 540, "y": 1500, "direction": "down", "amount": 1100, "durationMs": 400 },
-    { "name": "等待滚动落定", "action": "wait", "ms": 500 },
-    { "name": "回归断言一键复制车型体检报告按钮仍在", "action": "assert", "expect": { "visible": "一键复制车型体检报告" } },
-    { "name": "回归断言分享诊断日志按钮仍在", "action": "assert", "expect": { "visible": "分享诊断日志" } },
-    { "name": "回归断言清空日志按钮仍在", "action": "assert", "expect": { "visible": "清空日志" } },
-    { "name": "回归点击清空日志(触发 clearHealthSnapshots + resetV3Materials('clear_logs'))", "action": "click", "target": "清空日志" },
-    { "name": "等待清空完成", "action": "wait", "ms": 1000 },
-    { "name": "回归断言清空后状态提示仍为四态之一(含「自动采集」)", "action": "assert", "expect": { "text": "自动采集" } }
-  ]
+ "name": "xpeng-multimodel-lab",
+ "description": "XPeng Issue #22 设置页 03.6 多车型适配实验室 无真车动态验收（Android 原生，零网络/零蓝牙/零真车发令）。覆盖 13 车型显隐矩阵、两开关默认关、多车独立记忆(vinA/vinB)、三代只读说明(GB)、DF 整段隐藏、脏样本脱敏报告(0 命中)，明暗双主题二代测距/三代实验卡片。导航按本机 1080x2400 校准（TOP 复位 / 稳妥到底 clamp 10×1200 后定长下拉到模拟车型/主题）；切深色后按实际 03.6 高度稳定落点。",
+ "targetType": "android",
+ "deviceId": "{{deviceId}}",
+ "appPackage": "com.logiconsole.xpcarinfo",
+ "networkPolicy": "none",
+ "steps": [
+  {
+   "name": "wait 2500",
+   "action": "wait",
+   "ms": 2500,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 设置",
+   "action": "click",
+   "target": "设置",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click EF(P7i) · 二代测距",
+   "action": "click",
+   "target": "EF(P7i) · 二代测距",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=true v3Vi",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=true v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "EF/HA ranging switch",
+   "action": "assert",
+   "expect": {
+    "visible": "参与靠近解闭锁测距采集（只测距、不动车）"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "ranging desc",
+   "action": "assert",
+   "expect": {
+    "text": "绝不会自动解锁或锁车"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot ef_ranging_light",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click EA(G9) · 理论",
+   "action": "click",
+   "target": "EA(G9) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=true v3Vi",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=true v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click FA(G6) · 理论",
+   "action": "click",
+   "target": "FA(G6) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=true v3Vi",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=true v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click HA(老款 X9) · 二代测距",
+   "action": "click",
+   "target": "HA(老款 X9) · 二代测距",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=true v3Vi",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=true v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click FC(P7+) · 理论",
+   "action": "click",
+   "target": "FC(P7+) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=true ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "v3 switch",
+   "action": "assert",
+   "expect": {
+    "visible": "开启三代蓝牙实验模式（未实车验证）"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "v3 desc",
+   "action": "assert",
+   "expect": {
+    "text": "若失败或不在车旁会自动退回云端网络"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot fc_v3_light",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click FJ(P7+) · 理论",
+   "action": "click",
+   "target": "FJ(P7+) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=true ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click HE(X9) · 理论",
+   "action": "click",
+   "target": "HE(X9) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=true ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click GB(G9L) · 理论",
+   "action": "click",
+   "target": "GB(G9L) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=true ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "v3 switch",
+   "action": "assert",
+   "expect": {
+    "visible": "开启三代蓝牙实验模式（未实车验证）"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "v3 desc",
+   "action": "assert",
+   "expect": {
+    "text": "若失败或不在车旁会自动退回云端网络"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "GB read-only note",
+   "action": "assert",
+   "expect": {
+    "visible": "只读凭证与蓝牙信息采集"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot gb_v3_readonly_light",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click DF · P5 已验证",
+   "action": "click",
+   "target": "DF · P5 已验证",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "03.5 present (DF)",
+   "action": "assert",
+   "expect": {
+    "visible": "03.5 // 蓝牙数字钥匙"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "04 present (DF)",
+   "action": "assert",
+   "expect": {
+    "visible": "04 // 靠近自动解闭锁"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot df_hidden_light",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click DG(G3i) · 理论/近场",
+   "action": "click",
+   "target": "DG(G3i) · 理论/近场",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click DB · 硬件不支持",
+   "action": "click",
+   "target": "DB · 硬件不支持",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click DM(M03 老款) · 理论",
+   "action": "click",
+   "target": "DM(M03 老款) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click ED(老款 P7) · 硬件不支持",
+   "action": "click",
+   "target": "ED(老款 P7) · 硬件不支持",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "assert state rangingVisible=false v3V",
+   "action": "assert",
+   "expect": {
+    "text": "rangingVisible=false v3Visible=false ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click EF(P7i) · 二代测距",
+   "action": "click",
+   "target": "EF(P7i) · 二代测距",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click vinA · 演示车 A",
+   "action": "click",
+   "target": "vinA · 演示车 A",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 700",
+   "action": "wait",
+   "ms": 700,
+   "screenshot": "none"
+  },
+  {
+   "name": "vinA default off",
+   "action": "assert",
+   "expect": {
+    "text": "ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 参与靠近解闭锁测距采集（只测距、不动车）",
+   "action": "click",
+   "target": "参与靠近解闭锁测距采集（只测距、不动车）",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 700",
+   "action": "wait",
+   "ms": 700,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "vinA on",
+   "action": "assert",
+   "expect": {
+    "text": "ranging=1 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "click vinB · 演示车 B",
+   "action": "click",
+   "target": "vinB · 演示车 B",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 700",
+   "action": "wait",
+   "ms": 700,
+   "screenshot": "none"
+  },
+  {
+   "name": "vinB independent off",
+   "action": "assert",
+   "expect": {
+    "text": "ranging=0 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "click vinA · 演示车 A",
+   "action": "click",
+   "target": "vinA · 演示车 A",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 700",
+   "action": "wait",
+   "ms": 700,
+   "screenshot": "none"
+  },
+  {
+   "name": "vinA remembered on",
+   "action": "assert",
+   "expect": {
+    "text": "ranging=1 v3=0"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 参与靠近解闭锁测距采集（只测距、不动车）",
+   "action": "click",
+   "target": "参与靠近解闭锁测距采集（只测距、不动车）",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 700",
+   "action": "wait",
+   "ms": 700,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 真实车辆",
+   "action": "click",
+   "target": "真实车辆",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 600",
+   "action": "wait",
+   "ms": 600,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 深色",
+   "action": "click",
+   "target": "深色",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 900",
+   "action": "wait",
+   "ms": 900,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click EF(P7i) · 二代测距",
+   "action": "click",
+   "target": "EF(P7i) · 二代测距",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "EF dark",
+   "action": "assert",
+   "expect": {
+    "visible": "参与靠近解闭锁测距采集（只测距、不动车）"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot ef_ranging_dark",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click FC(P7+) · 理论",
+   "action": "click",
+   "target": "FC(P7+) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "up1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "FC dark",
+   "action": "assert",
+   "expect": {
+    "visible": "开启三代蓝牙实验模式（未实车验证）"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot fc_v3_dark",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 浅色",
+   "action": "click",
+   "target": "浅色",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click DF · P5 已验证",
+   "action": "click",
+   "target": "DF · P5 已验证",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 600",
+   "action": "wait",
+   "ms": 600,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "down0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click FC(P7+) · 理论",
+   "action": "click",
+   "target": "FC(P7+) · 理论",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 800",
+   "action": "wait",
+   "ms": 800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 注入脏样本验证脱敏",
+   "action": "click",
+   "target": "注入脏样本验证脱敏",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 1300",
+   "action": "wait",
+   "ms": 1300,
+   "screenshot": "none"
+  },
+  {
+   "name": "top0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "top5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 1500,
+   "durationMs": 250,
+   "screenshot": "none"
+  },
+  {
+   "name": "up0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1000,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "click 一键复制车型体检报告",
+   "action": "click",
+   "target": "一键复制车型体检报告",
+   "screenshot": "none"
+  },
+  {
+   "name": "wait 1800",
+   "action": "wait",
+   "ms": 1800,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp0",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp5",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp6",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp7",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp8",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "clamp9",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1200,
+   "durationMs": 350,
+   "screenshot": "none"
+  },
+  {
+   "name": "dirty report header",
+   "action": "assert",
+   "expect": {
+    "visible": "=== 小鹏友 · 车型体检报告 v1 ==="
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "dirty report [ble]",
+   "action": "assert",
+   "expect": {
+    "visible": "[ble]"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "dirty v3token masked",
+   "action": "assert",
+   "expect": {
+    "text": "v3token:***"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "dirty jwt masked",
+   "action": "assert",
+   "expect": {
+    "text": "jwt:***"
+   },
+   "screenshot": "none"
+  },
+  {
+   "name": "shot dirty_report_preview",
+   "action": "wait",
+   "ms": 150,
+   "screenshot": "viewport"
+  }
+ ]
 }

@@ -1,181 +1,201 @@
 {
-  "name": "xpeng-issue11-dm-trunk",
-  "description": "XPeng Issue #11 DM(M03 老款) 温控面板前挡除霜可见 + 云端尾门二次确认抽屉取消不发令 + 复位「不覆盖」。",
-  "targetType": "android",
-  "deviceId": "{{deviceId}}",
-  "appPackage": "com.logiconsole.xpcarinfo",
-  "networkPolicy": "none",
-  "steps": [
-    {
-      "name": "等待 App 就绪",
-      "action": "wait",
-      "ms": 600
-    },
-    {
-      "name": "进入设置",
-      "action": "click",
-      "target": "设置"
-    },
-    {
-      "name": "上滑到调试区 1",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 2",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 3",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 4",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "切换模拟车型 DM(M03 老款)",
-      "action": "click",
-      "target": "DM(M03 老款) · 理论"
-    },
-    {
-      "name": "等待能力切换",
-      "action": "wait",
-      "ms": 500
-    },
-    {
-      "name": "回到车控",
-      "action": "click",
-      "target": "车控"
-    },
-    {
-      "name": "打开空调与温控",
-      "action": "click",
-      "target": "打开空调与温控"
-    },
-    {
-      "name": "等待温控面板",
-      "action": "wait",
-      "ms": 600
-    },
-    {
-      "name": "断言 DM 前挡除霜可见",
-      "action": "assert",
-      "expect": {
-        "text": "前挡除霜"
-      },
-      "screenshot": "viewport"
-    },
-    {
-      "name": "关闭温控面板",
-      "action": "click",
-      "x": 980,
-      "y": 480
-    },
-    {
-      "name": "点击电动尾门",
-      "action": "click",
-      "target": "电动尾门"
-    },
-    {
-      "name": "等待尾门确认抽屉",
-      "action": "wait",
-      "ms": 600
-    },
-    {
-      "name": "断言尾门确认抽屉",
-      "action": "assert",
-      "expect": {
-        "text": "确认开启尾门"
-      },
-      "screenshot": "viewport"
-    },
-    {
-      "name": "取消尾门确认",
-      "action": "click",
-      "target": "取消"
-    },
-    {
-      "name": "进入设置复位",
-      "action": "click",
-      "target": "设置"
-    },
-    {
-      "name": "上滑到调试区 1",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 2",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 3",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "上滑到调试区 4",
-      "action": "swipe",
-      "x": 540,
-      "y": 1500,
-      "direction": "up",
-      "amount": 1400,
-      "durationMs": 400
-    },
-    {
-      "name": "复位模拟车型不覆盖",
-      "action": "click",
-      "target": "不覆盖"
-    },
-    {
-      "name": "等待复位",
-      "action": "wait",
-      "ms": 500
-    },
-    {
-      "name": "回到车控",
-      "action": "click",
-      "target": "车控"
-    },
-    {
-      "name": "断言恢复 P5 车控",
-      "action": "assert",
-      "expect": {
-        "text": "P5 · 粤B·D0001"
-      }
-    }
-  ]
+ "name": "xpeng-issue11-dm-trunk",
+ "description": "XPeng Issue #11 DM(M03 老款) 温控面板前挡除霜可见 + 云端尾门二次确认抽屉取消不发令 + 复位「不覆盖」。",
+ "targetType": "android",
+ "deviceId": "{{deviceId}}",
+ "appPackage": "com.logiconsole.xpcarinfo",
+ "networkPolicy": "none",
+ "steps": [
+  {
+   "name": "等待 App 就绪",
+   "action": "wait",
+   "ms": 600
+  },
+  {
+   "name": "进入设置",
+   "action": "click",
+   "target": "设置"
+  },
+  {
+   "name": "上滑到调试区 1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "下滑露出模拟车型选择器(Issue22 调试区新增按钮后位置下移)",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 800,
+   "durationMs": 400,
+   "screenshot": "none"
+  },
+  {
+   "name": "切换模拟车型 DM(M03 老款)",
+   "action": "click",
+   "target": "DM(M03 老款) · 理论"
+  },
+  {
+   "name": "等待能力切换",
+   "action": "wait",
+   "ms": 500
+  },
+  {
+   "name": "回到车控",
+   "action": "click",
+   "target": "车控"
+  },
+  {
+   "name": "打开空调与温控",
+   "action": "click",
+   "target": "打开空调与温控"
+  },
+  {
+   "name": "等待温控面板",
+   "action": "wait",
+   "ms": 600
+  },
+  {
+   "name": "断言 DM 前挡除霜可见",
+   "action": "assert",
+   "expect": {
+    "text": "前挡除霜"
+   },
+   "screenshot": "viewport"
+  },
+  {
+   "name": "关闭温控面板",
+   "action": "click",
+   "x": 980,
+   "y": 480
+  },
+  {
+   "name": "点击电动尾门",
+   "action": "click",
+   "target": "电动尾门"
+  },
+  {
+   "name": "等待尾门确认抽屉",
+   "action": "wait",
+   "ms": 600
+  },
+  {
+   "name": "断言尾门确认抽屉",
+   "action": "assert",
+   "expect": {
+    "text": "确认开启尾门"
+   },
+   "screenshot": "viewport"
+  },
+  {
+   "name": "取消尾门确认",
+   "action": "click",
+   "target": "取消"
+  },
+  {
+   "name": "进入设置复位",
+   "action": "click",
+   "target": "设置"
+  },
+  {
+   "name": "上滑到调试区 1",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 2",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 3",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "上滑到调试区 4",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "up",
+   "amount": 1400,
+   "durationMs": 400
+  },
+  {
+   "name": "下滑露出模拟车型选择器(复位)",
+   "action": "swipe",
+   "x": 540,
+   "y": 1500,
+   "direction": "down",
+   "amount": 800,
+   "durationMs": 400,
+   "screenshot": "none"
+  },
+  {
+   "name": "复位模拟车型不覆盖",
+   "action": "click",
+   "target": "不覆盖"
+  },
+  {
+   "name": "等待复位",
+   "action": "wait",
+   "ms": 500
+  },
+  {
+   "name": "回到车控",
+   "action": "click",
+   "target": "车控"
+  },
+  {
+   "name": "断言恢复 P5 车控",
+   "action": "assert",
+   "expect": {
+    "text": "P5 · 粤B·D0001"
+   }
+  }
+ ]
 }
