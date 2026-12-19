@@ -10,6 +10,8 @@
  * 意义是「帮热心车主多带一份只读证据」，不能因为它连带拖慢或阻断日志导出。
  */
 
+import { fieldShapes } from '@xpeng/protocol/src/diagnostic-log.ts';
+
 /** 官方远程能力接口路径（只读旁路，唯一固定值）。 */
 const REMOTE_CAPABILITIES_PATH = '/biz/v5/vehicle/remoteCapabilities';
 
@@ -18,12 +20,13 @@ const DEFAULT_TIMEOUT_MS = 1200;
 
 export type RemoteCapabilitiesResult =
   | { vin: string; result: 'ok'; keys: string[] }
-  | { vin: string; result: 'error'; code?: number };
+  | { vin: string; result: 'error'; code?: number; shape?: string };
 
 /**
  * 归一化官方远程能力响应：
  * - `string[]` → 原样返回；
  * - `{ code: string; desc?: string }[]` → 取 `code`；
+ * - `{ capabilities: ... }` 包络 → 递归解析 `capabilities`（字符串时先 `JSON.parse`）；
  * - `Record<string, boolean>` → 取值为 `true` 的键；
  * - 其它（含混合非法项、含非布尔值的对象）→ `null`。
  */
@@ -47,7 +50,21 @@ export function parseRemoteCapabilitiesResponse(payload: unknown): string[] | nu
     return keys;
   }
   if (payload !== null && typeof payload === 'object') {
-    const entries = Object.entries(payload as Record<string, unknown>);
+    const rec = payload as Record<string, unknown>;
+    // 官方服务端实际下发的是带 `capabilities` 字段的包络（有时该字段是 JSON 字符串），
+    // 先归一化再递归解析；其它字段（vin/uid 等）不参与能力键提取。
+    if ('capabilities' in rec) {
+      const inner = rec.capabilities;
+      if (typeof inner === 'string') {
+        try {
+          return parseRemoteCapabilitiesResponse(JSON.parse(inner));
+        } catch {
+          return null;
+        }
+      }
+      return parseRemoteCapabilitiesResponse(inner);
+    }
+    const entries = Object.entries(rec);
     if (entries.some(([, value]) => typeof value !== 'boolean')) return null;
     return entries.filter(([, value]) => value === true).map(([key]) => key);
   }
@@ -106,7 +123,13 @@ export async function probeRemoteCapabilities(
     });
     const payload = await Promise.race([call(REMOTE_CAPABILITIES_PATH, { vin }), timeout]);
     const keys = parseRemoteCapabilitiesResponse(payload);
-    if (keys === null) return { vin, result: 'error' };
+    if (keys === null) {
+      return {
+        vin,
+        result: 'error',
+        shape: fieldShapes(payload as Record<string, unknown> | null | undefined),
+      };
+    }
     cache.set(vin, keys);
     return { vin, result: 'ok', keys };
   } catch (error) {

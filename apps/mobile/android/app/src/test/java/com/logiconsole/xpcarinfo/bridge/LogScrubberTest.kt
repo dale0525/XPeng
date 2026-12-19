@@ -390,4 +390,86 @@ class LogScrubberTest {
         assertFalse(truncated, truncated.contains("京A12345"))
         assertTrue(truncated, truncated.startsWith("vin:"))
     }
+
+    // ---- Issue #20：车型体检报告双层脱敏（幂等 + 脏报告擦除） ---------------------------
+
+    @Test
+    fun healthReportFormLinesSurviveScrubLineIdempotently() {
+        // 报告样例逐行必须幂等：已脱敏的 8 位 hex（vin=/mac:/ref=）、字段形状、keys 列表
+        // 与云控行不得被原生 LogScrubber 二次改写或擦掉，否则贴到 Issue 的报告会失真。
+        val lines = listOf(
+            "=== 小鹏友 · 车型体检报告 v1 ===",
+            "app: v0.19.0 (10639) | 采集: 2026-12-07 10:22",
+            "car: P5 (DF) | 车系: P5",
+            "[cloud]",
+            "cloudcap type=DF src=frontSeatHeat:function,frontSeatWind:function seatHeat=1 seatWind=1 backHeat=0",
+            "vehiclefunctions type=DF total=96 on=18 ::AUTO_HOLD,BLE_FLASH_LIGHT_HORN,DRIVER_SEAT_HEAT_HARDWARE",
+            "statusschema fields=312 domains=digital_vehicle(4/23),instant(8/188),interval(2/41) sig=9c1e77a0",
+            "remotecap vin=3f9a1c02 result=ok count=19 keys=AUTO_PARK,BLE_FLASH_LIGHT_HORN," +
+                "BLE_MUTUAL_AUTHENTICATION_REOPEN_SOFTWARE,DRIVER_SEAT_HEAT_HARDWARE,REMOTE_START_4G," +
+                "SENTINEL_MODE,SUN_SHADE_SOFTWARE,WIFI_FACTOR_CDUID,FRONT_MIRROR_HEAT,WHEEL_HEAT," +
+                "REMOTE_AC,FIND_CAR,LOCK,UNLOCK,TRUNK_OPEN,WINDOW_OPEN,HVAC_ON,SEAT_HEAT,AUTO_HOLD",
+            "remotecap vin=3f9a1c02 result=error code=- shape=capabilities:array(1),uid:number,vin:string(5)",
+            "[ble]",
+            "cap typeCode=DF bleKeyVersion=2 mtu=160 findCar=0 mqttTrunk=0 tier=verified",
+            "cloudkey: create/check hasBleKey=0 hasNfcPhoneKey=0 " +
+                "fields=hasBleKey:boolean,hasNfcPhoneKey:boolean | cards=0 fields=- | " +
+                "bleinfo slaves=3 fields=hv:string(3),macAddress:string(17),partNo:string(15)," +
+                "slaveMacList:array(3),uid:number,vin:string(17) mac=7f3a1b02",
+            "cloudkey: create/check hasBleKey=0 | cards=2 fields=cardNo:string(19),status:number " +
+                "hashes=4a1c9f02,9b2e7c11 | bleinfo - mac=7f3a1b02",
+            "fields=vin:string(17),uid:number,macAddress:string(17)",
+            "trace (5):",
+            "  10:18 ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-",
+            "  10:18 ble auth stage=car_n ok=true authState=- failedReason=-",
+            "  10:18 ble gatt services=3 mtu=160 cccd=indicate",
+            "  10:18 ble msgid new=0x1a2b seen=0",
+            "  10:17 fallback reason=outOfRange elapsedMs=1512",
+            "[cloud trace]",
+            "  10:18 cloudcmd cap=hvacDefrost cmd=hvac.defrostFront.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=5d0c1a2b",
+            "  10:18 cloudack cap=hvacDefrost cmd=hvac.defrostFront.on ref=5d0c1a2b ok=1 elapsedMs=842",
+        )
+        for (line in lines) {
+            assertEquals("报告行被二次改写：$line", line, LogScrubber.scrubLine(line))
+        }
+    }
+
+    @Test
+    fun dirtyReportLinesLoseEverySensitiveValue() {
+        val b64 = "XPBKTH" + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
+        val dirtyLines = listOf(
+            "remotecap vin=$vinUpper result=ok count=19 keys=AUTO_PARK",
+            "cloudkey: create/check hasBleKey=0 | bleinfo slaves=1 mac=$macColon",
+            "cloudkey: cards=1 cardNo=6222020200112345678 nickName=昵称样本",
+            "trace: 10:18 ctl cmd=1 ack=200 accessToken=$accessToken",
+            "trace: 10:18 ctl material=$b64 tail=ok",
+            "car: P5 (DF) mobile=$mobile plate=$plate lat=22.543096 lon=114.057865",
+        )
+        val rawSensitive = listOf(
+            vinUpper, macColon, "6222020200112345678", "昵称样本", accessToken, b64,
+            mobile, plate, "B12345", "22.543096", "114.057865",
+        )
+        for (line in dirtyLines) {
+            val clean = LogScrubber.scrubLine(line)
+            for (raw in rawSensitive) {
+                assertFalse("脏报告行仍泄漏原文「$raw」：\n$clean", clean.contains(raw))
+            }
+        }
+        val vinLine = LogScrubber.scrubLine(dirtyLines[0])
+        assertTrue(vinLine, vinLine.contains("vin:${LogScrubber.vinHash(vinUpper)}"))
+        val macLine = LogScrubber.scrubLine(dirtyLines[1])
+        assertTrue(macLine, Regex("""mac:[0-9a-f]{8}""").containsMatchIn(macLine))
+        val keyLine = LogScrubber.scrubLine(dirtyLines[2])
+        assertTrue(keyLine, keyLine.contains("cardNo=***"))
+        assertTrue(keyLine, keyLine.contains("nickName=***"))
+        val tokenLine = LogScrubber.scrubLine(dirtyLines[3])
+        assertTrue(tokenLine, tokenLine.contains("accessToken=***"))
+        val materialLine = LogScrubber.scrubLine(dirtyLines[4])
+        assertTrue(materialLine, materialLine.contains("XPBKTH:***"))
+        assertTrue(materialLine, materialLine.contains("tail=ok"))
+        val geoLine = LogScrubber.scrubLine(dirtyLines[5])
+        assertTrue(geoLine, geoLine.contains("lat=***"))
+        assertTrue(geoLine, geoLine.contains("lon=***"))
+        assertTrue(geoLine, geoLine.contains("粤**"))
+    }
 }

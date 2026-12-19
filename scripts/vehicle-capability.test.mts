@@ -14,7 +14,10 @@ import {
   straightSummonSupported,
   bleTrunkSupported,
   capabilityOf,
+  BLE_KEY_CONFIGS,
+  bleKeyConfigOf,
   type BleCapability,
+  type BleKeyConfig,
 } from '../packages/protocol/src/vehicle-capability.ts';
 import { readFileSync } from 'node:fs';
 
@@ -268,4 +271,77 @@ test('大小写不归一：小写 "df"/" df " 视为未收录（unsupported / un
 
 test('DEBUG_TYPE_CODES 顺序即 UI 演示顺序', () => {
   assert.deepEqual([...DEBUG_TYPE_CODES], ['DF', 'DG', 'FA', 'FE', 'DB']);
+});
+
+// ── 7. 官方 25 款随包蓝牙配置表（BLE_KEY_CONFIGS / bleKeyConfigOf）──
+
+const EXPECTED_25: Record<string, BleKeyConfig> = {
+  DB: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DC: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DE: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DF: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DG: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: true },
+  DM: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: true },
+  DP: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  DS: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  ED: { bleKeyVersion: 1, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  EE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EF: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EH: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FC: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FF: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FH: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FJ: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FK: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  GA: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  GB: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HR: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+};
+
+test('BLE_KEY_CONFIGS：25 款官方随包配置逐项对齐附录 A', () => {
+  assert.deepEqual(Object.keys(BLE_KEY_CONFIGS).sort(), Object.keys(EXPECTED_25).sort());
+  assert.equal(Object.keys(BLE_KEY_CONFIGS).length, 25);
+  for (const [code, expected] of Object.entries(EXPECTED_25)) {
+    assert.deepEqual(bleKeyConfigOf(code), expected, `${code} 配置不符`);
+    assert.deepEqual(BLE_KEY_CONFIGS[code], expected, `${code} 表项不符`);
+  }
+  // 抽样断言（三代/老款/一代）。
+  assert.deepEqual(bleKeyConfigOf('FE'), {
+    bleKeyVersion: 3,
+    bleMtu: 200,
+    isSupportBleKey: true,
+    isSupportBleFindCar: true,
+    isSupportMqttTrunk: true,
+  });
+  assert.equal(bleKeyConfigOf('ED')?.bleKeyVersion, 1);
+  assert.equal(bleKeyConfigOf('DB')?.bleMtu, -1);
+  assert.equal(bleKeyConfigOf('DM')?.isSupportBleKey, true);
+  assert.equal(bleKeyConfigOf('DM')?.bleMtu, -1);
+});
+
+test('bleKeyConfigOf：DJ / ZZ / 空串 / undefined / 小写 → undefined，带空格 trim', () => {
+  assert.equal(bleKeyConfigOf('DJ'), undefined);
+  assert.equal(bleKeyConfigOf('ZZ'), undefined);
+  assert.equal(bleKeyConfigOf(''), undefined);
+  assert.equal(bleKeyConfigOf(undefined as unknown as string), undefined);
+  assert.equal(bleKeyConfigOf('df'), undefined);
+  assert.equal(bleKeyConfigOf(' DF ')?.bleKeyVersion, 2);
+});
+
+test('BLE_KEY_CONFIGS 与 BLE_CAPABILITIES 6 款逐字段一致', () => {
+  for (const code of SIX) {
+    const cfg = bleKeyConfigOf(code);
+    const cap = BLE_CAPABILITIES[code];
+    assert.ok(cfg, `${code} 应在配置表内`);
+    assert.equal(cfg.bleKeyVersion, cap.bleKeyVersion, `${code}.bleKeyVersion`);
+    assert.equal(cfg.bleMtu, cap.bleMtu, `${code}.bleMtu`);
+    assert.equal(cfg.isSupportBleKey, cap.isSupportBleKey, `${code}.isSupportBleKey`);
+    assert.equal(cfg.isSupportBleFindCar, cap.isSupportBleFindCar, `${code}.isSupportBleFindCar`);
+    assert.equal(cfg.isSupportMqttTrunk, cap.isSupportMqttTrunk, `${code}.isSupportMqttTrunk`);
+  }
 });

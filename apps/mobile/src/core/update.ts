@@ -10,7 +10,7 @@ import { NativeEventEmitter, NativeModules } from 'react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseReleases, type ReleasesWindow } from './changelog-types';
 
-const REPO = 'dale0525/XPeng';
+export const REPO = 'dale0525/XPeng';
 const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`;
 const API_RELEASES = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
 

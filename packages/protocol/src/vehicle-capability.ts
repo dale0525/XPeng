@@ -132,6 +132,55 @@ const KNOWN_TYPE_CODES: ReadonlySet<string> = new Set([
   'HA', 'HE', 'HR',
 ]);
 
+export interface BleKeyConfig {
+  bleKeyVersion: 0 | 1 | 2 | 3;
+  bleMtu: number;
+  isSupportBleKey: boolean;
+  isSupportBleFindCar: boolean;
+  isSupportMqttTrunk: boolean;
+}
+
+/**
+ * 官方 25 款随包车型能力配置转录（只读配置，非门禁；门禁仍走 `bleTier` / `bleV2Supported`）。
+ *
+ * 数据来源：`work/apk/full_extract/assets/vehicle/config/*VehicleAbilityConfig.json`（未入库），
+ * 完整 25 项见 Spec 附录 A。`DJ`（L05）在 `KNOWN_TYPE_CODES` 但无官方配置文件 → 不入表。
+ */
+export const BLE_KEY_CONFIGS: Readonly<Record<string, BleKeyConfig>> = {
+  DB: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DC: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DE: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: false, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DF: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  DG: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: true },
+  DM: { bleKeyVersion: 0, bleMtu: -1, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: true },
+  DP: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  DS: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  ED: { bleKeyVersion: 1, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: false, isSupportMqttTrunk: false },
+  EE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EF: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  EH: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FC: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FF: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FH: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FJ: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  FK: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  GA: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  GB: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HA: { bleKeyVersion: 2, bleMtu: 160, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HE: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+  HR: { bleKeyVersion: 3, bleMtu: 200, isSupportBleKey: true, isSupportBleFindCar: true, isSupportMqttTrunk: true },
+};
+
+/** 查官方随包蓝牙配置；未收录（含 DJ / 表外 / 空串）返回 `undefined`（先 trim，大小写敏感）。 */
+export function bleKeyConfigOf(typeCode: string): BleKeyConfig | undefined {
+  const code = normalizeCode(typeCode);
+  if (!Object.prototype.hasOwnProperty.call(BLE_KEY_CONFIGS, code)) return undefined;
+  return BLE_KEY_CONFIGS[code];
+}
+
 /** 已真机验证的车型（当前只有 P5/DF）；其余在册车为理论支持。 */
 const VERIFIED_TYPE_CODE = 'DF';
 

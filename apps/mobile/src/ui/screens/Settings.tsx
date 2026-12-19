@@ -111,6 +111,17 @@ export function SettingsScreen(props: {
   onShareLog: () => void | Promise<void>;
   onSaveLog: () => void | Promise<void>;
   onClearLog: () => void | Promise<void>;
+  /** 车型体检报告：复制/分享进行中（默认 false），与 logBusy 一同禁用 03 卡片操作。 */
+  reportBusy?: boolean;
+  /** 车型体检报告：采集状态提示（由 App 按四态计算，默认空串）。 */
+  reportHint?: string;
+  onCopyReport?: () => void;
+  onShareReport?: () => void;
+  onOpenCommunity?: () => void;
+  /** 最近一次复制/分享的报告文本预览（仅 `__DEV__ && debugSeams` 下由 App 传入）。 */
+  lastReportPreview?: string | null;
+  /** 调试接缝：注入示例蓝牙链路记录（仅 `__DEV__ && debugSeams` 下由 App 传入）。 */
+  onDebugHealthTrace?: () => void;
   /** 调试接缝总开关（默认 false，release 下不可见也不渲染调试分区）。 */
   debugSeams: boolean;
   onToggleDebugSeams: () => void;
@@ -171,6 +182,13 @@ export function SettingsScreen(props: {
     onShareLog,
     onSaveLog,
     onClearLog,
+    reportBusy = false,
+    reportHint = '',
+    onCopyReport,
+    onShareReport,
+    onOpenCommunity,
+    lastReportPreview = null,
+    onDebugHealthTrace,
     debugSeams,
     onToggleDebugSeams,
     debugVehicleType,
@@ -320,6 +338,44 @@ export function SettingsScreen(props: {
       */}
       <Section title="03 // 诊断与日志">
         <Card>
+          {/* 车型体检报告：03 卡片顶部主按钮 + 一行采集状态提示 + 低强调次操作行（分享/社区）。
+              报告与提示文案均由 App 侧计算（reportHint / reportBusy），这里只负责展示。 */}
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Keycap
+              testID="health-copy-report"
+              onPress={onCopyReport}
+              disabled={reportBusy || logBusy}
+              accessibilityLabel="一键复制车型体检报告"
+              className="w-full min-h-[44px] rounded bg-primary items-center justify-center">
+              <Text className="text-[12px] font-label text-on-primary">一键复制车型体检报告</Text>
+            </Keycap>
+            <Text
+              testID="health-report-hint"
+              numberOfLines={2}
+              className="text-[11px] font-label text-on-surface-variant mt-2">
+              {reportHint}
+            </Text>
+            <View className="flex-row flex-wrap items-center gap-x-4 mt-1">
+              <Pressable
+                testID="health-share-report"
+                onPress={onShareReport}
+                disabled={reportBusy || logBusy}
+                accessibilityRole="button"
+                accessibilityLabel="分享精简报告"
+                style={reportBusy || logBusy ? { opacity: 0.4 } : undefined}
+                className="min-h-[44px] flex-row items-center active:translate-y-[1px]">
+                <Text className="text-[11px] font-label text-on-surface">分享精简报告 ›</Text>
+              </Pressable>
+              <Pressable
+                testID="health-open-community"
+                onPress={onOpenCommunity}
+                accessibilityRole="button"
+                accessibilityLabel="前往社区反馈帖 #18"
+                className="min-h-[44px] flex-row items-center active:translate-y-[1px]">
+                <Text className="text-[11px] font-label text-on-surface">前往社区反馈帖 #18 ›</Text>
+              </Pressable>
+            </View>
+          </View>
           <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
             <Text className="text-[14px] font-body text-on-surface-variant">日志文件</Text>
             <Text className="text-[11px] font-label text-on-surface tabular-nums">
@@ -882,6 +938,34 @@ export function SettingsScreen(props: {
                   onPress={() => onDebugUpdateFixture('failed')}
                 />
               </View>
+            </Card>
+          </Section>
+          {/* 车型体检报告调试接缝：仅当 App 在 `__DEV__ && debugSeams` 下传入对应 props 时渲染。 */}
+          <Section title="08 // 车型体检报告调试">
+            <Card>
+              <View className="px-3 py-2.5 border-b border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  仅调试接缝：注入示例蓝牙链路记录，并展示最近一次复制/分享的报告文本（零网络）。
+                </Text>
+              </View>
+              {onDebugHealthTrace ? (
+                <View className="flex-row flex-wrap gap-2 px-3 py-2.5 border-b border-outline-variant">
+                  <DebugButton
+                    testID="debug-health-trace"
+                    label="注入示例蓝牙链路记录"
+                    onPress={onDebugHealthTrace}
+                  />
+                </View>
+              ) : null}
+              {lastReportPreview ? (
+                <View className="px-3 py-2.5">
+                  <Text
+                    testID="debug-health-report-preview"
+                    className="text-[10px] font-label text-on-surface-variant">
+                    {lastReportPreview}
+                  </Text>
+                </View>
+              ) : null}
             </Card>
           </Section>
         </View>

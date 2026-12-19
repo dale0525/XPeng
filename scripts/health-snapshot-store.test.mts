@@ -1,0 +1,583 @@
+/**
+ * 车型体检快照存储与采集接线（Issue #20 · W2）单测。
+ *
+ * 注入假存储 / 假时钟 / 假原生环，不加载 RN；覆盖 Spec §7.1 的 store 清单：
+ * 分桶互不串与无明文 VIN、盐重启稳定、LRU 8 桶、90 天清理、观察者过滤与切车路由、
+ * 500ms 去抖与强制 flush、写失败静默、keyMeta 白名单/节流/partial/失败、
+ * 原生 BLE 环合并与 L1 脱敏、清空、四态提示判定、报告构建。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  __resetHealthSnapshotStoreForTest,
+  __setHealthSnapshotStoreDepsForTest,
+  buildHealthReport,
+  captureNativeBleTrace,
+  clearHealthSnapshots,
+  debugAppendTrace,
+  flushHealthSnapshot,
+  getHealthHintState,
+  initHealthSnapshotCapture,
+  probeUnsupportedKeyMeta,
+  setActiveVehicle,
+  type HealthSnapshotStoreDeps,
+} from '../apps/mobile/src/core/health-snapshot-store.ts';
+import { diagBleCapability, diagLog } from '../apps/mobile/src/core/diag.ts';
+import { KEY_META_PATHS, probeKeyMeta } from '../apps/mobile/src/core/key-meta-probe.ts';
+import { StorageKey, healthSnapshotKey } from '../apps/mobile/src/core/storage-keys.ts';
+import {
+  HEALTH_BUCKET_MAX,
+  parseHealthSnapshot,
+} from '../apps/mobile/src/core/health-snapshot.ts';
+import { shortHash } from '../packages/protocol/src/diagnostic-log.ts';
+
+const BASE = 1_700_000_000_000;
+const VIN_A = 'L1N12345678901234';
+const VIN_B = 'L1N99999999999999';
+const VIN_FE = 'L1N0000000000FE001';
+const DAY = 24 * 3600_000;
+
+interface FakeStorage {
+  map: Map<string, string>;
+  setCalls: string[];
+  removeCalls: string[];
+  deps: HealthSnapshotStoreDeps;
+}
+
+function makeStorage(now: () => number, overrides: Partial<HealthSnapshotStoreDeps> = {}): FakeStorage {
+  const map = new Map<string, string>();
+  const setCalls: string[] = [];
+  const removeCalls: string[] = [];
+  const deps: HealthSnapshotStoreDeps = {
+    storageGet: async (key) => map.get(key) ?? null,
+    storageSet: async (key, value) => {
+      setCalls.push(key);
+      map.set(key, value);
+    },
+    storageRemove: async (key) => {
+      removeCalls.push(key);
+      map.delete(key);
+    },
+    recentBleDiag: async () => [],
+    now,
+    ...overrides,
+  };
+  return { map, setCalls, removeCalls, deps };
+}
+
+let clock = BASE;
+const now = (): number => clock;
+
+function setup(overrides: Partial<HealthSnapshotStoreDeps> = {}): FakeStorage {
+  __resetHealthSnapshotStoreForTest();
+  clock = BASE;
+  const storage = makeStorage(now, overrides);
+  __setHealthSnapshotStoreDepsForTest(storage.deps);
+  return storage;
+}
+
+function bucketKeys(storage: FakeStorage): string[] {
+  return [...storage.map.keys()].filter((key) => /^diag\.health\.[0-9a-f]{8}$/.test(key));
+}
+
+function bucketWrites(storage: FakeStorage): number {
+  return storage.setCalls.filter((key) => /^diag\.health\.[0-9a-f]{8}$/.test(key)).length;
+}
+
+function snapshotOf(storage: FakeStorage, bucket: string) {
+  const raw = storage.map.get(healthSnapshotKey(bucket)) ?? null;
+  return parseHealthSnapshot(raw);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function capDf(): void {
+  diagBleCapability({
+    typeCode: 'DF',
+    bleKeyVersion: 2,
+    bleMtu: 160,
+    isSupportBleFindCar: false,
+    isSupportMqttTrunk: false,
+    tier: 'verified',
+  });
+}
+
+function capFe(): void {
+  diagBleCapability({
+    typeCode: 'FE',
+    bleKeyVersion: 3,
+    bleMtu: 200,
+    isSupportBleFindCar: true,
+    isSupportMqttTrunk: true,
+    tier: 'unsupported',
+  });
+}
+
+test('按桶持久化：两车互不串、桶键与 JSON 无明文 VIN、盐重启后稳定', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  capDf();
+  diagLog('cloudcap type=DF src=test seatHeat=1');
+  await flushHealthSnapshot();
+
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt);
+  assert.ok(salt && /^[0-9a-f]{32}$/.test(salt), 'install salt 应为 32 位 hex');
+  const bucketA = shortHash(salt!, VIN_A.toLowerCase());
+  assert.equal(bucketKeys(storage).length, 1);
+  assert.ok(storage.map.has(healthSnapshotKey(bucketA)));
+  for (const [key, value] of storage.map) {
+    assert.ok(!key.includes(VIN_A), `存储键含明文 VIN：${key}`);
+    assert.ok(!value.includes(VIN_A), `存储值含明文 VIN：${key}`);
+  }
+  const snapA = snapshotOf(storage, bucketA);
+  assert.equal(snapA?.typeCode, 'DF');
+  assert.equal(snapA?.ble.cap?.tier, 'verified');
+  assert.match(snapA?.cloud.cloudCap ?? '', /^cloudcap type=DF/);
+
+  // 第二辆车：新行只归 B 的桶，A 桶不被污染。
+  setActiveVehicle(VIN_B);
+  capFe();
+  await flushHealthSnapshot();
+  const bucketB = shortHash(salt!, VIN_B.toLowerCase());
+  assert.notEqual(bucketA, bucketB);
+  assert.equal(bucketKeys(storage).length, 2);
+  const snapB = snapshotOf(storage, bucketB);
+  assert.equal(snapB?.typeCode, 'FE');
+  assert.equal(snapB?.ble.cap?.tier, 'unsupported');
+  const snapAAfter = snapshotOf(storage, bucketA);
+  assert.equal(snapAAfter?.typeCode, 'DF');
+  assert.equal(snapAAfter?.ble.cap?.typeCode, 'DF');
+  assert.ok(!(storage.map.get(healthSnapshotKey(bucketB)) ?? '').includes(VIN_B));
+
+  // 模拟重启：清空内存态、读同一份假存储 → 盐稳定、桶 id 稳定、旧数据可读回。
+  __resetHealthSnapshotStoreForTest();
+  __setHealthSnapshotStoreDepsForTest(storage.deps);
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  diagLog('ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-');
+  await flushHealthSnapshot();
+  assert.equal(storage.map.get(StorageKey.healthSnapshotSalt), salt);
+  const snapARestart = snapshotOf(storage, bucketA);
+  assert.equal(snapARestart?.typeCode, 'DF');
+  assert.equal(snapARestart?.ble.trace.length, 1);
+  assert.match(snapARestart?.ble.trace[0].line ?? '', /^ctl cmd=1 ack=200/);
+});
+
+test('LRU ≤ 8 桶：写入第 9 个桶时淘汰最旧并删存储键', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  const vins = Array.from({ length: 9 }, (_, i) => `L1N000000000000${String(i).padStart(2, '0')}`);
+  for (let i = 0; i < vins.length; i += 1) {
+    clock += 1000;
+    setActiveVehicle(vins[i]);
+    diagLog('cloudcap type=DF src=lru seatHeat=1');
+    await flushHealthSnapshot();
+  }
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  assert.equal(bucketKeys(storage).length, HEALTH_BUCKET_MAX);
+  const oldest = shortHash(salt, vins[0].toLowerCase());
+  assert.equal(storage.map.has(healthSnapshotKey(oldest)), false, '最旧的桶应被淘汰');
+  const index = JSON.parse(storage.map.get(StorageKey.healthSnapshotIndex) ?? '[]');
+  assert.equal(index.length, HEALTH_BUCKET_MAX);
+  assert.ok(!index.some((entry: { bucket: string }) => entry.bucket === oldest));
+  // 最新桶仍在。
+  const newest = shortHash(salt, vins[8].toLowerCase());
+  assert.ok(storage.map.has(healthSnapshotKey(newest)));
+});
+
+test('90 天清理：初始化时删除过期桶并保留新鲜桶', async () => {
+  __resetHealthSnapshotStoreForTest();
+  clock = BASE;
+  const storage = makeStorage(now);
+  const salt = 'a'.repeat(32);
+  const oldBucket = shortHash(salt, VIN_A.toLowerCase());
+  const freshBucket = shortHash(salt, VIN_B.toLowerCase());
+  storage.map.set(StorageKey.healthSnapshotSalt, salt);
+  storage.map.set(
+    healthSnapshotKey(oldBucket),
+    JSON.stringify({
+      v: 1,
+      bucket: oldBucket,
+      updatedAt: BASE - 91 * DAY,
+      typeCode: 'DF',
+      cloud: {},
+      ble: { trace: [] },
+      cloudTrace: [],
+    }),
+  );
+  storage.map.set(
+    healthSnapshotKey(freshBucket),
+    JSON.stringify({
+      v: 1,
+      bucket: freshBucket,
+      updatedAt: BASE - 1000,
+      typeCode: 'DF',
+      cloud: {},
+      ble: { trace: [] },
+      cloudTrace: [],
+    }),
+  );
+  storage.map.set(
+    StorageKey.healthSnapshotIndex,
+    JSON.stringify([
+      { bucket: oldBucket, updatedAt: BASE - 91 * DAY },
+      { bucket: freshBucket, updatedAt: BASE - 1000 },
+    ]),
+  );
+  __setHealthSnapshotStoreDepsForTest(storage.deps);
+  initHealthSnapshotCapture();
+  await flushHealthSnapshot();
+  assert.equal(storage.map.has(healthSnapshotKey(oldBucket)), false, '超过 90 天的桶应被清理');
+  assert.equal(storage.map.has(healthSnapshotKey(freshBucket)), true);
+  const index = JSON.parse(storage.map.get(StorageKey.healthSnapshotIndex) ?? '[]');
+  assert.deepEqual(index.map((e: { bucket: string }) => e.bucket), [freshBucket]);
+});
+
+test('观察者过滤：只处理白名单前缀，切车后新行归新车', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  // 非白名单前缀：prepare / switch / vehiclelist 一律忽略（不建桶、不落盘）。
+  diagLog('prepare phase=connect vin=3f9a1c02');
+  diagLog('switch from=3f9a1c02 to=3f9a1c02');
+  diagLog('vehiclelist count=1 typeCodes=DF');
+  await flushHealthSnapshot();
+  assert.equal(bucketKeys(storage).length, 0);
+
+  diagLog('ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-');
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const snapA = snapshotOf(storage, bucketA);
+  assert.equal(snapA?.ble.trace.length, 1);
+  assert.equal(snapA?.cloudTrace.length, 0);
+
+  // 切到 B：新行归 B；A 不再变化。
+  setActiveVehicle(VIN_B);
+  diagLog('cloudcmd cap=hvac cmd=hvac.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=5d0c1a2b');
+  await flushHealthSnapshot();
+  const bucketB = shortHash(salt, VIN_B.toLowerCase());
+  const snapB = snapshotOf(storage, bucketB);
+  assert.equal(snapB?.cloudTrace.length, 1);
+  assert.equal(snapB?.ble.trace.length, 0);
+  const snapA2 = snapshotOf(storage, bucketA);
+  assert.equal(snapA2?.ble.trace.length, 1);
+  assert.equal(snapA2?.cloudTrace.length, 0);
+});
+
+test('去抖合并：连续 10 行只落盘一次；flush 立即落盘且取消待触发定时器', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  for (let i = 0; i < 10; i += 1) {
+    diagLog(`ctl cmd=${i} ack=200 msgId=0x70 controlId=- controlState=-`);
+  }
+  await delay(20);
+  assert.equal(bucketWrites(storage), 0, '去抖窗口内不应落盘');
+  await delay(650);
+  assert.equal(bucketWrites(storage), 1, '连续 10 行应只触发 1 次落盘');
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const snap = snapshotOf(storage, bucketA);
+  assert.equal(snap?.ble.trace.length, 10);
+
+  // 强制 flush 立即落盘。
+  diagLog('ctl cmd=99 ack=200 msgId=0x70 controlId=- controlState=-');
+  await flushHealthSnapshot();
+  assert.equal(bucketWrites(storage), 2, 'flushHealthSnapshot 应立即落盘');
+  await delay(600);
+  assert.equal(bucketWrites(storage), 2, 'flush 后旧定时器不得再次落盘');
+});
+
+test('写失败静默：不抛错，内存态仍可判定提示并生成报告', async () => {
+  __resetHealthSnapshotStoreForTest();
+  clock = BASE;
+  const map = new Map<string, string>();
+  const deps: HealthSnapshotStoreDeps = {
+    storageGet: async (key) => map.get(key) ?? null,
+    storageSet: async () => {
+      throw new Error('storage unavailable');
+    },
+    storageRemove: async () => {
+      throw new Error('storage unavailable');
+    },
+    recentBleDiag: async () => [],
+    now,
+  };
+  __setHealthSnapshotStoreDepsForTest(deps);
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  diagLog('cloudcap type=DF src=test seatHeat=1');
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'cloudOnly');
+  const report = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.match(report, /=== 小鹏友 · 车型体检报告 v1 ===/);
+  assert.match(report, /cloudcap type=DF/);
+  assert.ok(!report.includes(VIN_A), '报告不得含明文 VIN');
+});
+
+test('keyMeta：仅调 3 个只读白名单路径、无原始值落盘、节流 24h/6h、partial/失败静默', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  const requested: string[] = [];
+  const fixtures: Record<string, unknown> = {
+    [KEY_META_PATHS[0]]: { hasBleKey: false, hasNfcPhoneKey: true },
+    [KEY_META_PATHS[1]]: {
+      cardList: [
+        {
+          cardNo: 'CARD-RAW-1234567890',
+          status: 1,
+          nickName: '昵称原文',
+          deviceId: 'DEV-RAW-0001',
+          userId: 'UID-RAW-0002',
+          shareFrom: 'SHARE-RAW-0003',
+          vin: VIN_FE,
+          effectiveTime: 111,
+          validTime: 222,
+          cardType: 3,
+          createTime: 333,
+          updateTime: 444,
+          channel: 'app',
+          protocol: 2,
+        },
+      ],
+    },
+    [KEY_META_PATHS[2]]: {
+      hv: '3.1',
+      macAddress: 'AA:BB:CC:DD:EE:FF',
+      partNo: 'PART-RAW-9999',
+      slaveMacList: [{ mac: 'AA:BB:CC:DD:EE:11' }],
+      uid: 25400867,
+      vin: VIN_FE,
+    },
+  };
+  const call = async (path: string): Promise<unknown> => {
+    requested.push(path);
+    return fixtures[path];
+  };
+
+  // 支持态车型直接跳过（不发起任何请求）。
+  await probeUnsupportedKeyMeta(VIN_A, 'DF', call);
+  assert.equal(requested.length, 0);
+
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', call);
+  assert.equal(requested.length, 3);
+  assert.ok(requested.every((path) => (KEY_META_PATHS as readonly string[]).includes(path)));
+  assert.deepEqual(new Set(requested), new Set(KEY_META_PATHS));
+  for (const forbidden of ['ble/create', 'ble/activate', 'getXpKeyAuthData', 'getVerifyCode']) {
+    assert.ok(requested.every((path) => !path.includes(forbidden)), `请求命中禁止路径 ${forbidden}`);
+  }
+  await flushHealthSnapshot();
+
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketFe = shortHash(salt, VIN_FE.toLowerCase());
+  const rawJson = storage.map.get(healthSnapshotKey(bucketFe)) ?? '';
+  for (const raw of [
+    'CARD-RAW-1234567890',
+    '昵称原文',
+    'DEV-RAW-0001',
+    'UID-RAW-0002',
+    'SHARE-RAW-0003',
+    'AA:BB:CC:DD:EE:FF',
+    'PART-RAW-9999',
+    VIN_FE,
+  ]) {
+    assert.ok(!rawJson.includes(raw), `快照 JSON 泄漏原始值「${raw}」`);
+  }
+  const snap = snapshotOf(storage, bucketFe);
+  assert.equal(snap?.cloud.keyMeta?.result, 'ok');
+  assert.equal(snap?.cloud.keyMeta?.createCheck?.hasNfcPhoneKey, true);
+  assert.equal(snap?.cloud.keyMeta?.cardInfo?.cardCount, 1);
+  assert.match(snap?.cloud.keyMeta?.bleInfo?.macHash ?? '', /^[0-9a-f]{8}$/);
+  assert.equal(snap?.typeCode, 'FE');
+
+  // 节流：1h 内不重复请求（ok 结果 TTL 24h）。
+  clock = BASE + 3600_000;
+  const afterFirst = requested.length;
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', call);
+  assert.equal(requested.length, afterFirst, '24h 节流窗口内不应再次请求');
+
+  // 超过 24h 后重新探测。
+  clock = BASE + 25 * 3600_000;
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', call);
+  assert.equal(requested.length, afterFirst + 3, '超过 24h 应重新探测');
+
+  // partial：getBleInfo 失败不影响另外两路，记录 result:'partial'。
+  const storage2 = setup();
+  initHealthSnapshotCapture();
+  const partialCalls: string[] = [];
+  const partialCall = async (path: string): Promise<unknown> => {
+    partialCalls.push(path);
+    if (path === KEY_META_PATHS[2]) throw new Error('ble info down');
+    return fixtures[path];
+  };
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', partialCall);
+  await flushHealthSnapshot();
+  const salt2 = storage2.map.get(StorageKey.healthSnapshotSalt)!;
+  const snap2 = snapshotOf(storage2, shortHash(salt2, VIN_FE.toLowerCase()));
+  assert.equal(snap2?.cloud.keyMeta?.result, 'partial');
+  assert.ok(snap2?.cloud.keyMeta?.createCheck);
+  assert.equal(snap2?.cloud.keyMeta?.bleInfo, undefined);
+
+  // 全失败：静默记录 result:'error'，不抛；6h 内不重试。
+  const storage3 = setup();
+  initHealthSnapshotCapture();
+  let failingCalls = 0;
+  const failingCall = async (): Promise<unknown> => {
+    failingCalls += 1;
+    throw new Error('offline');
+  };
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', failingCall);
+  await flushHealthSnapshot();
+  const salt3 = storage3.map.get(StorageKey.healthSnapshotSalt)!;
+  const snap3 = snapshotOf(storage3, shortHash(salt3, VIN_FE.toLowerCase()));
+  assert.equal(snap3?.cloud.keyMeta?.result, 'error');
+  assert.equal(failingCalls, 3);
+  clock = BASE + 3600_000;
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', failingCall);
+  assert.equal(failingCalls, 3, '失败后 6h 内不应重试');
+  clock = BASE + 7 * 3600_000;
+  await probeUnsupportedKeyMeta(VIN_FE, 'FE', failingCall);
+  assert.equal(failingCalls, 6, '失败超过 6h 应重试');
+});
+
+test('probeKeyMeta：超时/异常静默返回 null', async () => {
+  const startedAt = Date.now();
+  const timedOut = await probeKeyMeta(() => new Promise(() => {}), VIN_FE, 30);
+  assert.equal(timedOut, null);
+  assert.ok(Date.now() - startedAt < 1000, '超时应快速返回');
+  const failed = await probeKeyMeta(async () => {
+    throw new Error('boom');
+  }, VIN_FE, 30);
+  assert.equal(failed, null);
+});
+
+test('captureNativeBleTrace：原生环行并入 trace 且先经 JS 脱敏；debugAppendTrace 仅 __DEV__', async () => {
+  const storage = setup({
+    recentBleDiag: async () => [
+      'gatt services=3 mtu=160 cccd=indicate',
+      `ble auth stage=car_n ok=true raw=0x1 vin=${VIN_A} mac=AA:BB:CC:DD:EE:FF`,
+      'msgid new=0x1a2b seen=0',
+    ],
+  });
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  await captureNativeBleTrace(VIN_A);
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketA = shortHash(salt, VIN_A.toLowerCase());
+  const rawJson = storage.map.get(healthSnapshotKey(bucketA)) ?? '';
+  assert.ok(!rawJson.includes(VIN_A), '原生环原始 VIN 不得落盘');
+  assert.ok(!rawJson.includes('AA:BB:CC:DD:EE:FF'), '原生环原始 MAC 不得落盘');
+  const snap = snapshotOf(storage, bucketA);
+  assert.equal(snap?.ble.trace.length, 3);
+  assert.equal(snap?.ble.trace[0].line, 'ble gatt services=3 mtu=160 cccd=indicate');
+  assert.match(snap?.ble.trace[1].line ?? '', /^ble auth stage=car_n/);
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'cloudAndBle');
+
+  // debugAppendTrace：非 __DEV__ 不写入；__DEV__ 下写入固定 ctl 行。
+  const g = globalThis as { __DEV__?: boolean };
+  const previousDev = g.__DEV__;
+  try {
+    g.__DEV__ = false;
+    await debugAppendTrace(VIN_B);
+    await flushHealthSnapshot();
+    const bucketB = shortHash(salt, VIN_B.toLowerCase());
+    assert.equal(snapshotOf(storage, bucketB), null);
+    g.__DEV__ = true;
+    await debugAppendTrace(VIN_B);
+    await flushHealthSnapshot();
+    const snapB = snapshotOf(storage, bucketB);
+    assert.equal(snapB?.ble.trace.length, 1);
+    assert.match(snapB?.ble.trace[0].line ?? '', /^ctl cmd=1 ack=200/);
+  } finally {
+    if (previousDev === undefined) delete g.__DEV__;
+    else g.__DEV__ = previousDev;
+  }
+});
+
+test('清空/登出：clearHealthSnapshots 删除全部桶、索引与盐', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  capDf();
+  diagLog('cloudcap type=DF src=test seatHeat=1');
+  await flushHealthSnapshot();
+  assert.ok(bucketKeys(storage).length > 0);
+  setActiveVehicle(null);
+  await clearHealthSnapshots();
+  const remaining = [...storage.map.keys()].filter((key) => key.startsWith('diag.health'));
+  assert.deepEqual(remaining, [], `清空后仍有残留键：${remaining.join(',')}`);
+  assert.ok(storage.removeCalls.some((key) => key === StorageKey.healthSnapshotIndex));
+});
+
+test('四态提示判定：none / cloudOnly / cloudAndBle / unsupported', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'none');
+  assert.equal(await getHealthHintState('', 'DF'), 'none');
+
+  diagLog('cloudcap type=DF src=test seatHeat=1');
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'cloudOnly');
+
+  diagLog('ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-');
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_A, 'DF'), 'cloudAndBle');
+
+  // unsupported：无 cap 无云快照 → none；写入 cap 后 → unsupported。
+  setActiveVehicle(VIN_FE);
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_FE, 'FE'), 'none');
+  capFe();
+  await flushHealthSnapshot();
+  assert.equal(await getHealthHintState(VIN_FE, 'FE'), 'unsupported');
+  assert.ok(storage.map.has(healthSnapshotKey(shortHash(
+    storage.map.get(StorageKey.healthSnapshotSalt)!,
+    VIN_FE.toLowerCase(),
+  ))));
+});
+
+test('buildHealthReport：含报告头/车型/remotecap/ble cap/trace 且 ≤4000', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  capDf();
+  diagLog('vehiclefunctions vin=3f9a1c02 type=DF total=2 ::AUTO_HOLD=1 DOOR=0');
+  diagLog('remotecap vin=3f9a1c02 result=ok count=2 keys=AUTO_PARK,LOCK');
+  diagLog('ctl cmd=1 ack=200 msgId=0x70 controlId=- controlState=-');
+  await flushHealthSnapshot();
+  const report = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.19.0',
+    appVersionCode: 10639,
+  });
+  assert.match(report, /=== 小鹏友 · 车型体检报告 v1 ===/);
+  assert.match(report, /app: v0\.19\.0 \(10639\)/);
+  assert.match(report, /car: P5 \(DF\)/);
+  assert.match(report, /\[cloud\]/);
+  assert.match(report, /vehiclefunctions type=DF total=2 on=1 ::AUTO_HOLD/);
+  assert.match(report, /remotecap vin=[0-9a-f]{8} result=ok count=2 keys=AUTO_PARK,LOCK/);
+  assert.match(report, /\[ble\]/);
+  assert.match(report, /cap typeCode=DF bleKeyVersion=2 mtu=160/);
+  assert.match(report, /trace \(1\):/);
+  assert.ok(report.length <= 4000);
+  assert.ok(!report.includes(VIN_A), '报告不得含明文 VIN');
+  assert.ok(!storage.map.get(healthSnapshotKey(shortHash(
+    storage.map.get(StorageKey.healthSnapshotSalt)!,
+    VIN_A.toLowerCase(),
+  )))!.includes(VIN_A));
+});

@@ -7,6 +7,7 @@ import android.bluetooth.le.*
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -74,6 +75,12 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private val msgIdLock = Any()
     private val msgIdCounts = HashMap<Int, Int>()
     private val msgIdSeen = HashSet<Int>()
+
+    /**
+     * 原生 BLE 明细环（容量 32）：只收 gatt / auth / msgid 三类已脱敏行，
+     * 供 JS 在 BLE 动作收尾时经 `recentBleDiag` 拉取。`rx/tx` 帧行绝不入环。
+     */
+    private val bleDiagRing = BleDiagRing()
 
     /**
      * 抑制条件（WiFi / 坐标）的复查计时器。
@@ -305,7 +312,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 if (descriptor != ccDescriptor && descriptor.uuid != cccdId) return@post
                 if (diagnosticsVerbose) {
                     val ok = status == BluetoothGatt.GATT_SUCCESS
-                    XpengLog.log("ble", "gatt services=$servicesSummary mtu=$negotiatedMtu cccd=${if (ok) cccdKind else "fail"}")
+                    logBleDiag("gatt services=$servicesSummary mtu=$negotiatedMtu cccd=${if (ok) cccdKind else "fail"}")
                 }
                 if (status != BluetoothGatt.GATT_SUCCESS) close("CCCD write failed: $status") else {
                     clearDeadline(); val p = connecting; connecting = null; p?.resolve(null)
@@ -455,6 +462,16 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
      */
     @ReactMethod fun setDiagnosticsVerbose(enabled: Boolean) { diagnosticsVerbose = enabled }
 
+    /**
+     * BLE 明细行出口：同时写 XpengLog 与原生诊断环（BleDiagRing）。
+     *
+     * 只给 gatt / auth / msgid 三类行用；`rx/tx` 帧行绝不走这里（绝不入环）。
+     */
+    private fun logBleDiag(message: String) {
+        XpengLog.log("ble", message)
+        bleDiagRing.push(message)
+    }
+
     // ---- W4 明细诊断行（gatt / auth / msgid） -------------------------------------------
 
     /** 把当前 GATT 发现结果铺成一行可 grep 的 `uuid/uuid props=…` 列表（UUID 原文保留，不是隐私）。 */
@@ -491,7 +508,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private fun observeIncoming(bytes: ByteArray) {
         // 握手开头的 4 字节短包即 car_n（auth0 回应），落一条 car_n 阶段行。
         if (bytes.size == 4) {
-            XpengLog.log("ble", "auth stage=car_n ok=true authState=- failedReason=-")
+            logBleDiag("auth stage=car_n ok=true authState=- failedReason=-")
         }
         var i = 0
         while (i + 10 <= bytes.size) {
@@ -505,7 +522,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 val authState = raw and 0x03
                 val failedReason = (raw shr 2) and 0x3f
                 val ok = authState == 0x01
-                XpengLog.log("ble", "auth stage=hmac ok=$ok raw=0x${raw.toString(16)} authState=$authState failedReason=$failedReason")
+                logBleDiag("auth stage=hmac ok=$ok raw=0x${raw.toString(16)} authState=$authState failedReason=$failedReason")
             }
             recordMsgId(id)
             i += 10
@@ -519,7 +536,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             msgIdCounts[id] = (msgIdCounts[id] ?: 0) + 1
             added
         }
-        if (isNew) XpengLog.log("ble", "msgid new=${msgIdHex(id)} seen=0")
+        if (isNew) logBleDiag("msgid new=${msgIdHex(id)} seen=0")
     }
 
     /**
@@ -544,9 +561,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         // 出站只能证明「发出去了」：true 的成败只由 0x0800 回执行给出。hmac 阶段不要记
         // ok=true（那会把「已发出」误当成「已成功」），改记发送态 sent=true。
         if (stage == "hmac") {
-            XpengLog.log("ble", "auth stage=hmac sent=true authState=- failedReason=-")
+            logBleDiag("auth stage=hmac sent=true authState=- failedReason=-")
         } else {
-            XpengLog.log("ble", "auth stage=$stage ok=true authState=- failedReason=-")
+            logBleDiag("auth stage=$stage ok=true authState=- failedReason=-")
         }
     }
 
@@ -1127,6 +1144,40 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
      */
     @ReactMethod fun clearLog(p: Promise) { handler.post {
         XpengLog.clear { p.resolve(null) }
+    } }
+
+    /**
+     * 返回原生 BLE 诊断环最近 ≤24 条（gatt / auth / msgid），每条再经 LogScrubber.scrubLine。
+     * 只读内存环，不触发任何 BLE 操作；异常时返回空数组（静默降级）。
+     */
+    @ReactMethod fun recentBleDiag(p: Promise) {
+        try {
+            val lines = bleDiagRing.snapshot(BleDiagRing.RECENT_LIMIT).map { LogScrubber.scrubLine(it) }
+            val arr = Arguments.createArray()
+            for (line in lines) arr.pushString(line)
+            p.resolve(arr)
+        } catch (e: Throwable) {
+            p.resolve(Arguments.createArray())
+        }
+    }
+
+    /**
+     * 把体检报告逐行经 LogScrubber 二次脱敏后写入剪贴板，resolve 实际写入字符数。
+     * 主线程执行；无 Activity 也可（用 ctx 的 ClipboardManager）。
+     */
+    @ReactMethod fun copyReportToClipboard(text: String, p: Promise) { handler.post {
+        try {
+            val scrubbed = text.split("\n").joinToString("\n") { LogScrubber.scrubLine(it) }
+            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (clipboard == null) {
+                p.reject("E_CLIPBOARD", "剪贴板不可用")
+                return@post
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("小鹏友车型体检报告", scrubbed))
+            p.resolve(scrubbed.length)
+        } catch (e: Throwable) {
+            p.reject("E_CLIPBOARD", e.message ?: e.javaClass.simpleName)
+        }
     } }
 
     /** 带时间戳的诊断文件名：多次导出不会互相覆盖，也不用用户自己改名。 */

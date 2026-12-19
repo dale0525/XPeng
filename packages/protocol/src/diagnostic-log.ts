@@ -759,6 +759,8 @@ export interface RemoteCapabilitiesLogInput {
   result: 'ok' | 'error';
   keys?: string[];
   code?: number;
+  /** 解析失败时的响应字段形状（只键名+类型/长度，绝不含值；仅 error 行使用）。 */
+  shape?: string;
 }
 
 const CAPABILITY_KEY_PATTERN = /^[A-Z0-9_]+$/;
@@ -769,8 +771,9 @@ export function remoteCapabilitiesLogLine(
   input: RemoteCapabilitiesLogInput,
 ): string {
   if (input.result === 'error') {
+    const shape = typeof input.shape === 'string' && input.shape ? ` shape=${input.shape}` : '';
     return redactor.text(
-      `remotecap vin=${redactor.hash(input.vin)} result=error code=${formatOptionalNumber(input.code)}`,
+      `remotecap vin=${redactor.hash(input.vin)} result=error code=${formatOptionalNumber(input.code)}${shape}`,
     );
   }
   const kept = Array.from(

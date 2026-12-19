@@ -60,6 +60,31 @@ test('非法输入返回 null', () => {
   assert.equal(parseRemoteCapabilitiesResponse({ WHEEL_HEAT: true, other: 'x' }), null);
 });
 
+test('capabilities 包络（#19）：数组/JSON 字符串/空数组归一，非法仍 null', () => {
+  // 官方实际下发形态：{ vin, uid, capabilities: string[] }
+  assert.deepEqual(
+    parseRemoteCapabilitiesResponse({
+      vin: 'VIN-A',
+      uid: 25400867,
+      capabilities: ['WHEEL_HEAT', 'FRONT_MIRROR_HEAT'],
+    }),
+    ['WHEEL_HEAT', 'FRONT_MIRROR_HEAT'],
+  );
+  // 落库形态：capabilities 为 JSON 字符串。
+  assert.deepEqual(parseRemoteCapabilitiesResponse({ capabilities: '["WHEEL_HEAT"]' }), ['WHEEL_HEAT']);
+  assert.deepEqual(parseRemoteCapabilitiesResponse({ capabilities: '[]' }), []);
+  assert.deepEqual(parseRemoteCapabilitiesResponse({ capabilities: [] }), []);
+  // 包络内的 Record<string,boolean> 也归一。
+  assert.deepEqual(parseRemoteCapabilitiesResponse({ capabilities: { A: true, B: false } }), ['A']);
+  // 非法：包络内非法项 / 非法 JSON / 非布尔 Record / 非数组非对象。
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: [42] }), null);
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: { a: 'x' } }), null);
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: 'not-json' }), null);
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: 'null' }), null);
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: 42 }), null);
+  assert.equal(parseRemoteCapabilitiesResponse({ capabilities: undefined }), null);
+});
+
 test('probe 成功：固定路径 + {vin} body，并写入按 vin 缓存', async () => {
   clearRemoteCapabilitiesCache();
   const calls: Array<{ path: string; body: unknown }> = [];
@@ -104,11 +129,74 @@ test('probe 抛异常：静默返回 error；带数字 code 时回传 code', asy
   assert.deepEqual(coded, { vin: 'VIN-CODE', result: 'error', code: 40101 });
 });
 
-test('probe 解析失败（null）：返回 error 且不写缓存', async () => {
+test('probe 解析失败（null）：返回 error + shape 字段形状且不写缓存', async () => {
   clearRemoteCapabilitiesCache();
   const result = await probeRemoteCapabilities(async () => 'not-a-valid-shape', 'VIN-BAD');
   assert.equal(result.result, 'error');
   assert.equal(getCachedRemoteCapabilities('VIN-BAD'), null);
+  // 非对象 payload → fieldShapes 返回 '-'。
+  assert.equal(result.result === 'error' ? result.shape : undefined, '-');
+
+  const envelopeBad = await probeRemoteCapabilities(
+    async () => ({ vin: 'VIN-S', uid: 1, capabilities: [42] }),
+    'VIN-SHAPE',
+  );
+  assert.deepEqual(envelopeBad, {
+    vin: 'VIN-SHAPE',
+    result: 'error',
+    shape: 'capabilities:array(1),uid:number,vin:string(5)',
+  });
+  assert.equal(getCachedRemoteCapabilities('VIN-SHAPE'), null);
+
+  // payload undefined（例如 data 不在 r.json.data）→ shape='-'。
+  const undefinedPayload = await probeRemoteCapabilities(async () => undefined, 'VIN-UNDEF');
+  assert.deepEqual(undefinedPayload, { vin: 'VIN-UNDEF', result: 'error', shape: '-' });
+});
+
+test('probe 成功：capabilities 包络响应写入缓存', async () => {
+  clearRemoteCapabilitiesCache();
+  const result = await probeRemoteCapabilities(
+    async () => ({ vin: 'VIN-E', uid: 25400867, capabilities: '["WHEEL_HEAT","AUTO_PARK"]' }),
+    'VIN-E',
+  );
+  assert.deepEqual(result, { vin: 'VIN-E', result: 'ok', keys: ['WHEEL_HEAT', 'AUTO_PARK'] });
+  assert.deepEqual(getCachedRemoteCapabilities('VIN-E'), ['WHEEL_HEAT', 'AUTO_PARK']);
+  clearRemoteCapabilitiesCache();
+});
+
+test('remotecap error 行 C1：提供 shape 时在 code= 后追加，ok 行不变', () => {
+  const redactor = createRedactor('salt-a');
+  const withShape = remoteCapabilitiesLogLine(redactor, {
+    vin: 'VIN-A',
+    result: 'error',
+    code: 502,
+    shape: 'capabilities:array(1),uid:number,vin:string(5)',
+  });
+  assert.match(
+    withShape,
+    /^remotecap vin=[0-9a-f]{8} result=error code=502 shape=capabilities:array\(1\),uid:number,vin:string\(5\)$/,
+  );
+  const shapeOnly = remoteCapabilitiesLogLine(redactor, {
+    vin: 'VIN-A',
+    result: 'error',
+    shape: '-',
+  });
+  assert.match(shapeOnly, /^remotecap vin=[0-9a-f]{8} result=error code=- shape=-$/);
+  // 未提供 shape 时格式不变。
+  assert.match(
+    remoteCapabilitiesLogLine(redactor, { vin: 'VIN-A', result: 'error', code: 502 }),
+    /^remotecap vin=[0-9a-f]{8} result=error code=502$/,
+  );
+  // ok 行不受 shape 影响。
+  assert.match(
+    remoteCapabilitiesLogLine(redactor, {
+      vin: 'VIN-A',
+      result: 'ok',
+      keys: ['WHEEL_HEAT'],
+      shape: 'should-not-appear',
+    }),
+    /^remotecap vin=[0-9a-f]{8} result=ok count=1 keys=WHEEL_HEAT$/,
+  );
 });
 
 test('shouldLogRemoteCapabilities：首次写；error 非终态（error→ok 补写）；ok 是终态', () => {

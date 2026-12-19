@@ -6,7 +6,7 @@ import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
 import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag } from '@xpeng/protocol/src/ble-v2-context';
-import { bleV2Supported, bleTier, capabilityOf, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
@@ -19,6 +19,7 @@ import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
 import { bleKeyEnabledKey } from './storage-keys';
+import { captureNativeBleTrace } from './health-snapshot-store';
 
 // W3 会从本模块直接调用这两个签名锁定的导出；effectiveBleEnabled 的单一裁决在协议层，
 // 这里原样转出，保证 App/组件/路由拿到的是同一个门。
@@ -551,6 +552,13 @@ async function executeV2(options: BleV2CommandOptions) {
   } finally {
     operationAbort = undefined;
     operationActive = false;
+    // 体检快照：动作收尾（成功/失败都算）拉一次原生 BLE 明细环（gatt/auth/msgid）。
+    // 采集失败静默，绝不影响车控结果；只 import store，store 不 import ble，无循环依赖。
+    try {
+      void captureNativeBleTrace(options.vin).catch(() => {});
+    } catch {
+      // 忽略采集异常
+    }
   }
 }
 
@@ -718,17 +726,17 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   const verbose = tier === 'theoretical' ? true : tier === 'verified' ? verboseLog : false;
   setDiagDetail(verbose);
   xpSetBleDiagnosticsVerbose(verbose);
-  const capability = capabilityOf(code);
-  if (capability) {
-    diagBleCapability({
-      typeCode: code,
-      bleKeyVersion: capability.bleKeyVersion,
-      bleMtu: capability.bleMtu,
-      isSupportBleFindCar: capability.isSupportBleFindCar,
-      isSupportMqttTrunk: capability.isSupportMqttTrunk,
-      tier,
-    });
-  }
+  // cap 行改为全车型纯查表（含 unsupported）；未收录（如 DJ）写 -1 → 报告渲染为 `-`。
+  // 只读配置，不触发任何 BLE 扫描/连接/写入；既有门禁（bleTier/effectiveBleEnabled/autoPrepareV2）不变。
+  const cfg = bleKeyConfigOf(code);
+  diagBleCapability({
+    typeCode: code,
+    bleKeyVersion: cfg ? cfg.bleKeyVersion : -1,
+    bleMtu: cfg ? cfg.bleMtu : -1,
+    isSupportBleFindCar: cfg ? cfg.isSupportBleFindCar : false,
+    isSupportMqttTrunk: cfg ? cfg.isSupportMqttTrunk : false,
+    tier,
+  });
   diagLog(
     blePrepareLogLine(redactor, {
       phase: 'switch',

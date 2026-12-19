@@ -845,6 +845,23 @@ test('snapshot lines never leak raw VIN, plate, mobile, name, token or coordinat
   assert.equal(error, `remotecap vin=${redactor.hash(VIN_A)} result=error code=502`);
   const errorNoCode = remoteCapabilitiesLogLine(redactor, { vin: VIN_A, result: 'error' });
   assert.equal(errorNoCode, `remotecap vin=${redactor.hash(VIN_A)} result=error code=-`);
+  // C1：提供 shape 时在 code= 后追加（仅键名+类型，不含值）。
+  const errorShape = remoteCapabilitiesLogLine(redactor, {
+    vin: VIN_A,
+    result: 'error',
+    code: 502,
+    shape: 'capabilities:array(1),vin:string(17)',
+  });
+  assert.equal(
+    errorShape,
+    `remotecap vin=${redactor.hash(VIN_A)} result=error code=502 shape=capabilities:array(1),vin:string(17)`,
+  );
+  const errorShapeDash = remoteCapabilitiesLogLine(redactor, {
+    vin: VIN_A,
+    result: 'error',
+    shape: '-',
+  });
+  assert.equal(errorShapeDash, `remotecap vin=${redactor.hash(VIN_A)} result=error code=- shape=-`);
 });
 
 test('already-hashed vin/mac shapes and vin=- pass through text() unchanged', () => {

@@ -89,6 +89,10 @@ interface LogNative {
   clearLog(): Promise<null>;
   /** 诊断明细闸门：gatt/auth/msgid 三类原生明细行是否落盘。 */
   setDiagnosticsVerbose(enabled: boolean): void;
+  /** 原生 BLE 诊断环最近 ≤24 条（已逐行经 LogScrubber 脱敏）。 */
+  recentBleDiag(): Promise<string[]>;
+  /** 逐行经 LogScrubber 二次脱敏后写入剪贴板，返回实际写入字符数。 */
+  copyReportToClipboard(text: string): Promise<number>;
 }
 
 const logBridge = NativeModules.XpengBle as LogNative | undefined;
@@ -117,6 +121,30 @@ export function shareLog(headerText: string): Promise<string> {
 /** 清空日志（只在用户显式点击时调用）。 */
 export async function clearLog(): Promise<void> {
   await requireLogBridge().clearLog();
+}
+
+/**
+ * 原生 BLE 诊断环最近 ≤24 条（gatt / auth / msgid，已由原生 LogScrubber 逐行脱敏）。
+ *
+ * 原生未注册 / 调用失败一律返回空数组（静默降级：bleTrace 仍有 JS 的 ctl/fallback）。
+ */
+export async function recentBleDiag(): Promise<string[]> {
+  if (!logBridge || typeof logBridge.recentBleDiag !== 'function') return [];
+  try {
+    const lines = await logBridge.recentBleDiag();
+    return Array.isArray(lines) ? lines.filter((line): line is string => typeof line === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 把体检报告逐行经原生 LogScrubber 二次脱敏后写入剪贴板，返回实际写入的字符数。
+ * 原生未注册时抛错，由调用方降级成 notice。
+ */
+export async function copyReportToClipboard(text: string): Promise<number> {
+  const written = await requireLogBridge().copyReportToClipboard(text);
+  return typeof written === 'number' && Number.isFinite(written) ? written : 0;
 }
 
 /**

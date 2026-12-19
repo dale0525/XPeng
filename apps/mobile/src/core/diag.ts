@@ -71,6 +71,17 @@ export function setDiagSink(sink: DiagSink | null): void {
 }
 
 /**
+ * 行观察者（体检快照采集用）：每行 `diagLog` 在 `redactor.text` 之后、落盘之前被调用。
+ *
+ * 观察者只拿到**已脱敏**的单行文本，绝不能反向影响日志落盘与业务：调用处 try/catch
+ * 吞掉一切异常。只由 App 启动接线注册一次（`health-snapshot-store.ts`），测试可传 null 复原。
+ */
+let lineObserver: ((line: string) => void) | null = null;
+export function setDiagLineObserver(fn: ((line: string) => void) | null): void {
+  lineObserver = fn;
+}
+
+/**
  * 材料段预擦：`XPBKTH` 前缀的 base64 材料串，以及 `ki=`/`ed=`/`sn=` 引出的预签帧
  * 十六进制值（KI/ED/SN 三字节段）。
  *
@@ -123,6 +134,13 @@ export const redactor: DiagnosticRedactor = {
  */
 export function diagLog(line: string): void {
   const text = redactor.text(line);
+  if (lineObserver) {
+    try {
+      lineObserver(text);
+    } catch {
+      // 观察者异常绝不能影响日志落盘或业务链路。
+    }
+  }
   const sink = sinkOverride ?? nativeDiagSink();
   if (sink) sink('diag', text);
 }

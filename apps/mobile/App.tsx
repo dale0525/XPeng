@@ -5,7 +5,7 @@
  * 切换即可，省掉一整套导航容器。快捷指令配置存在原生 SharedPreferences 里。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, StatusBar, Text, View } from 'react-native';
+import { AppState, Linking, Share, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { UserProfile, Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
@@ -22,10 +22,11 @@ import {
 import { bleLink, effectiveBleEnabled, setBleKeyEnabled, type BleV2UiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
-import { useUpdater, type UpdateState } from './src/core/update';
+import { useUpdater, REPO, type UpdateState } from './src/core/update';
 import type { ReleasesWindow } from './src/core/changelog-types';
 import {
   clearLog,
+  copyReportToClipboard,
   exportLog,
   logInfo,
   native,
@@ -61,7 +62,18 @@ import {
   serializeSuppressionValue,
 } from './src/core/proximity-prefs';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
-import { DEBUG_TYPE_CODES, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
+import {
+  buildHealthReport,
+  clearHealthSnapshots,
+  debugAppendTrace,
+  flushHealthSnapshot,
+  getHealthHintState,
+  initHealthSnapshotCapture,
+  probeUnsupportedKeyMeta,
+  setActiveVehicle,
+  type HealthHintState,
+} from './src/core/health-snapshot-store';
+import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported } from '@xpeng/protocol/src/vehicle-capability';
 import {
   switchVehicleLogLine,
   vehicleListLogLine,
@@ -127,6 +139,17 @@ const REMOTE_START_FACTS = [
   { icon: 'lock_clock', label: '2 分钟有效窗口' },
   { icon: 'directions_car', label: '上车踩刹车挂挡' },
 ] as const;
+
+/** 车型体检报告的四态提示文案（Spec §4.13）；空态文案必须与 Spec 原文一致。 */
+const HEALTH_HINT_TEXT: Record<HealthHintState, string> = {
+  cloudAndBle: '已自动采集云端与蓝牙数据',
+  cloudOnly: '已自动采集云端数据，下次车旁正常开关一次车门将自动补齐蓝牙记录',
+  unsupported: '已自动采集云端与蓝牙概况',
+  none: '尚未采集到数据，进入车控页等待状态刷新后会自动采集',
+};
+
+/** 空态保护（PM 硬要求）：无任何有效云端或蓝牙快照时绝不写剪贴板、不弹分享。 */
+const EMPTY_HEALTH_REPORT_NOTICE = '尚未采集到数据，请先回主车控页等待车辆状态刷新后再试';
 
 /**
  * 仅 `__DEV__` 条件引入演示模块：release 打包时 `__DEV__` 内联为 false，此三元折叠成
@@ -254,6 +277,12 @@ function Shell() {
   const [logBytes, setLogBytes] = useState<number | null>(null);
   /** 诊断按钮的在途态：防止连点重复导出/分享。 */
   const [logBusy, setLogBusy] = useState(false);
+  /** 体检报告复制/分享的在途态（防连点）。 */
+  const [reportBusy, setReportBusy] = useState(false);
+  /** 设置页采集状态提示（四态文案，由 getHealthHintState 计算）。 */
+  const [reportHint, setReportHint] = useState<string>(HEALTH_HINT_TEXT.none);
+  /** 仅开发构建且打开 debugSeams 时记录最近一次报告文本（供 UX 审计读预览）。 */
+  const [lastReportPreview, setLastReportPreview] = useState<string | null>(null);
   /** 小米手表 Watch Gateway 的开关与可用性（设置页显示）。 */
   const [watchGatewayEnabled, setWatchGatewayEnabledState] = useState(false);
   const [watchGatewayAvailable, setWatchGatewayAvailable] = useState(false);
@@ -284,6 +313,8 @@ function Shell() {
    * debugSeams 关闭或 Release（__DEV__=false）时，即便存储里残留此值也完全无效。
    */
   const [debugVehicleType, setDebugVehicleType] = useState('');
+  /** 调试接缝是否真正生效（__DEV__ 且用户已打开开关）；预览/调试按钮仅此时暴露。 */
+  const debugSeamsOn = Boolean(__DEV__) && debugSeams;
   /**
    * 「模拟车型」覆盖：只改「能力判定用的车型代号与 function 预设」，不伪造车控链路、
    * 不发假帧、不 mock BLE。
@@ -350,6 +381,11 @@ function Shell() {
       // 窗口开启也要有反馈，保证任意 tab 都能确认「已生效」；3 秒清除沿用 remoteFeedback 机制。
       setRemoteFeedback({ kind: 'success', text: '远程启动已生效' });
     }
+  }, []);
+
+  // 体检快照采集：挂载即注册诊断行观察者并读取/创建安装盐（只做本地采集，零上传）。
+  useEffect(() => {
+    initHealthSnapshotCapture();
   }, []);
 
   useEffect(() => {
@@ -588,6 +624,8 @@ function Shell() {
    * `syncTelemetry`，避免首帧遥测在 hydrate 之前误清/误触发窗口。切车时先清空再置位。
    */
   const hydratedVinRef = useRef<string | null>(null);
+  /** 上一次会话态：仅「active → 非 active」视为登出/失效，避免冷启动 loading 时误清体检快照。 */
+  const prevSessionKindRef = useRef<SessionState['kind'] | null>(null);
 
   /** 按账号写「当前选中车 vin」，键名带上 uid，切号不串数据。 */
   const persistSelectedVin = useCallback(async (uid: number, vin: string): Promise<void> => {
@@ -608,11 +646,23 @@ function Shell() {
       diagRemoteCapabilities(
         result.result === 'ok'
           ? { vin, result: 'ok', keys: result.keys }
-          : { vin, result: 'error', code: result.code },
+          : { vin, result: 'error', code: result.code, shape: result.shape },
       );
     }
     return result;
   }, []);
+
+  /** 刷新设置页采集状态提示（四态：none/cloudOnly/cloudAndBle/unsupported）。 */
+  const refreshHealthHint = useCallback(async (): Promise<void> => {
+    const current = vehicleRef.current;
+    if (!current) {
+      setReportHint(HEALTH_HINT_TEXT.none);
+      return;
+    }
+    const code = capabilityVehicle?.vehicleTypeCode ?? current.vehicleTypeCode ?? '';
+    const state = await getHealthHintState(current.vin, code);
+    setReportHint(HEALTH_HINT_TEXT[state]);
+  }, [capabilityVehicle?.vehicleTypeCode]);
 
   /**
    * 切到指定车辆：清旧车状态 → 持久化选择 → 云端链路 → 组件快照 → BLE → 按车配置。
@@ -651,6 +701,7 @@ function Shell() {
       vehicleOwnerUid.current = uid;
       setVehiclePickerVisible(false);
       setStatus(demo.getStatus());
+      setActiveVehicle(next.vin);
       setLink('online');
       setLatency(42);
       return;
@@ -681,6 +732,14 @@ function Shell() {
     setVehicle(next);
     vehicleRef.current = next;
     vehicleOwnerUid.current = uid;
+    // 体检快照：切车即把后续诊断行（cap/cloudcap/状态刷新/车控）归到新车的哈希桶；
+    // unsupported 车型异步补一次云端钥匙元数据概况（只读白名单、节流、静默不阻断）。
+    setActiveVehicle(next.vin);
+    if (bleTier(next.vehicleTypeCode) === 'unsupported') {
+      void probeUnsupportedKeyMeta(next.vin, next.vehicleTypeCode, (p, b) => sessionStore.call(p, b)).catch(
+        () => {},
+      );
+    }
     // 切车：读回该车自己的远程启动窗口与调试接缝（陈旧持久化由 store 静默清掉）。
     // 先清 hydrated 标记，hydrate 完成且车未再切走时才置位，避免首帧遥测提前喂给 syncTelemetry。
     hydratedVinRef.current = null;
@@ -812,6 +871,8 @@ function Shell() {
   }, [loadVehicleAndConnect]);
 
   useEffect(() => {
+    const prevSessionKind = prevSessionKindRef.current;
+    prevSessionKindRef.current = session.kind;
     if (session.kind !== 'active') {
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
@@ -826,6 +887,11 @@ function Shell() {
       // 登出/重登也走同一条「断开旧车」清理：否则上一账号的扫描、判距标定与常驻
       // 连接会留在进程里，下一个账号一登录就带着别人的车况与阈值。
       void bleLink.switchVehicle(null).catch(() => {});
+      // 登出/登录失效（C2）：清空体检快照桶与索引，不残留上一个账号的采集数据。
+      if (prevSessionKind === 'active') {
+        setActiveVehicle(null);
+        void clearHealthSnapshots().catch(() => {});
+      }
       return;
     }
     const uid = session.session.uid;
@@ -984,6 +1050,8 @@ function Shell() {
       // 前后台切换是解锁快慢的关键变量（前台不扫、后台才扫），必须落盘。
       bleLink.logUserAction(`appstate ${next}`);
       void bleLink.setForeground(next === 'active');
+      // 切后台强刷一次脏快照，防进程被杀丢最后 500ms 的采集。
+      if (next === 'background') void flushHealthSnapshot().catch(() => {});
       // 系统会在进后台后掐断 MQTT 长连接（断开原因实测是 socket 的
       // "software caused connection abort"）。后台期间没有重连时机，回到前台
       // 必须补一次，否则用户看到的是「连接断开」而所有云端车控都发不出去。
@@ -1178,6 +1246,11 @@ function Shell() {
     if (tab === 'settings') void refreshLogSize();
   }, [tab, refreshLogSize]);
 
+  /** 进设置页 / 切车 / 覆盖车型变化 / 复制结束后刷新采集状态提示（四态文案）。 */
+  useEffect(() => {
+    void refreshHealthHint();
+  }, [refreshHealthHint, tab, vehicle?.vin, reportBusy]);
+
   /** 导出/共享文件头：车辆数 / 车型代码 / 脱敏声明（导出时刻与版本由原生侧补）。 */
   const diagnosticHeaderText = useCallback(
     (): string => buildDiagnosticHeader({ vehicles: vehiclesRef.current }),
@@ -1191,6 +1264,103 @@ function Shell() {
     if (getCachedRemoteCapabilities(vin)) return;
     await probeAndLogRemoteCapabilities(vin).catch(() => {});
   }, [probeAndLogRemoteCapabilities]);
+
+  /**
+   * 一键复制车型体检报告：ensureRemoteCapabilities → 空态早退 → buildHealthReport →
+   * 原生逐行 LogScrubber 二次脱敏写剪贴板。
+   *
+   * 空态保护（PM 硬要求）：`getHealthHintState === 'none'`（无任何有效云端或蓝牙快照）时
+   * 绝不写剪贴板、不弹分享，只给 notice 引导用户先回主车控页等状态刷新。
+   */
+  const copyHealthReport = useCallback(async (): Promise<void> => {
+    if (reportBusy) return;
+    const v = vehicleRef.current;
+    if (!v) return;
+    setReportBusy(true);
+    try {
+      await ensureRemoteCapabilities();
+      const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
+      const hintState = await getHealthHintState(v.vin, code);
+      if (hintState === 'none') {
+        setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+        return;
+      }
+      const report = await buildHealthReport({
+        vin: v.vin,
+        typeCode: code,
+        modelName: vehicleModelLabel(v) || '—',
+        appVersion: updater.version?.versionName ?? '—',
+        appVersionCode: updater.version?.versionCode,
+      });
+      const written = await copyReportToClipboard(report);
+      if (debugSeamsOn) setLastReportPreview(report);
+      const chars = written > 0 ? written : report.length;
+      setNotice(`已复制车型体检报告（约 ${chars} 字符，可直接粘贴到 GitHub Issue）`);
+    } catch (e) {
+      setNotice(`复制失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setReportBusy(false);
+      void refreshHealthHint();
+    }
+  }, [capabilityVehicle?.vehicleTypeCode, debugSeamsOn, ensureRemoteCapabilities, refreshHealthHint, reportBusy, updater.version]);
+
+  /** 分享精简报告：同一份报告经 RN core `Share.share({ message })`（零新原生代码）。 */
+  const shareHealthReport = useCallback(async (): Promise<void> => {
+    if (reportBusy) return;
+    const v = vehicleRef.current;
+    if (!v) return;
+    setReportBusy(true);
+    try {
+      await ensureRemoteCapabilities();
+      const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
+      const hintState = await getHealthHintState(v.vin, code);
+      if (hintState === 'none') {
+        setNotice(EMPTY_HEALTH_REPORT_NOTICE);
+        return;
+      }
+      const report = await buildHealthReport({
+        vin: v.vin,
+        typeCode: code,
+        modelName: vehicleModelLabel(v) || '—',
+        appVersion: updater.version?.versionName ?? '—',
+        appVersionCode: updater.version?.versionCode,
+      });
+      if (debugSeamsOn) setLastReportPreview(report);
+      await Share.share({ title: '小鹏友车型体检报告', message: report });
+    } catch (e) {
+      setNotice(`分享失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setReportBusy(false);
+      void refreshHealthHint();
+    }
+  }, [capabilityVehicle?.vehicleTypeCode, debugSeamsOn, ensureRemoteCapabilities, refreshHealthHint, reportBusy, updater.version]);
+
+  /** 社区反馈帖 #18：仓库地址从 `update.ts` 的 REPO 派生，不硬编码；失败降级 notice。 */
+  const openCommunityPost = useCallback(async (): Promise<void> => {
+    try {
+      await Linking.openURL(`https://github.com/${REPO}/issues/18`);
+    } catch {
+      setNotice('无法打开浏览器，请手动访问 GitHub Issue #18');
+    }
+  }, []);
+
+  /** 调试接缝（仅开发构建且打开 debugSeams 时生效）：注入一条示例 ctl 行并刷新提示/预览。 */
+  const debugHealthTrace = useCallback(async (): Promise<void> => {
+    if (!debugSeamsOn) return;
+    const v = vehicleRef.current;
+    if (!v) return;
+    await debugAppendTrace(v.vin).catch(() => {});
+    await refreshHealthHint();
+    const code = capabilityVehicle?.vehicleTypeCode ?? v.vehicleTypeCode ?? '';
+    const report = await buildHealthReport({
+      vin: v.vin,
+      typeCode: code,
+      modelName: vehicleModelLabel(v) || '—',
+      appVersion: updater.version?.versionName ?? '—',
+      appVersionCode: updater.version?.versionCode,
+    }).catch(() => '');
+    if (report) setLastReportPreview(report);
+  }, [capabilityVehicle?.vehicleTypeCode, debugSeamsOn, refreshHealthHint, updater.version]);
 
   const shareDiagnostics = useCallback(async (): Promise<void> => {
     if (logBusy) return;
@@ -1227,14 +1397,17 @@ function Shell() {
     setLogBusy(true);
     try {
       await clearLog();
+      // C2：清空日志同时清空体检快照桶与索引，提示回到空态。
+      await clearHealthSnapshots().catch(() => {});
       setNotice('日志已清空');
     } catch (e) {
       setNotice(`清空失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLogBusy(false);
       await refreshLogSize();
+      void refreshHealthHint();
     }
-  }, [logBusy, refreshLogSize]);
+  }, [logBusy, refreshHealthHint, refreshLogSize]);
 
   /** 息屏自动解闭锁依赖后台常驻；设置页两个入口分别去电池优化与应用详情。 */
   const openBatterySettings = useCallback(async (): Promise<void> => {
@@ -1564,6 +1737,13 @@ function Shell() {
             onShareLog={shareDiagnostics}
             onSaveLog={saveDiagnostics}
             onClearLog={clearDiagnostics}
+            reportBusy={reportBusy}
+            reportHint={reportHint}
+            onCopyReport={copyHealthReport}
+            onShareReport={shareHealthReport}
+            onOpenCommunity={openCommunityPost}
+            lastReportPreview={debugSeamsOn ? lastReportPreview : null}
+            onDebugHealthTrace={debugSeamsOn ? debugHealthTrace : undefined}
             debugSeams={debugSeams}
             onToggleDebugSeams={toggleDebugSeams}
             debugVehicleType={debugVehicleType}

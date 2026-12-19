@@ -57,6 +57,12 @@ export const StorageKey = {
   demoMode: 'debug.demoMode',
   /** 按车分桶的「本车蓝牙数字钥匙」总开关基键；完整键见 `bleKeyEnabledKey`。 */
   bleKeyEnabled: 'ui.bleKeyEnabled',
+  /** 车型体检快照的基键；单桶键见 `healthSnapshotKey`（`diag.health.<8hex>`，不含明文 VIN）。 */
+  healthSnapshot: 'diag.health',
+  /** 体检快照的桶索引（LRU 裁剪与清空用；SharedPreferences 无枚举 API）。 */
+  healthSnapshotIndex: 'diag.health.index',
+  /** 体检快照的安装级稳定盐（首次生成 32 位 hex，永不出现在报告/日志）。 */
+  healthSnapshotSalt: 'diag.health.salt',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */
@@ -108,5 +114,17 @@ export function remoteStartExpiresAtKey(vin: string | null | undefined): string 
 export function bleKeyEnabledKey(vin: string | null | undefined): string {
   const base = StorageKey.bleKeyEnabled;
   const id = typeof vin === 'string' ? vin.trim() : '';
+  return id ? `${base}.${id}` : base;
+}
+
+/**
+ * 车型体检快照单桶键：`diag.health.<bucket>`（bucket 为安装级盐哈希的 8 位 hex）。
+ *
+ * 与 `bleKeyEnabledKey` 同风格：空 bucket 退回基础键；写时 bucket 必非空。
+ * 桶键与桶内 JSON 都**不含明文 VIN**。
+ */
+export function healthSnapshotKey(bucket: string | null | undefined): string {
+  const base = StorageKey.healthSnapshot;
+  const id = typeof bucket === 'string' ? bucket.trim() : '';
   return id ? `${base}.${id}` : base;
 }
