@@ -930,6 +930,11 @@ function Shell() {
     const prevSessionKind = prevSessionKindRef.current;
     prevSessionKindRef.current = session.kind;
     if (session.kind !== 'active') {
+      // 冷启动/会话恢复中的瞬态（loading）不拆 BLE：此时会话还没确定，拆了会与随后
+      // 恢复出的真实车辆切车形成「关蓝牙→开蓝牙」抖动（2026-12-20 12:32:36 实测
+      // cap typeCode= 空 → bluetooth disabled → 2s 后 tier=verified 恢复，方案 1b）。
+      // 真正的登出（anonymous）或登录失效（relogin）仍在下面正常清理。
+      if (session.kind === 'loading') return;
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
       vehiclesRef.current = [];

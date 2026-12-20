@@ -528,6 +528,15 @@ class CarLink {
     // 这些没推的域清空（实测：点一次遮阳帘，太阳能天窗与电动尾门全变成「—」）。
     const resolve = this.pending.get(msg.msg_ref);
 
+    // 源头层（方案 1a）：主动 st=19 查询在途时，车端会先推一条「查询前旧快照」（常见
+    // lock=1 / driver_seat=1），再回本次查询的完整回执。非回执推送在回执到达前一律
+    // 判为旧快照、不采纳/不派发，避免污染实时车锁/座椅状态。回执本身 isReply，照采纳；
+    // 用 statusQueryAt 判定在途，并以 IPUSH_WINDOW_MS 兜底（即使回执不来，6s 后自动恢复）。
+    const statusQueryInFlight =
+      resolve === undefined
+      && this.runtime.statusQueryAt !== null
+      && Date.now() - this.runtime.statusQueryAt <= IPUSH_WINDOW_MS;
+
     // 过期推送：一次 st=19 查询会让车端先推一条查询前的增量快照，再回本次查询的
     // 完整回执。回执让界面变新，那条迟到的快照随后又把它盖回旧值——实测表现为
     // 「结束充电后先显示未充电，约 1 秒后又变回充电中」。下行报文没有时间戳，
@@ -538,7 +547,7 @@ class CarLink {
       now: Date.now(),
       ignoreUntil: this.runtime.ignorePushesUntil,
       seen: this.runtime.seenPushIds,
-    });
+    }) && !statusQueryInFlight;
 
     if (content?.instant && accepted) {
       // 首读状态经常是「推送先到、回执后到」，此时配对不到 msg_id，量不到往返。

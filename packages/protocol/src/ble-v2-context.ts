@@ -49,6 +49,31 @@ export function effectiveBleEnabled(vehicle: { vehicleTypeCode: string }): boole
   return resolveBleKeyEnabled(vehicle.vehicleTypeCode, bleKeyEnabledRaw);
 }
 
+/**
+ * 一次切车该对蓝牙运行态做什么（方案 1b）。
+ *
+ * - `ignore-not-ready`：有车对象但车型代号还没就绪（空/空白）。冷启动/后台刷新会在
+ *   车辆未就绪时先送一帧空车型，若当成 unsupported 就会「关蓝牙→下一帧又开」抖动
+ *   （2026-12-20 12:32:36 `cap typeCode= bleKeyVersion=-1 tier=unsupported` → bluetooth
+ *   disabled → 12:32:39 tier=verified 恢复）。这种帧不碰蓝牙，保持现状。
+ * - `disable`：确实无车（登出/未选中）、车型真不支持蓝牙、或用户明确关掉开关。
+ * - `keep`：正常车型且开关未关，按正常切车流程停旧开新。
+ *
+ * 纯函数（不碰存储/网络），便于单测“瞬态空车型不关蓝牙 & 真不支持/明确禁用仍关”。
+ */
+export type BleVehicleSwitch = 'ignore-not-ready' | 'keep' | 'disable';
+
+export function decideBleSwitchForVehicle(input: {
+  hasVehicle: boolean;
+  typeCode: string;
+  /** 本车数字钥匙当前是否生效（= effectiveBleEnabled 的结果）。 */
+  bleEnabled: boolean;
+}): BleVehicleSwitch {
+  if (!input.hasVehicle) return 'disable';
+  if (input.typeCode.trim() === '') return 'ignore-not-ready';
+  return input.bleEnabled ? 'keep' : 'disable';
+}
+
 const infoPath = '/digital-key/v2/key/ble/getBleInfo';
 
 /** Preparation only: fetching context must never consume a message or touch BLE radio. */

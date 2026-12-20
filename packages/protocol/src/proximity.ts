@@ -19,7 +19,7 @@ export type ProximityAction = 'unlock' | 'lock';
 /**
  * 达标轮数的统计窗口（轮）。
  *
- * 取 10：扫描约 1.5 s 一轮，10 轮 ≈ 15 s，足以覆盖 `leaveMs`（8 s）的时间跨度，
+ * 取 10：扫描约 1.5 s 一轮，10 轮 ≈ 15 s，足以覆盖 `leaveMs`（5 s）的时间跨度，
  * 同时短到不会把"几分钟前路过时的一个强值"算进来。
  */
 const SAMPLE_WINDOW = 10;
@@ -55,8 +55,8 @@ export interface ProximityConfig {
    * 解锁状态下连续收不到读数多久，直接判定人已离开并闭锁（ms）。
    *
    * 这是阈值闭锁覆盖不到的兜底：人快步走远，RSSI 掉到闭锁线以下后要凑满
-   * `leaveMs`（8 s）；但若他在 8 s 内走出蓝牙范围，链路断开、转扫描、扫不到车，
-   * 那 8 s 永远凑不满，车就一直不锁。设 0 关闭该判据。
+   * `leaveMs`（5 s）；但若他在 5 s 内走出蓝牙范围，链路断开、转扫描、扫不到车，
+   * 那 5 s 永远凑不满，车就一直不锁。设 0 关闭该判据。
    */
   missingLockMs?: number;
   /**
@@ -86,15 +86,18 @@ export const DEFAULT_PROXIMITY_CONFIG: ProximityConfig = {
   // 用户 2026-11-12 选定：检测延迟压到 4.5 s。窗口 1.5 s × (3-1) + 1.5 s 停留 = 4.5 s。
   // 停留时间必须与窗口一起缩，否则单靠窗口只把 13 s 降到 10.5 s。
   enterMs: 1500,
-  leaveMs: 8000,
-  // 连续 3 轮（约 15 s）同向才算数：静态实测里 -82 与 -96 会交替出现，
+  // 离开确认时长：2026-12-20 由 8 s 缩短到 5 s（owner 拍板的「附加 A」）。1.5 s 探针节拍下，
+  // 跌破 nearRssi 后约 4 个样本落差（3 帧 4.5 s）+ 首次弱样本的 0~1.5 s ≈ 6~7 s 触发锁车。
+  // 仍保留 leaveSamples（3）与 SAMPLE_WINDOW 的多档防抖，单点毛刺不会误锁。
+  leaveMs: 5000,
+  // 连续 3 轮同向才算数：静态实测里 -82 与 -96 会交替出现，
   // 要求连续同向是唯一能把"抖动"和"真的靠近/离开"分开的判据。
   enterSamples: 3,
   leaveSamples: 3,
   // 见 MISS_RATE_WINDOW 的注释：漏扫超过四成就把这一轮读数视为不可采信。
   maxMissRate: 0.4,
   // 失联兜底：连续 6 轮（约 9 s）收不到读数就判离开。
-  // 取 9 s 比 leaveMs 的 8 s 稍长：正常走远应先由阈值在 8 s 触发，这条只在
+  // 取 9 s 明显长于 leaveMs 的 5 s：正常走远应先由阈值在 5 s 触发，这条只在
   // "阈值还没来得及凑满就断链"时接管，不应比阈值路径更早误判。
   missingLockMs: 9000,
   // 动作最终失败后的同向冷却：避免一次失败回滚后立刻再次触发同一动作，
@@ -802,7 +805,7 @@ export function seatStateTrusted(input: {
  * 而行驶中误解锁比等红灯误解锁更危险：车正在动，开门会直接伤人。
  *
  * 窗口必须大于判距器凑齐 3 帧触发解锁的耗时（3.0–4.5 s，现场实测 3.99 s），
- * 同时短于正常停车后离车闭锁的耗时（`leaveMs = 8 s` 加上开门下车）。取 6 s：
+ * 同时短于正常停车后离车闭锁的耗时（`leaveMs = 5 s` 加上开门下车）。取 6 s：
  * 能拦住同源旧快照触发的第 3 帧解锁，又不会挡住正常离车闭锁。
  */
 export const MOVING_FLIP_TRUST_MS = 6_000;
@@ -814,6 +817,134 @@ export function isInCarLockedConfirmation(input: {
   rssi: number | null;
 }): boolean {
   return input.locked === true && typeof input.rssi === 'number' && input.rssi >= IN_CAR_LOCKED_RSSI;
+}
+
+/**
+ * 「查询前旧快照」把已下车的车态翻回「lock=1 且主驾有人」这种自相矛盾的帧。
+ *
+ * 2026-12-20 12:30:48–12:31:50 实测（P5，vin=bac90be4，阈值 -85 dBm）：人锁车离开、RSSI
+ * 从 -51 掉到 -97，车端在 12:30:54、12:31:18 等时刻反复推出 lock=1/driver_seat=1 的查询前旧快照。
+ * 判距器被 calibrate(true) 压回「已锁」并清空离开累积，累积反复被打断，直到 12:31:49
+ * 才最终锁上（比首次跌破 -85 dBm 晚了 51.2 s）。
+ *
+ * 物理判据（必须同时成立，才不会误过滤真实锁车）：
+ * - 候选值是 lock=1（lock=0 一律放行）；
+ * - 判距器当前仍认为「车解锁/人在附近」（= 正在累积离开，车本该是开着的）；
+ * - 本帧主驾「有人」而此前受信值是「没人」—— **0→1 倒退**：不下车开门就坐回主驾
+ *   物理上不可能，只能是旧快照回放；
+ * - RSSI 已不在车内强度（弱于 `inCarRssi`，默认 -60 dBm）：主驾真有人时手机在车内，
+ *   信号不会这么弱，进一步佐证「主驾有人」是假的。
+ *
+ * 不误伤真实变更：
+ * - 用户用 App/钥匙**主动远程锁车**：人已下车、`driver_seat` 仍是 0，不满足 0→1 倒退 → 照收；
+ * - 用户**真实重新坐回主驾**：必先开门解锁（lock=0 帧先到），且落座时信号在车内强度 → 照收。
+ */
+export function isContradictoryStaleFrame(input: {
+  incomingLocked: boolean | null;
+  incomingSeated: boolean | null;
+  /** 上一帧未被判为陈旧、可作基准的驾驶位状态。 */
+  trustedSeated: boolean | null;
+  trackerUnlocked: boolean;
+  rssi: number | null;
+  inCarRssi?: number;
+}): boolean {
+  if (input.incomingLocked !== true) return false;
+  if (!input.trackerUnlocked) return false;
+  if (input.incomingSeated !== true) return false;
+  if (input.trustedSeated !== false) return false;
+  const inCar = input.inCarRssi ?? IN_CAR_LOCKED_RSSI;
+  if (input.rssi === null || input.rssi >= inCar) return false;
+  return true;
+}
+
+/**
+ * 判距层信任的「车锁 / 主驾座椅」快照（带车锁时间戳，供 resolveCalibrationLock 判保质期）。
+ *
+ * 与 App 直接塞进来的最新值分开维护：旧快照会把这两个值污染成「已锁+主驾有人」，
+ * 若直接拿去 calibrate 就会打断离开累积。这里只采纳不矛盾的帧，矛盾帧维持上一条可信值。
+ */
+export interface TrustedSafetyState {
+  locked: boolean | null;
+  /** 采纳这条车锁值的时刻（ms）；locked 为 null 时无意义。 */
+  lockedAt: number;
+  seated: boolean | null;
+}
+
+export const INITIAL_TRUSTED_SAFETY_STATE: TrustedSafetyState = {
+  locked: null,
+  lockedAt: 0,
+  seated: null,
+};
+
+/**
+ * 把「本轮最新的车锁/座椅帧」（可能被旧快照污染）归约为可信状态。
+ *
+ * 命中 `isContradictoryStaleFrame` 时**整体丢弃这一帧**（保留上一条可信 lock/seated），
+ * 从而：① 不让 lock=1 把判距器压回已锁；② 主驾座椅保持「没人」，下一帧旧快照再次
+ * 触发 0→1 倒退判定，可挡住反复重放的旧快照（单纯靠翻转时刻做不到这点）。
+ *
+ * 纯函数，不碰时钟：`now` 由调用方传入，便于离线回放与单测。
+ */
+export function reduceSafetyState(
+  prev: TrustedSafetyState,
+  frame: { locked: boolean | null; seated: boolean | null; lockedAt?: number },
+  ctx: { trackerUnlocked: boolean; rssi: number | null; now: number; inCarRssi?: number },
+): { state: TrustedSafetyState; stale: boolean } {
+  if (isContradictoryStaleFrame({
+    incomingLocked: frame.locked,
+    incomingSeated: frame.seated,
+    trustedSeated: prev.seated,
+    trackerUnlocked: ctx.trackerUnlocked,
+    rssi: ctx.rssi,
+    inCarRssi: ctx.inCarRssi,
+  })) {
+    return { state: prev, stale: true };
+  }
+  return {
+    // lockedAt 沿用「状态帧收到的时刻」，不得换成每轮 now：否则 lock TTL 永不超时，
+    // 一份停推很久的旧车锁会被永久当真值。陈旧帧维持 prev（不刷新 TTL）。
+    state: { locked: frame.locked, lockedAt: frame.lockedAt ?? ctx.now, seated: frame.seated },
+    stale: false,
+  };
+}
+
+/**
+ * 极弱信号下优先走云端锁车的门限（dBm）。
+ *
+ * 依据 2026-12-20 12:31:49 实测：`trigger lock rssi=-97` 后蓝牙建连+认证 1.665 s，最终
+ * `GATT write failed: 133`，再转云端 0.7 s 才成功（`action=lock ok (cloud fallback)`）——
+ * 极弱信号下蓝牙大概率写失败，白等 ~1.7 s。取 -90（低于 nearRssi 且落在实测失败区间
+ * -88~-97 内）作门限：跌破它就优先云端，省掉这段蓝牙超时。
+ */
+export const CLOUD_FIRST_LOCK_RSSI = -90;
+
+/**
+ * 本次**闭锁**动作是否应在极弱信号下优先走云端（附加 B）。
+ *
+ * 只对 lock 生效；RSSI 未知（null）时返回 false，仍按既有蓝牙优先、失败再云端兜底。
+ */
+export function shouldPreferCloudLock(input: {
+  action: ProximityAction;
+  rssi: number | null;
+  rssiThreshold?: number;
+}): boolean {
+  if (input.action !== 'lock') return false;
+  if (typeof input.rssi !== 'number') return false;
+  return input.rssi <= (input.rssiThreshold ?? CLOUD_FIRST_LOCK_RSSI);
+}
+
+/**
+ * BLE 失败后是否还要再走一次云端兜底。
+ *
+ * 若本轮已作为「云端优先」试过云端（`cloudTriedThisRun`），就**不再重复发云端**，
+ * 避免重复/乱序锁车；否则（普通强信号下 BLE 失败）照旧允许云端兜底。
+ */
+export function shouldRunCloudFallback(input: {
+  action: ProximityAction;
+  cloudAvailable: boolean;
+  cloudTriedThisRun: boolean;
+}): boolean {
+  return input.action === 'lock' && input.cloudAvailable && !input.cloudTriedThisRun;
 }
 
 /**

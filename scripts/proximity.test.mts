@@ -855,9 +855,11 @@ test('闭锁同样受保护：行驶中不会因为旧快照而误锁', () => {
   assert.equal(gate, 'block');
 });
 
-test('MOVING_FLIP_TRUST_MS 覆盖 3 帧解锁延迟且短于离车闭锁 leaveMs', () => {
+test('MOVING_FLIP_TRUST_MS 覆盖 3 帧解锁延迟', () => {
   assert.ok(MOVING_FLIP_TRUST_MS >= 4_500, '需覆盖 3.99 s 的 3 帧触发延迟');
-  assert.ok(MOVING_FLIP_TRUST_MS < DEFAULT_PROXIMITY_CONFIG.leaveMs, '不能长于 leaveMs（8 s）以免挡住正常离车闭锁');
+  // 2026-12-20：离开确认 leaveMs 由 8 s 缩短到 5 s。翻转窗（6 s）可能略长于 leaveMs，
+  // 但它只在「刚停车」那几秒把动作推后、绝不会提前误锁（安全方向），故不再强制 < leaveMs。
+  assert.ok(MOVING_FLIP_TRUST_MS <= 6_000, '翻转窗保持 6 s，不因缩短 leaveMs 而放大');
 });
 
 // ── 非 P 档门控 + 车内滞留落锁闩锁（2026-12-03 22:45:43 实测）──

@@ -5,10 +5,10 @@ import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protoc
 import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
-import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag } from '@xpeng/protocol/src/ble-v2-context';
+import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag, resolveBleKeyEnabled, decideBleSwitchForVehicle } from '@xpeng/protocol/src/ble-v2-context';
 import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported, experimentalRangingVisible } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
-import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, shouldDispatchProximityAction, summarizeRangingRounds, INITIAL_IN_CAR_LOCK_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
+import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, shouldDispatchProximityAction, summarizeRangingRounds, reduceSafetyState, shouldPreferCloudLock, shouldRunCloudFallback, INITIAL_IN_CAR_LOCK_STATE, INITIAL_TRUSTED_SAFETY_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type TrustedSafetyState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
 import { parseCalibration, serializeCalibration, buildCalibrationFromMedian, type ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import {
   DEFAULT_SUPPRESSION, decideLinkUnderSuppression, suppressReason, suppressionPlan, type GeoPoint, type ProximitySuppression,
@@ -724,11 +724,25 @@ async function prepareV2(vin: string) {
  * `switchVehicle` → 装载配置 → `autoPrepareV2`。
  */
 async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
+  // 方案 1b：先判这次切车是不是「车型未就绪的瞬态帧」。冷启动/后台刷新会在车型代号
+  // 还没落地的瞬间送一帧空 typeCode（日志 cap typeCode= bleKeyVersion=-1 tier=unsupported），
+  // 若据此当作 unsupported 就会「关蓝牙→下一帧又开」抖动。这种帧不碰蓝牙。
+  const switchCode = vehicle?.vehicleTypeCode ?? '';
+  const switchFlag = await readBleKeyFlag(vehicle?.vin ?? null);
+  const switchDecision = decideBleSwitchForVehicle({
+    hasVehicle: vehicle !== null,
+    typeCode: switchCode,
+    bleEnabled: vehicle !== null && resolveBleKeyEnabled(switchCode, switchFlag),
+  });
+  if (switchDecision === 'ignore-not-ready') {
+    diagLog('ble switch ignored: vehicle typeCode not ready (transient), bluetooth kept');
+    return;
+  }
   // 代次先行：切车期间旧车的异步回调（物料拉取、建链、认证）落地时必须能认出自己过期。
   vehicleGeneration += 1;
   currentVehicleTypeCode = vehicle?.vehicleTypeCode ?? null;
   // 总开关：切车即读回该车存储里的原始值（缺省/读失败=开），同步进协议层单一门。
-  setBleKeyEnabledFlag(await readBleKeyFlag(vehicle?.vin ?? null));
+  setBleKeyEnabledFlag(switchFlag);
   const rangingStored = vehicle
     ? parseExpEnabled(await native.storageGet(expRangingKey(vehicle.vin)).catch(() => null))
     : false;
@@ -798,6 +812,7 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   vehicleSeated = null;
   vehicleSeatFlippedAt = null;
   inCarLockState = INITIAL_IN_CAR_LOCK_STATE;
+  trustedSafetyState = INITIAL_TRUSTED_SAFETY_STATE;
   vehicleStateRefreshedAt = 0;
   vehicleStateRefreshNotBefore = 0;
   setContextState({ kind: 'idle' });
@@ -1060,6 +1075,16 @@ let vehicleLocked: { locked: boolean; at: number } | null = null;
 let lastActionLock: { expectedLocked: boolean; at: number } | null = null;
 /** 「人在车内时车落锁」闩锁状态，防止车内持续旧快照撑破座椅翻转窗后二次误解锁。 */
 let inCarLockState: InCarLockState = INITIAL_IN_CAR_LOCK_STATE;
+/**
+ * 判距层信任的「车锁/主驾座椅」快照，过滤查询前旧快照的污染（方案 1a 判距层）。
+ * App 每帧送来最新的 lock/seat，这里只采纳不与离开累积矛盾的帧，其余维持上一条可信值。
+ */
+let trustedSafetyState: TrustedSafetyState = INITIAL_TRUSTED_SAFETY_STATE;
+/**
+ * 本动作轮次是否已在极弱信号下先试过云端（附加 B），用于避免 BLE 失败后的兜底再重复走一次云端。
+ * 存轮次号而非布尔：每次 runProximityAction 递增 proximityRun，旧轮次的值自然失效。
+ */
+let cloudLockTriedForRun = -1;
 
 function markActionLockSettling(action: ProximityAction): void {
   vehicleLocked = null;
@@ -1295,7 +1320,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   // 闭锁天然发生在"人已走远、蓝牙已断"的时刻，BLE 这条路在这种场景下基本必失败
   // （2026-11-20 实测：`action=lock failed: BLE link is not connected`）。先走云端兜底——
   // 它不依赖距离，是这种场景下唯一能可靠把车锁上的通道。云端成功就不再空耗 BLE 重试。
-  if (action === 'lock' && cloudLock) {
+  if (shouldRunCloudFallback({ action, cloudAvailable: Boolean(cloudLock), cloudTriedThisRun: cloudLockTriedForRun === run }) && cloudLock) {
     // 云端兜底可能跨十几秒（补连 + 下发 + 等回执）。先确认仍属于本轮，再恢复忙锁：
     // TTL 可能已经过期，只更新时间戳而不恢复 proximityBusy 会让入口提前放行。
     if (stale() || proximityRun !== run) return;
@@ -1362,7 +1387,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   }
 }
 
-async function runProximityAction(action: ProximityAction): Promise<void> {
+async function runProximityAction(action: ProximityAction, triggerRssi: number | null = null): Promise<void> {
   if (rangingCollectorOnly) return;
   if (proximityBusyActive()) return;
   const vin = proximityVin;
@@ -1440,6 +1465,32 @@ async function runProximityAction(action: ProximityAction): Promise<void> {
     void bridge.logProximity(`action=${action} blocked: ${why}`);
     if (proximityRun === run) proximityBusy = false;
     return;
+  }
+  // 附加 B：极弱信号下蓝牙大概率写失败/超时，优先走云端锁车，省掉 ~1.7 s 蓝牙白等。
+  // 云端失败（无网/地库）不直接放弃，往下继续走蓝牙兜底；本轮已试过云端就记下
+  // `cloudLockTriedForRun`，避免 BLE 失败后的兜底再重复发一次云端（不重复/乱序）。
+  if (action === 'lock' && cloudLock && shouldPreferCloudLock({ action, rssi: triggerRssi })) {
+    cloudLockTriedForRun = run;
+    void bridge.logProximity(`action=lock very weak (rssi=${triggerRssi}) -> cloud first`);
+    try {
+      const ok = await cloudLock(vin);
+      if (stale()) { if (proximityRun === run) proximityBusy = false; return; }
+      if (ok) {
+        void bridge.logProximity('action=lock ok (cloud first)');
+        void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
+        markActionLockSettling('lock');
+        operationError = undefined;
+        publishState();
+        if (proximityRun === run) proximityBusy = false;
+        return;
+      }
+      void bridge.logProximity('action=lock cloud first failed -> ble fallback');
+    } catch (error) {
+      void bridge.logProximity(
+        `action=lock cloud first error: ${error instanceof Error ? error.message : String(error)} -> ble fallback`,
+      );
+    }
+    if (stale()) { if (proximityRun === run) proximityBusy = false; return; }
   }
   // 建连前必须停扫描：实测扫描在跑时 GATT 建连直接吃 `133`
   // (GATT_CONN_FAIL_ESTABLISH)，重试也落在同一窗口里失败。两者共用同一个控制器。
@@ -1621,8 +1672,32 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
   // 同一天离车后连续 7 次云端闭锁也是同一机制（缓存停在"未锁"）。
   // 现在周期刷新是主手段，这里过期只是刷新失败时的兜底：宁可回到"不知道"、
   // 让判距器维持原值，也不能用一份过期状态反复推翻刚做成功的动作。
+  // 判距层（方案 1a）：先把本轮最新的车锁/座椅帧（可能被查询前旧快照污染）过一遍
+  // 可信归约，再用**可信值**校准判距器。旧快照的「lock=1 且主驾从 0 倒退回 1」在
+  // 离开累积阶段被判为陈旧、维持上一条可信值，不把判距器压回已锁、不清空 farTimes。
+  //
+  // 源头层（car.ts/acceptPush）已尽量不把旧快照送进来；这是第二道防线，也负责回放
+  // 单测：即使 raw 帧带着旧快照进来，判距层仍能稳住。
+  const reduced = reduceSafetyState(
+    trustedSafetyState,
+    {
+      locked: vehicleLocked ? vehicleLocked.locked : null,
+      seated: vehicleSeated ? vehicleSeated.seated : null,
+      lockedAt: vehicleLocked ? vehicleLocked.at : undefined,
+    },
+    { trackerUnlocked: proximityTracker.isUnlocked, rssi, now: Date.now(), inCarRssi: IN_CAR_LOCKED_RSSI },
+  );
+  if (reduced.stale) {
+    void bridge.logProximity(
+      `stale door/seat frame ignored: lock=1 seat=1 regression while departing (rssi=${rssi ?? '?'})`,
+    );
+  }
+  trustedSafetyState = reduced.state;
+  const trustedLockedAt = trustedSafetyState.locked === null
+    ? null
+    : { locked: trustedSafetyState.locked, at: trustedSafetyState.lockedAt };
   const { locked: effectiveLocked, settled } = resolveCalibrationLock({
-    vehicleLocked,
+    vehicleLocked: trustedLockedAt,
     lastAction: lastActionLock,
     nowMs: Date.now(),
     lockTtlMs: LOCK_STATE_TTL_MS,
@@ -1680,7 +1755,7 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
       void bridge.logProximity(`unlock suppressed: in-car locked (${why}) rssi=${rssi}`);
     } else {
       logProximityTrigger(action, rssi);
-      void runProximityAction(action);
+      void runProximityAction(action, typeof rssi === 'number' ? rssi : null);
     }
   }
 }

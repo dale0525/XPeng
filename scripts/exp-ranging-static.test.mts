@@ -78,10 +78,10 @@ test('executeV2 入口第一行采集守卫且在 materials.take 之前', () => 
 });
 
 test('runProximityAction 入口含纵深采集守卫', () => {
-  const body = extractFunction(ble, 'async function runProximityAction(action: ProximityAction): Promise<void>');
+  const body = extractFunction(ble, 'async function runProximityAction(action: ProximityAction, triggerRssi: number | null = null): Promise<void>');
   assert.match(
     body,
-    /^async function runProximityAction\(action: ProximityAction\): Promise<void> \{\s*if \(rangingCollectorOnly\) return;/,
+    /^async function runProximityAction\(action: ProximityAction, triggerRssi: number \| null = null\): Promise<void> \{\s*if \(rangingCollectorOnly\) return;/,
     'runProximityAction 入口缺少采集纵深守卫',
   );
 });
