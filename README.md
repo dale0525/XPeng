@@ -212,3 +212,9 @@ pixi run -e rev python scripts/renew.py auto
    - 切勿将真实手机号、短信验证码、Access/Refresh Token、VIN、车牌号、设备 MAC 或签名密钥提交到 Git 仓库、Issue 或 Pull Request 中。
    - 本地调试生成的令牌与抓取文件（`work/`）以及正式签名文件（`apps/mobile/android/keystore/*.jks`、`signing.properties`）均已列入 [`.gitignore`](.gitignore)，请勿强制追踪。
 4. **合规与安全使用**：请勿对线上服务实施压测、批量枚举或未授权探测；涉及车辆解锁、召唤、远程启动等物理动作时，请务必确认车辆处于安全可控状态。使用本项目所产生的一切风险与后果均由使用者自行承担。
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
