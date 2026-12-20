@@ -300,8 +300,9 @@ test('ble.ts：全车型 cap 纯查表、unsupported 分支无扫描/连接、ex
     !/bridge\.|link\.|scan\(|connect\(|write\(|readLinkRssi|startProximityScan/.test(capBlock),
     `cap 块出现 BLE 动作调用：\n${capBlock}`,
   );
-  // 既有门禁零改动：unsupported 仍走 effectiveBleEnabled 早退。
-  assert.match(ble, /if \(!vehicle \|\| !effectiveBleEnabled\(vehicle\)\) \{\s*diagLog\('ble switched to non-ble-v2 or ble-disabled vehicle, bluetooth disabled'\);\s*\}/);
+  // 既有门禁：unsupported / 明确禁用 → 仍走 effectiveBleEnabled 早退并落“bluetooth disabled”。
+  // 1b 后该判定改由纯函数 decideBleSwitchForVehicle 表达（同一 effectiveBleEnabled 输入）。
+  assert.match(ble, /if \(decideBleSwitchForVehicle\(\{ hasVehicle: vehicle !== null, typeCode: code, bleEnabled: vehicle \? effectiveBleEnabled\(vehicle\) : false \}\) === 'disable'\) \{\s*diagLog\('ble switched to non-ble-v2 or ble-disabled vehicle, bluetooth disabled'\);\s*\}/);
   assert.match(ble, /async function autoPrepareV2\(vehicle: Vehicle\): Promise<void> \{\s*if \(!effectiveBleEnabled\(vehicle\)\) return;/);
 
   // executeV2 收尾捕获原生 BLE 环（try/catch 静默）。

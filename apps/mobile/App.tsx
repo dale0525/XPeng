@@ -1077,7 +1077,10 @@ function Shell() {
   // MQTT 建连/心跳/订阅用的是 createMqttAccount 返回的 username/password 与 uid，
   // 不依赖 accessToken。若把 accessToken 放进依赖，每次续期都会断开已在线 MQTT
   // 再重连一次；这里只在登录账号（uid）变化时重建订阅。
-  }, [session.kind === 'active' ? session.session.uid : null, loadVehicleAndConnect, applyRemoteStartEffect]);
+  // 依赖首项必须是「状态+uid」而非 active?uid:null：否则 loading→anonymous/relogin 时
+  // 首项恒为 null（null===null）不会重跑，loading 早退后永远不触发登出/失效清理，
+  // 已退回登录页但旧账号的扫描/保活服务泄漏（P0-2）。
+  }, [session.kind === 'active' ? `active:${session.session.uid}` : session.kind, loadVehicleAndConnect, applyRemoteStartEffect]);
 
   // 同一账号续期不重建 MQTT，但首次 myVehicles 失败时要在新 token 下补拉车辆，
   // 否则出地库后仍会永久停在“正在读取车辆信息…”。

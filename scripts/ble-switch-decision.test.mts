@@ -8,8 +8,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   decideBleSwitchForVehicle,
+  isBleSwitchNotReady,
   resolveBleKeyEnabled,
 } from '../packages/protocol/src/ble-v2-context.ts';
+
+test('isBleSwitchNotReady：仅“有车对象但车型空”为真（同步判定）', () => {
+  assert.equal(isBleSwitchNotReady({ hasVehicle: true, typeCode: '' }), true);
+  assert.equal(isBleSwitchNotReady({ hasVehicle: true, typeCode: '   ' }), true);
+  assert.equal(isBleSwitchNotReady({ hasVehicle: true, typeCode: 'DF' }), false);
+  assert.equal(isBleSwitchNotReady({ hasVehicle: false, typeCode: '' }), false, '无车走登出清理，不属未就绪帧');
+});
 
 test('瞬态空车型帧（有车对象但 typeCode 空/空白）→ 不关蓝牙（ignore-not-ready）', () => {
   // 2026-12-20 12:32:36 冷启动瞬态：vin 已知但 typeCode 还没就绪。

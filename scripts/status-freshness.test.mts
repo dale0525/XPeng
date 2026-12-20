@@ -52,3 +52,24 @@ test('st=19 只有带 instant 的回执才终结等待', () => {
   assert.equal(statusReplySettles({ ok: true, echo: null }), true);
   assert.equal(statusReplySettles({ ok: true, echo: undefined }), true);
 });
+
+test('源头层：查询在途期间非回执推送被丢弃，且不写 seenPushIds（不污染去重）', () => {
+  const seen = new Set<string>();
+  // 查询在途：非回执推送 = 查询前旧快照 → 丢弃，且不写 seen。
+  assert.equal(
+    acceptPush({ isReply: false, msgId: 'stale-1', now: 0, ignoreUntil: 0, seen, statusQueryInFlight: true }),
+    false,
+  );
+  assert.equal(seen.has('stale-1'), false, '被丢弃的旧快照不得写进去重集');
+  // 查询在途：回执仍永恒采纳（权威快照），并照写 seen。
+  assert.equal(
+    acceptPush({ isReply: true, msgId: 'reply-1', now: 0, ignoreUntil: 0, seen, statusQueryInFlight: true }),
+    true,
+  );
+  // 查询结束：同一 msg_id 的真快照不会再被当成重放。
+  assert.equal(
+    acceptPush({ isReply: false, msgId: 'stale-1', now: 10, ignoreUntil: 0, seen, statusQueryInFlight: false }),
+    true,
+    '查询前被丢弃的 msg_id 未写 seen，查询后同 id 真快照应可采纳',
+  );
+});

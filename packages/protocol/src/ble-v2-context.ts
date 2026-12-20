@@ -63,6 +63,16 @@ export function effectiveBleEnabled(vehicle: { vehicleTypeCode: string }): boole
  */
 export type BleVehicleSwitch = 'ignore-not-ready' | 'keep' | 'disable';
 
+/**
+ * 切车目标是否是「有车对象但车型代号还没就绪」的瞬态帧。
+ *
+ * 同步判定（不依赖存储、不 await）：供 `switchVehicle` 在递增代次前快速短路，
+ * 避免为未就绪帧多做一次存储 IO，也不破坏「同步递增代次抢占」的防并发契约。
+ */
+export function isBleSwitchNotReady(input: { hasVehicle: boolean; typeCode: string }): boolean {
+  return input.hasVehicle && input.typeCode.trim() === '';
+}
+
 export function decideBleSwitchForVehicle(input: {
   hasVehicle: boolean;
   typeCode: string;
@@ -70,7 +80,7 @@ export function decideBleSwitchForVehicle(input: {
   bleEnabled: boolean;
 }): BleVehicleSwitch {
   if (!input.hasVehicle) return 'disable';
-  if (input.typeCode.trim() === '') return 'ignore-not-ready';
+  if (isBleSwitchNotReady({ hasVehicle: true, typeCode: input.typeCode })) return 'ignore-not-ready';
   return input.bleEnabled ? 'keep' : 'disable';
 }
 

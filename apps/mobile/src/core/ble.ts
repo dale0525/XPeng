@@ -5,7 +5,7 @@ import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protoc
 import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
-import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag, resolveBleKeyEnabled, decideBleSwitchForVehicle } from '@xpeng/protocol/src/ble-v2-context';
+import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag, decideBleSwitchForVehicle, isBleSwitchNotReady } from '@xpeng/protocol/src/ble-v2-context';
 import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported, experimentalRangingVisible } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, shouldDispatchProximityAction, summarizeRangingRounds, reduceSafetyState, shouldPreferCloudLock, shouldRunCloudFallback, INITIAL_IN_CAR_LOCK_STATE, INITIAL_TRUSTED_SAFETY_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type TrustedSafetyState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
@@ -724,25 +724,23 @@ async function prepareV2(vin: string) {
  * `switchVehicle` → 装载配置 → `autoPrepareV2`。
  */
 async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
-  // 方案 1b：先判这次切车是不是「车型未就绪的瞬态帧」。冷启动/后台刷新会在车型代号
-  // 还没落地的瞬间送一帧空 typeCode（日志 cap typeCode= bleKeyVersion=-1 tier=unsupported），
-  // 若据此当作 unsupported 就会「关蓝牙→下一帧又开」抖动。这种帧不碰蓝牙。
+  // 方案 1b：车型未就绪的瞬态帧（冷启动/后台刷新先送一帧空 typeCode）不得据此关蓝牙。
+  // 同步判定：不在递增代次前 await 存储（保留「代次先行」的防并发契约）。
+  // 仅当当前没有其他活跃车、或就是同一辆车时才忽略；跨车切到空车型仍走下面的清理，
+  // 避免留下「旧车 holdTarget + 新车配置」的半残状态。
   const switchCode = vehicle?.vehicleTypeCode ?? '';
-  const switchFlag = await readBleKeyFlag(vehicle?.vin ?? null);
-  const switchDecision = decideBleSwitchForVehicle({
-    hasVehicle: vehicle !== null,
-    typeCode: switchCode,
-    bleEnabled: vehicle !== null && resolveBleKeyEnabled(switchCode, switchFlag),
-  });
-  if (switchDecision === 'ignore-not-ready') {
-    diagLog('ble switch ignored: vehicle typeCode not ready (transient), bluetooth kept');
-    return;
+  if (isBleSwitchNotReady({ hasVehicle: vehicle !== null, typeCode: switchCode })) {
+    const sameAsHeld = !holdTarget || holdTarget.vin === vehicle!.vin;
+    if (sameAsHeld) {
+      diagLog('ble switch ignored: vehicle typeCode not ready (transient), bluetooth kept');
+      return;
+    }
   }
   // 代次先行：切车期间旧车的异步回调（物料拉取、建链、认证）落地时必须能认出自己过期。
   vehicleGeneration += 1;
   currentVehicleTypeCode = vehicle?.vehicleTypeCode ?? null;
   // 总开关：切车即读回该车存储里的原始值（缺省/读失败=开），同步进协议层单一门。
-  setBleKeyEnabledFlag(switchFlag);
+  setBleKeyEnabledFlag(await readBleKeyFlag(vehicle?.vin ?? null));
   const rangingStored = vehicle
     ? parseExpEnabled(await native.storageGet(expRangingKey(vehicle.vin)).catch(() => null))
     : false;
@@ -826,7 +824,7 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
 
   // 新车「本车蓝牙数字钥匙」未生效（unsupported 车型或用户关闭）时保持完全停用：
   // 绝不把上一辆车的蓝牙留着去控新车（云端照旧可用）。
-  if (!vehicle || !effectiveBleEnabled(vehicle)) {
+  if (decideBleSwitchForVehicle({ hasVehicle: vehicle !== null, typeCode: code, bleEnabled: vehicle ? effectiveBleEnabled(vehicle) : false }) === 'disable') {
     diagLog('ble switched to non-ble-v2 or ble-disabled vehicle, bluetooth disabled');
   }
   // 多车独立记忆：新车若存有已开启的只测距采集开关且车型可见，切车后直接恢复采集。
@@ -1250,6 +1248,13 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   const accountGen = accountGeneration;
   /** 这条动作链是否已经不再属于当前这辆车（切车 / 切号 / 判距目标被改）。 */
   const stale = (): boolean => vehicleChainStale(vehicleGen, accountGen) || proximityVin !== vin;
+  // 归属/启用态检查：进入重试链（含云端兜底跨 >30s 后的回跳）前，动作必须仍属于
+  // 当前轮次/车辆且自动解闭锁仍开启；否则直接放弃，杜绝并发/乱序/关开关后强发。
+  if (stale() || proximityRun !== run || !proximityEnabled) {
+    if (proximityRun === run) proximityBusy = false;
+    void bridge.logProximity(`action=${action} abandoned before retry: stale/superseded/disabled`);
+    return;
+  }
   // 这两条早退必须自己复位忙锁：调用方 runProximityAction 已把 proximityBusy 置 true，
   // 直接 return 会让它永远停在 true，连接态 RSSI 全被丢弃，判距静默停摆
   // （2026-11-23 实测停了 9 小时）。重试链的上一环也会在 finally 里复位，
@@ -1323,14 +1328,17 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   if (shouldRunCloudFallback({ action, cloudAvailable: Boolean(cloudLock), cloudTriedThisRun: cloudLockTriedForRun === run }) && cloudLock) {
     // 云端兜底可能跨十几秒（补连 + 下发 + 等回执）。先确认仍属于本轮，再恢复忙锁：
     // TTL 可能已经过期，只更新时间戳而不恢复 proximityBusy 会让入口提前放行。
-    if (stale() || proximityRun !== run) return;
+    if (stale() || proximityRun !== run || !proximityEnabled) return;
     proximityBusy = true;
     proximityBusyAt = Date.now();
     try {
       // 把发起时那一辆车带进去：云端兜底会跨几秒的 await（补连 + 下发 + 回执），
       // 这期间用户切了车的话，注入方会拒发，不会把「锁 A 车」落到 B 车上。
       const ok = await cloudLock(vin);
-      if (stale()) return;
+      if (stale() || proximityRun !== run || !proximityEnabled) {
+        if (proximityRun === run) proximityBusy = false;
+        return;
+      }
       if (ok) {
         void bridge.logProximity('action=lock ok (cloud fallback)');
         void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
@@ -1472,25 +1480,39 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
   if (action === 'lock' && cloudLock && shouldPreferCloudLock({ action, rssi: triggerRssi })) {
     cloudLockTriedForRun = run;
     void bridge.logProximity(`action=lock very weak (rssi=${triggerRssi}) -> cloud first`);
+    // 云端可能跨 >PROXIMITY_BUSY_TTL_MS(30s)：进入前先续期忙锁，避免 TTL 过期把
+    // 本轮的忙锁复位、放行并发重复动作。
+    proximityBusy = true;
+    proximityBusyAt = Date.now();
+    let cloudOk = false;
     try {
-      const ok = await cloudLock(vin);
-      if (stale()) { if (proximityRun === run) proximityBusy = false; return; }
-      if (ok) {
-        void bridge.logProximity('action=lock ok (cloud first)');
-        void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
-        markActionLockSettling('lock');
-        operationError = undefined;
-        publishState();
-        if (proximityRun === run) proximityBusy = false;
-        return;
-      }
-      void bridge.logProximity('action=lock cloud first failed -> ble fallback');
+      cloudOk = await cloudLock(vin);
     } catch (error) {
       void bridge.logProximity(
         `action=lock cloud first error: ${error instanceof Error ? error.message : String(error)} -> ble fallback`,
       );
+      cloudOk = false;
     }
-    if (stale()) { if (proximityRun === run) proximityBusy = false; return; }
+    // 归属/启用态检查（成功分支与转 BLE 前都必过）：切车/切号/关开关或已起新一轮 →
+    // 放弃，不并发、不乱序、关开关后不再强发。归属自己时才释放忙锁。
+    if (stale() || proximityRun !== run || !proximityEnabled) {
+      if (proximityRun === run) proximityBusy = false;
+      void bridge.logProximity('action=lock cloud first abandoned: stale/superseded/disabled');
+      return;
+    }
+    if (cloudOk) {
+      void bridge.logProximity('action=lock ok (cloud first)');
+      void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
+      markActionLockSettling('lock');
+      operationError = undefined;
+      publishState();
+      if (proximityRun === run) proximityBusy = false;
+      return;
+    }
+    // 失败转 BLE 兜底：云端耗时可能已把忙锁 TTL 拖过期，转 BLE 前重新续上忙锁。
+    proximityBusy = true;
+    proximityBusyAt = Date.now();
+    void bridge.logProximity('action=lock cloud first failed -> ble fallback');
   }
   // 建连前必须停扫描：实测扫描在跑时 GATT 建连直接吃 `133`
   // (GATT_CONN_FAIL_ESTABLISH)，重试也落在同一窗口里失败。两者共用同一个控制器。
@@ -1533,6 +1555,9 @@ proximityEmitter.addListener('xpeng-ble-proximity-rssi', (value) => {
     void enterLinkMode();
     return;
   }
+  // 动作/重试在途：不喂样本（与连接态 feed 的 busy 守卫对齐）。否则旧快照
+  // lock=1/seat=1 会在 tracker 已翻「已锁」时被写进 trustedSafetyState，吞掉失败回滚。
+  if (proximityBusyActive()) return;
   feedProximity(event.rssi, event.hits);
 });
 

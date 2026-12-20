@@ -87,7 +87,7 @@ export const DEFAULT_PROXIMITY_CONFIG: ProximityConfig = {
   // 停留时间必须与窗口一起缩，否则单靠窗口只把 13 s 降到 10.5 s。
   enterMs: 1500,
   // 离开确认时长：2026-12-20 由 8 s 缩短到 5 s（owner 拍板的「附加 A」）。1.5 s 探针节拍下，
-  // 跌破 nearRssi 后约 4 个样本落差（3 帧 4.5 s）+ 首次弱样本的 0~1.5 s ≈ 6~7 s 触发锁车。
+  // 跌破 nearRssi 后需连续 5 个弱样本（4 个间隔 ≈ 6.0 s），加上首次弱样本的 0~1.5 s ≈ 6~7 s 触发锁车。
   // 仍保留 leaveSamples（3）与 SAMPLE_WINDOW 的多档防抖，单点毛刺不会误锁。
   leaveMs: 5000,
   // 连续 3 轮同向才算数：静态实测里 -82 与 -96 会交替出现，
@@ -853,7 +853,10 @@ export function isContradictoryStaleFrame(input: {
   if (input.incomingSeated !== true) return false;
   if (input.trustedSeated !== false) return false;
   const inCar = input.inCarRssi ?? IN_CAR_LOCKED_RSSI;
-  if (input.rssi === null || input.rssi >= inCar) return false;
+  // 仅当明确观测到「车内强度」信号时才放行（主驾真有人时手机在车内，信号不会弱）。
+  // rssi===null（断链/漏扫）不能当作“可能在车内”而放行：人快步走远断链正靠失联闭锁时，
+  // 旧快照会打断它；断链也不可能是车内信号。
+  if (input.rssi !== null && input.rssi >= inCar) return false;
   return true;
 }
 

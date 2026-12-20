@@ -112,11 +112,19 @@ function replay(opts: { leaveMs: number; useStaleGuard: boolean }): number | nul
   const tracker = new ProximityTracker(baseConfig(opts.leaveMs));
   let trusted: TrustedSafetyState = INITIAL_TRUSTED_SAFETY_STATE;
   let lockAt: number | null = null;
+  // 真实「车锁状态帧收到的时刻」= 最后一次 lock 值变更的时刻（对应生产中
+  // App 每次状态推送更新 vehicleLocked.at）。不要每轮都用 s.t，否则 lock TTL 永不超时。
+  let lockChangedAt = 0;
+  let prevRawLock: boolean | null | undefined = undefined;
   for (const s of SAMPLES) {
+    if (s.lock !== prevRawLock) {
+      lockChangedAt = s.t;
+      prevRawLock = s.lock;
+    }
     if (opts.useStaleGuard) {
       const reduced = reduceSafetyState(
         trusted,
-        { locked: s.lock, seated: s.seat },
+        { locked: s.lock, seated: s.seat, lockedAt: lockChangedAt },
         { trackerUnlocked: tracker.isUnlocked, rssi: s.rssi, now: s.t, inCarRssi: IN_CAR_LOCKED_RSSI },
       );
       trusted = reduced.state;
@@ -216,6 +224,51 @@ test('边界：人在车内（lock=1 且信号在车内强度）不判为陈旧�
     }),
     false,
   );
+});
+
+test('边界：断链/漏扫 rssi===null 不再放行旧快照（不打断失联闭锁）', () => {
+  // 人快步走远断链正靠 9s 失联兜底闭锁时，旧快照 lock=1/seat=1 不能因 rssi=null 被放行。
+  assert.equal(
+    isContradictoryStaleFrame({
+      incomingLocked: true,
+      incomingSeated: true,
+      trustedSeated: false,
+      trackerUnlocked: true,
+      rssi: null,
+    }),
+    true,
+    'rssi=null（断链）仍应是陈旧帧：断链不可能在车内，不能把 lock=1 吞成真值',
+  );
+  // 但真正观测到车内强信号时仍放行。
+  assert.equal(
+    isContradictoryStaleFrame({
+      incomingLocked: true, incomingSeated: true, trustedSeated: false, trackerUnlocked: true, rssi: -50,
+    }),
+    false,
+  );
+});
+
+test('边界：重回驾驶座后车内落锁（lock=1/seat=1、信号车内强度）不被过滤', () => {
+  // 人重新坐回主驾（先解开→已落座，受信 seated=true），车端随后落锁推来 lock=1/seat=1，
+  // 信号仍在车内强度。这是真实状态，不得视为陈旧帧。
+  assert.equal(
+    isContradictoryStaleFrame({
+      incomingLocked: true,
+      incomingSeated: true,
+      trustedSeated: true, // 已确实坐在主驾
+      trackerUnlocked: true,
+      rssi: -48,
+    }),
+    false,
+  );
+  const { state, stale } = reduceSafetyState(
+    { locked: false, lockedAt: 1_000, seated: true },
+    { locked: true, seated: true },
+    { trackerUnlocked: true, rssi: -48, now: 2_000 },
+  );
+  assert.equal(stale, false);
+  assert.equal(state.locked, true, '重回驾驶座后的真实车内落锁必须被采纳');
+  assert.equal(state.seated, true);
 });
 
 // ── 附加 B：极弱信号云端优先 + 不重复云端 ─────────────────────────────────

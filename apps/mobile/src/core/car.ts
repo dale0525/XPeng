@@ -470,6 +470,9 @@ class CarLink {
       // 而 Map 条目会一直留到进程退出。
       this.pending.delete(msgId);
       this.clearPendingTimer(msgId);
+      // 发布失败：本次查询根本没发出去，必须清掉 statusQueryAt，否则接下来 6s
+      // 的预查在途守卫会误丢所有真实主动推送。
+      this.runtime.statusQueryAt = null;
       xpLog(
         'mqtt',
         `readStatus publish failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -547,7 +550,8 @@ class CarLink {
       now: Date.now(),
       ignoreUntil: this.runtime.ignorePushesUntil,
       seen: this.runtime.seenPushIds,
-    }) && !statusQueryInFlight;
+      statusQueryInFlight,
+    });
 
     if (content?.instant && accepted) {
       // 首读状态经常是「推送先到、回执后到」，此时配对不到 msg_id，量不到往返。

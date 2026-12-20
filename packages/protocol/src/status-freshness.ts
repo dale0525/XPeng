@@ -30,9 +30,16 @@ export function acceptPush(args: {
   now: number;
   ignoreUntil: number;
   seen: Set<string>;
+  /**
+   * 主动 st=19 查询在途时，非回执推送很可能是「查询前旧快照」，应整体丢弃。
+   * 必须短路在写 `seen` **之前**返回 false：否则这些被拦截的 msg_id 会提前
+   * 进去重集，回执后同一 msg_id 的真快照反而被当成重放而丢掉。
+   */
+  statusQueryInFlight?: boolean;
 }): boolean {
-  const { isReply, msgId, now, ignoreUntil, seen } = args;
+  const { isReply, msgId, now, ignoreUntil, seen, statusQueryInFlight } = args;
   if (isReply) return true;
+  if (statusQueryInFlight) return false;
   if (now < ignoreUntil) return false;
   if (msgId && seen.has(msgId)) return false;
   if (msgId) {
