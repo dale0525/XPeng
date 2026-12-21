@@ -115,7 +115,7 @@ import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
 import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
-import { setCommandRunnerDebugSeams } from './src/ui/command-runner';
+import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
 import {
@@ -637,10 +637,15 @@ function Shell() {
     return () => clearTimeout(timer);
   }, [debugUpdate]);
 
-  // 远程启动反馈 3 秒自动清除；新反馈替换旧反馈时重置计时。
+  // 远程启动反馈自动清除：与车控反馈同一套时长口径（失败/拒收 8 秒、其余 3 秒），
+  // 长短与车控条一致，用户不需要为两种提示学两套节奏。
+  //
+  // 误清守卫用 effect 依赖：`remoteFeedback` 变化即清掉旧定时器，旧计时器不可能清到
+  // 新提示（等价于车控 store 里的反馈 ID 比对）。
   useEffect(() => {
     if (!remoteFeedback) return undefined;
-    const timer = setTimeout(() => setRemoteFeedback(null), 3000);
+    const holdMs = feedbackHoldMs(remoteFeedback.kind);
+    const timer = setTimeout(() => setRemoteFeedback(null), holdMs);
     return () => clearTimeout(timer);
   }, [remoteFeedback]);
 
@@ -1896,6 +1901,7 @@ function Shell() {
             remoteStartReason={remoteStartReason}
             onRemoteStartPress={onRemoteStartPress}
             remoteFeedback={remoteFeedback}
+            onDismissRemoteFeedback={() => setRemoteFeedback(null)}
           />
         ) : tab === 'status' ? (
           <StatusScreen

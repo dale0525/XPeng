@@ -51,7 +51,42 @@ export type CommandOutcome = 'idle' | 'pending' | 'success' | 'failed' | 'unconf
 export interface CommandFeedback {
   kind: 'success' | 'failed' | 'unconfirmed';
   text: string;
+  /**
+   * 单调递增的反馈 ID。定时清除前必须比对它：否则一条 3 秒的旧成功提示的计时器
+   * 会把紧接而来的失败提示一并清掉（反之亦然）。
+   */
+  id: number;
+  /** 这条反馈对应的指令 ID（失败态键帽要在提示条被关掉时一起提前复位）；无指令语义时不传。 */
+  commandId?: string;
 }
+
+// ---- 反馈时长 / ID 守卫（纯逻辑块，Node 单测直接从源码抽出执行）-----------
+// 本节不得引用任何模块级运行时状态（store / 定时器 / React），否则抽块就执行不了。
+
+/** 成功 / 普通提示自动消失时长（ms）。 */
+const FEEDBACK_HOLD_MS = 3000;
+/** 失败 / 拒收提示自动消失时长（ms）：要读完服务端中文拒因，比普通提示停得久。 */
+const FEEDBACK_FAILED_HOLD_MS = 8000;
+/** 失败态键帽自动恢复常态的时长（ms）；手动关闭对应提示条 / 再次点击 / 成功会提前清。 */
+const FAILED_KEYCAP_HOLD_MS = 8000;
+/** 成功 / 未确认态键帽恢复常态的时长（ms），沿用旧行为。 */
+const KEYCAP_IDLE_HOLD_MS = 3000;
+
+/** 反馈条停留时长：失败/拒收 8 秒（要读完拒因），其余（含 idle 占位）3 秒。 */
+export function feedbackHoldMs(kind: CommandFeedback['kind'] | 'idle'): number {
+  return kind === 'failed' ? FEEDBACK_FAILED_HOLD_MS : FEEDBACK_HOLD_MS;
+}
+
+/** 键帽视觉态停留时长：失败 8 秒（与失败提示同寿命），其余沿用 3 秒。 */
+export function keycapHoldMs(outcome: CommandOutcome): number {
+  return outcome === 'failed' ? FAILED_KEYCAP_HOLD_MS : KEYCAP_IDLE_HOLD_MS;
+}
+
+/** 计时回调守卫：`current` 仍是发起计时的那条反馈才允许清除。 */
+export function isCurrentFeedback(current: { id: number } | null, id: number): boolean {
+  return current !== null && current.id === id;
+}
+// ---- 反馈纯逻辑块结束 ----------------------------------------------------------
 
 /** 防闪回规格：一条指令如何判定「真的生效」。 */
 export interface PendingSpec {
@@ -284,7 +319,10 @@ interface RunnerStore {
   pending: PendingState;
   snapshot: CommandRunnerSnapshot;
   listeners: Set<() => void>;
-  clearTimer: ReturnType<typeof setTimeout> | null;
+  /** 反馈条的自动消失计时器（一次只有一条反馈，所以只需一个）。 */
+  feedbackTimer: ReturnType<typeof setTimeout> | null;
+  /** 每条指令键帽视觉态的回收计时器（失败 8 s / 其它 3 s），按 commandId 分开计时。 */
+  stateTimers: Map<string, ReturnType<typeof setTimeout>>;
   tickTimer: ReturnType<typeof setTimeout> | null;
   delayedTimers: Array<ReturnType<typeof setTimeout>>;
   debugTimers: Array<ReturnType<typeof setTimeout>>;
@@ -296,6 +334,8 @@ interface RunnerStore {
 const stores = new Map<string, RunnerStore>();
 /** 最近一次有组件挂载的 vin：切车（vin 变化）时用它找回旧车 store 做 reset。 */
 let activeVin: string | null = null;
+/** 进程级单调递增的反馈序号（不按 vin 分，报告/日志只需唯一性）。 */
+let feedbackSeq = 0;
 
 function emit(store: RunnerStore): void {
   store.snapshot = { states: store.states, feedback: store.feedback, pending: store.pending };
@@ -307,10 +347,12 @@ function clearStoreTimers(store: RunnerStore): void {
   store.delayedTimers = [];
   for (const timer of store.debugTimers) clearTimeout(timer);
   store.debugTimers = [];
-  if (store.clearTimer) {
-    clearTimeout(store.clearTimer);
-    store.clearTimer = null;
+  if (store.feedbackTimer) {
+    clearTimeout(store.feedbackTimer);
+    store.feedbackTimer = null;
   }
+  for (const timer of store.stateTimers.values()) clearTimeout(timer);
+  store.stateTimers.clear();
   if (store.tickTimer) {
     clearTimeout(store.tickTimer);
     store.tickTimer = null;
@@ -327,35 +369,110 @@ function resetStore(store: RunnerStore): void {
   emit(store);
 }
 
+/** 取消某条指令的键帽回收计时（再次点击 / 新结果落地时调）。 */
+function cancelStateTimer(store: RunnerStore, id: string): void {
+  const timer = store.stateTimers.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  store.stateTimers.delete(id);
+}
+
+/**
+ * 给指令键帽安排自动恢复常态：失败 8 秒、成功/未确认 3 秒。
+ *
+ * 计时器按 commandId 各存一份，不再用「最后一条指令的单一计时器」：后者在两条指令
+ * 相隔不到 3 秒时会把前一条的 failed 状态永久留在键帽上。
+ */
+function scheduleStateIdle(store: RunnerStore, id: string, outcome: CommandOutcome): void {
+  cancelStateTimer(store, id);
+  const holdMs = keycapHoldMs(outcome);
+  const timer = setTimeout(() => {
+    store.stateTimers.delete(id);
+    // 期间已被新结果覆盖（例如又点了一次）就不动它，交给新的计时器。
+    if (store.states[id] !== outcome) return;
+    store.states = { ...store.states, [id]: 'idle' };
+    emit(store);
+  }, holdMs);
+  store.stateTimers.set(id, timer);
+}
+
 function setStoreState(store: RunnerStore, id: string, outcome: CommandOutcome): void {
   store.states = { ...store.states, [id]: outcome };
+  // pending 由 pending reducer 自己结算；idle 不需要再回收。
+  if (outcome === 'pending' || outcome === 'idle') cancelStateTimer(store, id);
+  else scheduleStateIdle(store, id, outcome);
   emit(store);
 }
 
-function setStoreFeedback(store: RunnerStore, feedback: CommandFeedback | null): void {
-  store.feedback = feedback;
-  emit(store);
-}
-
-/** 3 秒把某条指令的视觉态收回 idle 并清反馈（沿用旧行为）。 */
-function scheduleIdleClear(store: RunnerStore, id: string): void {
-  if (store.clearTimer) clearTimeout(store.clearTimer);
-  store.clearTimer = setTimeout(() => {
-    store.states = { ...store.states, [id]: 'idle' };
+/**
+ * 落一条反馈并安排自动消失。
+ *
+ * 失败/拒收停 8 秒、其余停 3 秒。计时回调**必须**比对 `id`：期间来了新反馈时旧计时器
+ * 仍会跑，不比对就会把新提示误清。
+ */
+function setStoreFeedback(
+  store: RunnerStore,
+  feedback: Omit<CommandFeedback, 'id'> | null,
+): void {
+  if (store.feedbackTimer) {
+    clearTimeout(store.feedbackTimer);
+    store.feedbackTimer = null;
+  }
+  if (!feedback) {
     store.feedback = null;
     emit(store);
-  }, 3000);
+    return;
+  }
+  feedbackSeq += 1;
+  const entry: CommandFeedback = { ...feedback, id: feedbackSeq };
+  store.feedback = entry;
+  emit(store);
+  const holdMs = feedbackHoldMs(entry.kind);
+  store.feedbackTimer = setTimeout(() => {
+    store.feedbackTimer = null;
+    // 硬要求：只清「还是这条」的提示——期间可能已来了新反馈。
+    if (!isCurrentFeedback(store.feedback, entry.id)) return;
+    dismissStoreFeedback(store, entry.id);
+  }, holdMs);
 }
 
-/** 把 reducer 产出的迁移落到 UI（状态 + 反馈 + 3 秒回收），并补 clouddiff 日志。 */
+/**
+ * 关掉一条反馈（手动点掉或计时到点）。`id` 不传表示「关当前这条」。
+ *
+ * 手动关掉失败提示条时，它对应的键帽失败态必须立刻一起回常态——否则用户点了
+ * 「关闭」，键帽还红着 8 秒，两个载体自相矛盾。
+ */
+function dismissStoreFeedback(store: RunnerStore, id?: number): void {
+  const current = store.feedback;
+  if (!current) return;
+  if (id !== undefined && current.id !== id) return;
+  if (store.feedbackTimer) {
+    clearTimeout(store.feedbackTimer);
+    store.feedbackTimer = null;
+  }
+  store.feedback = null;
+  if (current.kind === 'failed' && current.commandId && store.states[current.commandId] === 'failed') {
+    cancelStateTimer(store, current.commandId);
+    store.states = { ...store.states, [current.commandId]: 'idle' };
+  }
+  emit(store);
+}
+
+/** 把 reducer 产出的迁移落到 UI（状态 + 反馈 + 按态回收），并补 clouddiff 日志。 */
 function applyTransitions(store: RunnerStore, transitions: PendingTransition[]): void {
   if (!transitions.length) return;
+  let last: Omit<CommandFeedback, 'id'> | null = null;
   for (const t of transitions) {
     const outcome: CommandOutcome =
       t.outcome === 'confirmed' ? 'success' : t.outcome === 'failed' ? 'failed' : 'unconfirmed';
     store.states = { ...store.states, [t.commandId]: outcome };
+    scheduleStateIdle(store, t.commandId, outcome);
     const label = DEFS[t.commandId]?.label;
-    store.feedback = { kind: outcome, text: label ? `${label} · ${t.text}` : t.text };
+    last = {
+      kind: outcome,
+      text: label ? `${label} · ${t.text}` : t.text,
+      commandId: t.commandId,
+    };
     // P0-1：回读档位与期望不一致（例如期望 2 档、车端实际 3 档）时记 clouddiff，
     // 便于社区按字段纠偏（Spec §1.3 第 4 条 / Key Scenario 4）。
     if (t.diff) {
@@ -369,15 +486,8 @@ function applyTransitions(store: RunnerStore, transitions: PendingTransition[]):
       });
     }
   }
-  emit(store);
-  if (store.clearTimer) clearTimeout(store.clearTimer);
-  store.clearTimer = setTimeout(() => {
-    const next = { ...store.states };
-    for (const t of transitions) if (next[t.commandId] !== 'idle') next[t.commandId] = 'idle';
-    store.states = next;
-    store.feedback = null;
-    emit(store);
-  }, 3000);
+  if (last) setStoreFeedback(store, last);
+  else emit(store);
 }
 
 /** 到最近一个 pendingUntil 时派发 tick，逐条结算超时。 */
@@ -516,7 +626,8 @@ function createStore(vin: string): RunnerStore {
     pending,
     snapshot: { states: {}, feedback: null, pending },
     listeners: new Set(),
-    clearTimer: null,
+    feedbackTimer: null,
+    stateTimers: new Map(),
     tickTimer: null,
     delayedTimers: [],
     debugTimers: [],
@@ -622,13 +733,15 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
     if (!spec) {
       if (sim.receipt === 'reject') {
         setStoreState(store, def.id, 'failed');
-        setStoreFeedback(store, { kind: 'failed', text: `${def.label} · 指令被车辆拒绝（调试模拟）` });
-        scheduleIdleClear(store, def.id);
+        setStoreFeedback(store, {
+          kind: 'failed',
+          text: `${def.label} · 指令被车辆拒绝（调试模拟）`,
+          commandId: def.id,
+        });
         return 'failed';
       }
       setStoreState(store, def.id, 'success');
       setStoreFeedback(store, { kind: 'success', text: `${def.label} · 已下发（调试模拟）` });
-      scheduleIdleClear(store, def.id);
       return 'success';
     }
 
@@ -680,9 +793,8 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
     const text = !effectiveBleEnabled(vehicle)
       ? '蓝牙钥匙已关闭，该指令需开启蓝牙钥匙后靠近车辆操作'
       : '蓝牙未连接，该指令需要靠近车辆操作';
-    setStoreFeedback(store, { kind: 'failed', text });
+    setStoreFeedback(store, { kind: 'failed', text, commandId: def.id });
     setStoreState(store, def.id, 'failed');
-    scheduleIdleClear(store, def.id);
     return 'failed';
   }
 
@@ -722,8 +834,8 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
         : result.unconfirmed
           ? `${def.label} · 已下发但未确认`
           : `${def.label} · ${result.error ?? '下发失败'}`,
+      commandId: def.id,
     });
-    scheduleIdleClear(store, def.id);
 
     carLink.readStatus().catch(() => {});
     const timer = setTimeout(() => {
@@ -776,9 +888,16 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
 
 /**
  * 调温：把「算下一档 + 下发 + 3 秒反馈」收敛到一处，车控页与空调 Sheet 共用，
- * 避免两边各写一套超时与乐观值逻辑后漂移。返回实际下发的目标温度。
+ * 避免两边各写一套超时与乐观值逻辑后漂移。
+ *
+ * 成功时返回实际下发的目标温度；**失败返回 null**：调用方据此清掉乐观值，改回
+ * 展示远端真实温度——否则未生效的目标温度会一直留在控件上。
  */
-async function changeTempCommand(store: RunnerStore, base: number, delta: number): Promise<number> {
+async function changeTempCommand(
+  store: RunnerStore,
+  base: number,
+  delta: number,
+): Promise<number | null> {
   const next = Math.min(TEMP_MAX, Math.max(TEMP_MIN, Math.round(base) + delta));
   const def = temperatureCommand(next);
   const startedAt = Date.now();
@@ -790,17 +909,19 @@ async function changeTempCommand(store: RunnerStore, base: number, delta: number
     setStoreFeedback(store, {
       kind: result.ok ? 'success' : 'failed',
       text: result.ok ? `目标温度 ${next}°C · 已下发` : `目标温度 ${next}°C · ${result.error ?? '下发失败'}`,
+      commandId: def.id,
     });
     carLink.readStatus().catch(() => {});
+    return result.ok ? next : null;
   } catch (error) {
     setStoreState(store, def.id, 'failed');
     setStoreFeedback(store, {
       kind: 'failed',
       text: error instanceof Error ? error.message : '温度下发失败',
+      commandId: def.id,
     });
+    return null;
   }
-  scheduleIdleClear(store, def.id);
-  return next;
 }
 
 export function useCommandRunner(vehicle: Vehicle) {
@@ -832,7 +953,7 @@ export function useCommandRunner(vehicle: Vehicle) {
   );
 
   const changeTemp = useCallback(
-    (base: number, delta: number): Promise<number> => changeTempCommand(store, base, delta),
+    (base: number, delta: number): Promise<number | null> => changeTempCommand(store, base, delta),
     [store],
   );
 
@@ -858,9 +979,27 @@ export function useCommandRunner(vehicle: Vehicle) {
   );
 
   const setFeedback = useCallback(
-    (feedback: CommandFeedback | null): void => setStoreFeedback(store, feedback),
+    (feedback: Omit<CommandFeedback, 'id'> | null): void => setStoreFeedback(store, feedback),
     [store],
   );
 
-  return { run, runId, changeTemp, stateOf, feedback: snapshot.feedback, setFeedback, pendingField };
+  /**
+   * 手动关掉反馈条（点/轻点底栏提示，或远程启动条自己的关闭按钮）。
+   * 传 id 时只关「还是这条」的那一条，避免关闭动作误杀刚来的新提示。
+   */
+  const dismissFeedback = useCallback(
+    (id?: number): void => dismissStoreFeedback(store, id),
+    [store],
+  );
+
+  return {
+    run,
+    runId,
+    changeTemp,
+    stateOf,
+    feedback: snapshot.feedback,
+    setFeedback,
+    dismissFeedback,
+    pendingField,
+  };
 }

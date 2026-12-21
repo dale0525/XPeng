@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { VehicleStatus } from '../packages/protocol/src/vehicles.ts';
 import {
+  batteryReadout,
   bluetoothStatusView,
   buildChargeGaugeLayout,
   chargeLabelBounds,
@@ -18,6 +19,7 @@ import {
   CHARGE_LABEL_EDGE_PCT,
   CHARGE_LABEL_SLOT_WIDTH,
   CHARGE_TICK_COUNT,
+  SOC_TICK_COUNT,
   type ChargeGaugeLabel,
 } from '../apps/mobile/src/ui/vehicle-summary.ts';
 import { DARK_COLORS, LIGHT_COLORS } from '../apps/mobile/src/core/colors.ts';
@@ -451,4 +453,50 @@ test('gauge ticks stay visible on both the filled and the empty part in both the
       chargeTickColor(palette, layout.ticks[1], 0),
     );
   }
+});
+
+
+// ── 电量读数：无数据时不得伪造事实 ──
+
+test('batteryReadout：无 charge 数据输出 SOC —（无 %、无「未充电」、不画格）', () => {
+  for (const charge of [undefined, null, {}, { battery_soc: undefined }]) {
+    const readout = batteryReadout(charge as never);
+    assert.equal(readout.known, false);
+    assert.equal(readout.socText, '—');
+    assert.equal(readout.chargeText, null);
+    assert.equal(readout.socLine, 'SOC —');
+    assert.equal(readout.filledTicks, 0);
+    assert.ok(!readout.socLine.includes('%'), `无数据文案不得带百分号：${readout.socLine}`);
+    assert.ok(!readout.socLine.includes('未充电'), `无数据文案不得断言未充电：${readout.socLine}`);
+  }
+});
+
+test('batteryReadout：真实 0% 是「有读数」，与无数据可区分', () => {
+  const readout = batteryReadout({ battery_soc: 0, time_to_complete_charge_min: 0 });
+  assert.equal(readout.known, true);
+  assert.equal(readout.socText, '0%');
+  assert.equal(readout.filledTicks, 0);
+  assert.equal(readout.socLine, 'SOC 0% · 未充电');
+});
+
+test('batteryReadout：有电量但没读到充电时长时不断言「未充电」', () => {
+  const readout = batteryReadout({ battery_soc: 68 });
+  assert.equal(readout.known, true);
+  assert.equal(readout.chargeText, null);
+  assert.equal(readout.socLine, 'SOC 68%');
+});
+
+test('batteryReadout：充电中按剩余分钟展示，格数按 40 格换算', () => {
+  const readout = batteryReadout({ battery_soc: 68, time_to_complete_charge_min: 42 });
+  assert.equal(readout.charging, true);
+  assert.equal(readout.chargeText, '充电中 · 约 42 分钟充满');
+  assert.equal(readout.socLine, 'SOC 68% · 充电中 · 约 42 分钟充满');
+  assert.equal(readout.filledTicks, Math.round((68 / 100) * SOC_TICK_COUNT));
+});
+
+test('batteryReadout：脏值（NaN/字符串）当无数据处理，不画格', () => {
+  const readout = batteryReadout({ battery_soc: Number.NaN as never });
+  assert.equal(readout.known, false);
+  assert.equal(readout.filledTicks, 0);
+  assert.equal(readout.socLine, 'SOC —');
 });

@@ -55,6 +55,56 @@ export function windowPercent(status: VehicleStatus | null): string {
   return String(Math.round(values.reduce((sum, v) => sum + v, 0) / values.length));
 }
 
+/** 车控页电量条格数（与旧版 40 格一致）。 */
+export const SOC_TICK_COUNT = 40;
+
+export interface BatteryReadout {
+  /** 是否真的有电量读数（`soc === 0` 也算有；只有缺失/null/NaN 才算无）。 */
+  known: boolean;
+  /** `'68%'` / `'—'`。 */
+  socText: string;
+  /** 是否在充电（充电时长为正数）。 */
+  charging: boolean;
+  /** `'充电中 · 约 N 分钟充满'` / `'未充电'` / `null`（无充电时长时不说未充电）。 */
+  chargeText: string | null;
+  /** 电量行完整文案：`'SOC 68% · 未充电'` / `'SOC —'`。 */
+  socLine: string;
+  /** 已亮格数；无读数恒为 0，调用方要另搞置灰以区分真实 0%。 */
+  filledTicks: number;
+}
+
+/**
+ * 车控页电量读数摘要（纯函数，UI 与单测共用）。
+ *
+ * 重点是不伪造事实：
+ * - 无电量 → `SOC —`（不带 `%`，也不带「未充电」）；
+ * - 有电量但没读到充电时长 → 只输出 `SOC <n>%`，不断言「未充电」；
+ * - 真实 0% → `known === true`、`SOC 0%`，与无读数可区分。
+ */
+export function batteryReadout(
+  charge?: {
+    battery_soc?: Numeric;
+    time_to_complete_charge_min?: Numeric;
+  } | null,
+): BatteryReadout {
+  const soc = finiteOrNull(charge?.battery_soc);
+  const known = soc !== null;
+  const socText = known ? `${soc}%` : DASH;
+  const chargeMin = finiteOrNull(charge?.time_to_complete_charge_min);
+  const charging = chargeMin !== null && chargeMin > 0;
+  const chargeText =
+    chargeMin === null ? null : charging ? `充电中 · 约 ${chargeMin} 分钟充满` : '未充电';
+  const socLine = !known
+    ? `SOC ${DASH}`
+    : chargeText
+      ? `SOC ${socText} · ${chargeText}`
+      : `SOC ${socText}`;
+  const filledTicks = known
+    ? Math.round((Math.max(0, Math.min(100, soc)) / 100) * SOC_TICK_COUNT)
+    : 0;
+  return { known, socText, charging, chargeText, socLine, filledTicks };
+}
+
 /**
  * 充电上限刻度：缺失时 `socPct` / `limitPct` 为 null，调用方不得渲染填充或
  * 橙色上限标线（旧版只判 undefined，`null` / `NaN` 会被夹成 0 假画一条 0% 橙线）。

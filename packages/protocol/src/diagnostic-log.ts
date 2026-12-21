@@ -117,6 +117,7 @@ export interface DiagnosticRedactor {
 const TOPIC_STRUCTURE = new Set([
   'Xmart',
   'Xp',
+  'Mona',
   'Msg',
   'Send',
   'Push',
@@ -127,6 +128,26 @@ const TOPIC_STRUCTURE = new Set([
   '+',
   '$',
 ]);
+
+/**
+ * 主题的**通道类别前缀**：只保留开头连续的结构性段名（如 `Xmart/Msg/User/...`、
+ * `Xp/Msg/Push/...`、`Mona/Msg/...`），其余段（uid / deviceId / vin）整体丢弃。
+ *
+ * 体检报告与 `mqttlink` 行都用它：报告要回答「状态从哪个通道进来」，但绝不能因此
+ * 把 uid / deviceId 写进快照。传入已过 `redactor.topic()` 的主题同样成立（hash 段
+ * 不在结构表里，直接截断）。
+ */
+export function topicChannelPrefix(topic: string): string {
+  if (typeof topic !== 'string') return '-';
+  const segments = topic.split('/').filter((segment) => segment !== '');
+  const kept: string[] = [];
+  for (const segment of segments) {
+    if (!TOPIC_STRUCTURE.has(segment)) break;
+    kept.push(segment);
+  }
+  if (kept.length === 0) return '-';
+  return kept.length === segments.length ? kept.join('/') : `${kept.join('/')}/...`;
+}
 
 /**
  * 兜底擦除的敏感键名（`password` 一条覆盖 MQTT 密码与所有 `*Password` 字段）。

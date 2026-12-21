@@ -13,7 +13,7 @@ import {
 } from '@xpeng/protocol/src/mqtt';
 import { COMMANDS, READ_STATUS, type CommandDef } from '@xpeng/protocol/src/commands';
 import type { MqttAccount, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { acceptPush, IPUSH_WINDOW_MS, statusReplySettles } from '@xpeng/protocol/src/status-freshness';
+import { acceptPushVerdict, IPUSH_WINDOW_MS, statusReplySettles } from '@xpeng/protocol/src/status-freshness';
 import {
   decideNetworkChangeAction,
   NETWORK_SWITCH_DEBOUNCE_MS,
@@ -29,10 +29,45 @@ import {
 } from '@xpeng/protocol/src/vehicle-runtime';
 import { sessionStore } from './session';
 import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
-import { downlinkLogLine, downlinkReasonText } from '@xpeng/protocol/src/diagnostic-log';
+import { downlinkLogLine, downlinkReasonText, topicChannelPrefix } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor } from './diag';
 
 const CONNECTION_ID = 'car';
+/** `mqttlink` 行里的通道前缀清单上限（再多也读不过来，且会撑长日志行）。 */
+const MQTT_LINK_MAX_NAMES = 6;
+/** `statusdrop` 行里的顶层键名上限：够看出「这帧到底带了什么」，又不至于刷屏。 */
+const STATUS_DROP_MAX_KEYS = 5;
+
+/** 诊断行里的单个 token：只允许安全字符，避免脏键名把行拼坏。 */
+function safeToken(value: unknown, max = 24): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value !== 'string') return '-';
+  const text = value.trim();
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(text) ? text.slice(0, max) : '-';
+}
+
+/** 下行 state 的顶层键名摘要（**只出键名，不出取值**；最多 5 个）。 */
+function topLevelKeyNames(content: unknown): string {
+  if (!content || typeof content !== 'object' || Array.isArray(content)) return '-';
+  const keys: string[] = [];
+  for (const key of Object.keys(content as Record<string, unknown>)) {
+    if (!/^[A-Za-z0-9_.-]{1,24}$/.test(key)) continue;
+    keys.push(key);
+    if (keys.length >= STATUS_DROP_MAX_KEYS) break;
+  }
+  return keys.length > 0 ? keys.join(',') : '-';
+}
+
+/**
+ * `mqttlink` 行里的 SUBACK 摘要：只有数量与返回码数字，没有任何主题原文。
+ *
+ * MQTT 3.1.1 的 SUBACK 返回码：`0/1/2` = 授予对应 QoS、`128` = broker 拒绝订阅。
+ * 只回传数字，是为了在日志里能直接区分「订阅被拒（128）」与「根本没收到 SUBACK」。
+ */
+function subackSummary(codes: readonly number[]): string {
+  if (codes.length === 0) return 'none';
+  return `count=${codes.length} codes=${codes.join(',')}`;
+}
 
 export type LinkState = 'idle' | 'connecting' | 'online' | 'offline';
 
@@ -267,7 +302,7 @@ class CarLink {
         }),
       );
 
-      const rc = await native.mqttConnect(
+      const conn = await native.mqttConnect(
         CONNECTION_ID,
         host,
         Number(portText || 8883),
@@ -284,6 +319,21 @@ class CarLink {
         // `clients.remove(id)?.disconnect()` 清掉旧 client）。
         return;
       }
+      const rc = conn?.rc ?? -1;
+      const subCodes = Array.isArray(conn?.sub) ? conn.sub : [];
+      // 体检报告里的 `mqttlink`：连接返回码 + 订阅了几条 + 每条通道的类别前缀 +
+      // SUBACK 摘要。订阅被 broker 拒（codes 里出现 128）时以前是完全静默的——
+      // 这里只回传数字与脱敏前缀，不动连接/发布/QoS 任何行为。
+      diagLog(
+        `mqttlink rc=${rc} topics=${Object.keys(topics).length}` +
+          ` names=${
+            Object.values(topics)
+              .map((topic) => topicChannelPrefix(redactor.topic(topic)))
+              .slice(0, MQTT_LINK_MAX_NAMES)
+              .join(',')
+          }` +
+          ` sub=${subackSummary(subCodes)}`,
+      );
       if (rc !== 0) {
         xpLog('mqtt', `connect refused rc=${rc}`, 'w');
         this.setState('offline', `broker 拒绝连接（返回码 ${rc}）`);
@@ -432,6 +482,7 @@ class CarLink {
       READ_STATUS.serviceType,
       READ_STATUS.msgContent,
     );
+    const t0 = Date.now();
     const got = new Promise<VehicleStatus | null>((resolve) => {
       this.pending.set(msgId, (r) => {
         // 切车后旧请求的回执一律作废：它读的是上一辆车。
@@ -456,11 +507,13 @@ class CarLink {
       this.pendingTimers.set(msgId, nativeTimeoutScheduler.schedule(timeoutMs, () => {
         if (this.pending.delete(msgId)) {
           this.pendingTimers.delete(msgId);
+          // 查询超时是「状态没到」最常见的一种：体检报告要能把它与「帧到了但没 instant」
+          // 区分开，所以单独落一条 drop 行（只有耗时，没有报文）。
+          diagLog(`statusdrop reason=timeout elapsedMs=${Date.now() - t0}`);
           resolve(null);
         }
       }));
     });
-    const t0 = Date.now();
     this.runtime.statusQueryAt = t0;
     try {
       await native.mqttPublish(CONNECTION_ID, uplinkTopic(this.runtime.uid), payload);
@@ -473,6 +526,8 @@ class CarLink {
       // 发布失败：本次查询根本没发出去，必须清掉 statusQueryAt，否则接下来 6s
       // 的预查在途守卫会误丢所有真实主动推送。
       this.runtime.statusQueryAt = null;
+      // 发不出去也是「状态没到」的一种（与超时分开记，避免把网络/连接问题误读成车端不回）。
+      diagLog(`statusdrop reason=publish-failed elapsedMs=${Date.now() - t0}`);
       xpLog(
         'mqtt',
         `readStatus publish failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -544,7 +599,7 @@ class CarLink {
     // 完整回执。回执让界面变新，那条迟到的快照随后又把它盖回旧值——实测表现为
     // 「结束充电后先显示未充电，约 1 秒后又变回充电中」。下行报文没有时间戳，
     // 无法比较新旧，只能在回执到达后的短窗口里忽略非回执推送。
-    const accepted = acceptPush({
+    const verdict = acceptPushVerdict({
       isReply: resolve !== undefined,
       msgId: msg.msg_id,
       now: Date.now(),
@@ -552,6 +607,7 @@ class CarLink {
       seen: this.runtime.seenPushIds,
       statusQueryInFlight,
     });
+    const accepted = verdict.accepted;
 
     if (content?.instant && accepted) {
       // 首读状态经常是「推送先到、回执后到」，此时配对不到 msg_id，量不到往返。
@@ -562,7 +618,22 @@ class CarLink {
       }
       const status = mergeStatus(this.runtime.lastStatus, content as VehicleStatus);
       this.runtime.lastStatus = status;
+      // 状态链路事实：到过没有、到了几帧、最后一帧什么时候到的（体检报告直接取用）。
+      this.runtime.statusAt = Date.now();
+      this.runtime.statusFrames += 1;
+      diagLog(`statusadopt frames=${this.runtime.statusFrames}`);
       for (const fn of this.statusListeners) fn(status);
+    } else {
+      // 「状态为什么没到」必须在日志里能查：拆成两类原因——推送被新鲜度守卫丢弃
+      // （in-flight / ignore-window / replay），或帧本身没带 instant（no-instant，
+      // 车端只回了受理确认帧）。只记键名与类型码，不记任何取值。
+      const reason = accepted ? 'no-instant' : (verdict.reason ?? 'dropped');
+      diagLog(
+        `statusdrop reason=${reason}` +
+          ` serviceType=${safeToken(msg.service_type)}` +
+          ` msgType=${safeToken(msg.msg_type)}` +
+          ` keys=${topLevelKeyNames(content)}`,
+      );
     }
 
     if (!resolve) return;

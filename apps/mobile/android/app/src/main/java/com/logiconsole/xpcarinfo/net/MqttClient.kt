@@ -5,6 +5,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 
 /**
@@ -33,6 +35,15 @@ class MqttClient(
     @Volatile private var running = false
     private var reader: Thread? = null
     private var pinger: Thread? = null
+    /**
+     * SUBACK 等待闸：`subscribe()` 写完 SUBSCRIBE 后在这里等每个订阅的返回码。
+     *
+     * 为什么不在 `subscribe()` 里自己读：读循环线程已经占着同一个 InputStream，
+     * 两处各读一份会把字节流拆散（谁读到哪里取决于调度）。所以 SUBACK 由读循环
+     * 解析后落进 [subackCodes] 并 countDown，`subscribe()` 只等结果。
+     */
+    private val subackLatch = CountDownLatch(1)
+    @Volatile private var subackCodes: List<Int> = emptyList()
 
     fun connect(timeoutMs: Int = 15_000): Int {
         val raw = Socket()
@@ -64,7 +75,14 @@ class MqttClient(
         return 0
     }
 
-    fun subscribe(topics: List<String>) {
+    /**
+     * 订阅并返回 broker 给每个 topic 的 SUBACK 返回码（0/1/2 授予、128 拒绝）。
+     *
+     * 只改「读回执」这一件：报文内容、QoS、主题顺序与以前逐字一致。SUBACK 是 MQTT
+     * 协议里订阅的必需回应，正常情况下毫秒级到达；等不到（不合规 broker / 断网）
+     * 最多阻塞 [SUBACK_TIMEOUT_MS] 后返回空表，绝不抛错、绝不阻断连接。
+     */
+    fun subscribe(topics: List<String>): List<Int> {
         val body = mutableListOf<Byte>()
         body += byteArrayOf(0, 1).toList()
         for (t in topics) {
@@ -73,7 +91,12 @@ class MqttClient(
             body += b.toList()
             body += 1 // QoS 1
         }
+        subackCodes = emptyList()
         write(frame(0x82, body.toByteArray()))
+        subackLatch.await(SUBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        val codes = subackCodes
+        Log.i("MqttClient", "SUBACK topics=${topics.size} codes=${if (codes.isEmpty()) "none" else codes.joinToString(",")}")
+        return codes
     }
 
     fun publish(topic: String, payload: String) {
@@ -124,6 +147,13 @@ class MqttClient(
                     }
                     13 -> Unit // PINGRESP
                     14 -> break
+                    9 -> {
+                        // SUBACK：body = 报文标识符(2B) + 每个订阅一个返回码（0x00/0x01/0x02/0x80）。
+                        val codes = mutableListOf<Int>()
+                        for (i in 3 until pkt.size) codes += pkt[i].toInt() and 0xFF
+                        subackCodes = codes
+                        subackLatch.countDown()
+                    }
                     else -> Unit
                 }
             }
@@ -200,6 +230,11 @@ class MqttClient(
     private fun readPacket(): ByteArray? {
         val reader = PacketReader(input ?: return null)
         return reader.next()
+    }
+
+    private companion object {
+        /** SUBACK 最长等多久：正常毫秒级返回；等不到只丢诊断，不拖慢连接超过这个值。 */
+        const val SUBACK_TIMEOUT_MS = 2_000L
     }
 
     /** 从流里切出完整报文，返回 `[headerByte, ...body]`。 */

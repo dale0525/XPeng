@@ -268,9 +268,16 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
                 )
                 clients[id] = client
                 val rc = client.connect()
-                if (rc == 0) client.subscribe(topics)
-                XpengLog.log("mqtt", "connect id=$id host=$host rc=$rc")
-                promise.resolve(rc)
+                // 订阅被 broker 拒（SUBACK=128）以前是完全静默的：把返回码带回去供 JS 记诊断行。
+                // 只在 rc==0 时订阅（与以前一致），不改 QoS、不改主题、不改发布任何行为。
+                val codes = if (rc == 0) client.subscribe(topics) else emptyList()
+                XpengLog.log("mqtt", "connect id=$id host=$host rc=$rc sub=${codes.joinToString(",")}")
+                val result = Arguments.createMap()
+                result.putInt("rc", rc)
+                val sub = Arguments.createArray()
+                for (code in codes) sub.pushInt(code)
+                result.putArray("sub", sub)
+                promise.resolve(result)
             } catch (e: Throwable) {
                 android.util.Log.e("XpengNet", "mqttConnect 失败", e)
                 XpengLog.log("mqtt", "connect failed id=$id err=${e.message ?: e.javaClass.simpleName}")

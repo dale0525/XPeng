@@ -20,6 +20,7 @@ import {
   fieldShape,
   fieldShapes,
   shortHash,
+  topicChannelPrefix,
 } from '@xpeng/protocol/src/diagnostic-log.ts';
 import type { BleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
 import type {
@@ -35,7 +36,7 @@ import type {
 export const HEALTH_SNAPSHOT_VERSION = 1;
 export const HEALTH_SNAPSHOT_MAX_CHARS = 8000; // 单桶序列化 JSON 上限
 export const HEALTH_TRACE_MAX_LINES = 24; // BLE 链路环
-export const HEALTH_CLOUD_TRACE_MAX_LINES = 12; // 云控链路环
+export const HEALTH_CLOUD_TRACE_MAX_LINES = 24; // 云控链路环（含 downlink 行）
 export const HEALTH_TRACE_LINE_MAX_CHARS = 180;
 export const HEALTH_REPORT_MAX_CHARS = 4000; // 复制/分享报告上限
 export const HEALTH_BUCKET_MAX = 8; // LRU 桶上限
@@ -43,6 +44,9 @@ export const HEALTH_KEY_META_TTL_MS = 24 * 3600_000;
 export const HEALTH_KEY_META_FAIL_TTL_MS = 6 * 3600_000;
 /** 报告新增三段各自的硬上限（渲染时即截断，永不参与外部 trace 裁剪）。 */
 export const HEALTH_REPORT_RANGING_MAX_CHARS = 220;
+
+/** `statusdrop reason=` 允许的原因 token；其它一律归一为 `-`（不得让行内容带任意文本）。 */
+const STATUS_DROP_REASON_RE = /^[a-z][a-z-]{0,23}$/;
 export const HEALTH_REPORT_CLOUD_KEY_MAX_CHARS = 150;
 export const HEALTH_REPORT_V3_MAX_CHARS = 220;
 
@@ -86,6 +90,10 @@ export interface HealthSnapshot {
       at: number;
     };
     keyMeta?: KeyMetaSnapshot; // 仅 unsupported 车型
+    /** 状态帧到达摘要（`statusadopt` 行）：最近一次采纳时刻 + 本次链路帧数。 */
+    status?: { at: number; frames: number };
+    /** 最近一次状态被丢弃的原因（`statusdrop` 行）：回答「状态为什么没到」，不含任何原文。 */
+    statusDrop?: { at: number; reason: string };
   };
   ble: {
     cap?: {
@@ -261,6 +269,22 @@ function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
   }
   const keyMeta = normalizeKeyMeta(value.keyMeta);
   if (keyMeta) out.keyMeta = keyMeta;
+  if (isRecord(value.status)) {
+    const st = value.status;
+    const frames = asFiniteNumber(st.frames) ?? 0;
+    out.status = {
+      at: asFiniteNumber(st.at) ?? 0,
+      frames: Math.max(0, Math.min(1_000_000, Math.trunc(frames))),
+    };
+  }
+  if (isRecord(value.statusDrop)) {
+    const sd = value.statusDrop;
+    const reason = asString(sd.reason);
+    out.statusDrop = {
+      at: asFiniteNumber(sd.at) ?? 0,
+      reason: reason !== null && STATUS_DROP_REASON_RE.test(reason) ? reason : '-',
+    };
+  }
   return out;
 }
 
@@ -693,12 +717,31 @@ function compactRemoteCapabilities(text: string, now: number): SnapshotPatch | n
 }
 
 /**
+ * `downlink …` 行的快照压缩：`topic=` 只保留通道类别前缀（`Xmart/Msg/User/...`、
+ * `Xp/Msg/Push/...`），其余段（uid / deviceId）整体丢弃。
+ *
+ * 先过 `redactor.topic()` 再过 `topicChannelPrefix()`：前者负责把非结构段变哈希，
+ * 后者只留结构段并截断——两道都是“只减不增”，不可能把原文写进快照。其余字段
+ * （serviceType / msgType / hasVin / vin / current / matchedCurrent / dropped）都是
+ * 数字、布尔或 8 位哈希，可以原样进快照。
+ */
+function compactDownlinkLine(text: string): string {
+  const match = /(?:^|\s)topic=(\S*)/.exec(text);
+  if (!match) return text;
+  const prefix = topicChannelPrefix(REPORT_REDACTOR.topic(match[1]));
+  return text.replace(match[0], ` topic=${prefix}`);
+}
+
+/**
  * 把一行已脱敏诊断日志压缩为快照补丁；不相关的前缀返回 `null`。
  *
  * - `vehiclefunctions` → 只留 `type/total/on(=1 的键)`；
  * - `statusschema` → 只留 `fields/domains/sig` 摘要（不存全量叶子）；
+ * - `statusadopt` → `cloud.status`（最近一次状态帧到达时刻与帧数）；
+ * - `statusdrop` → `cloud.statusDrop`（只留原因 token，回答「状态为什么没到」）；
  * - `remotecap` / `cloudcap` / `cap` → 结构化摘要或原样（长度受控）；
- * - `ctl` / `fallback` → `bleTrace`；`cloudcmd/cloudack/cloudreject/clouddiff` → `cloudTrace`；
+ * - `ctl` / `fallback` → `bleTrace`；`cloudcmd/cloudack/cloudreject/clouddiff/downlink`
+ *   → `cloudTrace`（`downlink` 的 topic 只留通道类别前缀）；
  * - 其它 → `null`。
  */
 export function compactDiagLineForSnapshot(line: string, now: number = Date.now()): SnapshotPatch | null {
@@ -736,6 +779,24 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
 
   if (text.startsWith('statusschema ')) return compactStatusSchema(text, now);
 
+  if (text.startsWith('statusadopt ')) {
+    const frames = parseOptionalNumber(fieldToken(text, 'frames'));
+    return {
+      cloud: {
+        status: { at: now, frames: Math.max(0, Math.min(1_000_000, Math.trunc(frames ?? 0))) },
+      },
+    };
+  }
+
+  if (text.startsWith('statusdrop ')) {
+    const raw = fieldToken(text, 'reason');
+    return {
+      cloud: {
+        statusDrop: { at: now, reason: raw !== undefined && STATUS_DROP_REASON_RE.test(raw) ? raw : '-' },
+      },
+    };
+  }
+
   if (text.startsWith('remotecap ')) return compactRemoteCapabilities(text, now);
 
   if (text.startsWith('cloudcap ')) {
@@ -769,10 +830,12 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
     text.startsWith('cloudcmd ') ||
     text.startsWith('cloudack ') ||
     text.startsWith('cloudreject ') ||
-    text.startsWith('clouddiff ')
+    text.startsWith('clouddiff ') ||
+    text.startsWith('downlink ')
   ) {
+    const compacted = text.startsWith('downlink ') ? compactDownlinkLine(text) : text;
     return {
-      cloudTrace: { at: now, line: normalizeLineText(text, HEALTH_TRACE_LINE_MAX_CHARS) },
+      cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
     };
   }
 
@@ -998,6 +1061,13 @@ function formatClock(ms: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+/** 状态链路用 hh:mm:ss：状态帧的到达时刻差几秒就是关键证据，不能只到分钟。 */
+function formatClockSeconds(ms: number): string {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '--:--:--';
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 function boolBit(value: boolean | null | undefined): string {
   if (value === null || value === undefined) return '-';
   return value ? '1' : '0';
@@ -1024,6 +1094,20 @@ function renderVehicleFunctions(vf: NonNullable<HealthSnapshot['cloud']['vehicle
 
 function renderStatusSchema(ss: NonNullable<HealthSnapshot['cloud']['statusSchema']>): string {
   return `statusschema fields=${ss.fields} domains=${ss.domains || '-'} sig=${ss.sig || '-'}`;
+}
+
+/**
+ * `[cloud]` 的状态链路摘要：状态到过没有、到了几帧、最后一条为什么被丢。
+ *
+ * 一帧都没到时 `at=- frames=0`；`lastdrop` 只在真的丢弃过状态帧时才不是 `-`。
+ */
+function renderStatusLink(
+  status: HealthSnapshot['cloud']['status'],
+  drop: HealthSnapshot['cloud']['statusDrop'],
+): string {
+  const at = status ? formatClockSeconds(status.at) : '-';
+  const frames = status ? status.frames : 0;
+  return `status at=${at} frames=${frames} lastdrop=${drop?.reason ?? '-'}`;
 }
 
 function renderRemoteCapabilities(
@@ -1313,6 +1397,8 @@ function buildReport(
   lines.push(`car: ${modelName} (${typeCode}) | 车系: ${modelName}`);
 
   lines.push('[cloud]');
+  // 状态链路摘要放在最前：DM 车型「一帧都没到」是报告里最该先被看到的一条。
+  lines.push(renderStatusLink(snap.cloud.status, snap.cloud.statusDrop));
   if (snap.cloud.cloudCap) lines.push(normalizeLineText(snap.cloud.cloudCap, CLOUD_CAP_MAX_CHARS));
   if (snap.cloud.vehicleFunctions) lines.push(renderVehicleFunctions(snap.cloud.vehicleFunctions));
   if (snap.cloud.statusSchema) lines.push(renderStatusSchema(snap.cloud.statusSchema));

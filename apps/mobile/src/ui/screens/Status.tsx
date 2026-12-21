@@ -443,8 +443,12 @@ export function StatusScreen({
   if (seatRows.length === 0) {
     seatRows.push({
       label: '主驾座椅',
+      // 只有两个字段都读到了才敢断言开/关：`seat` 对象存在但子字段缺失时输出
+      // 「加热关 · 通风关」等于把「不知道」说成「已关闭」（与车控页电量行同一类假事实）。
       value:
-        seat === undefined
+        seat === undefined ||
+        seat.driver_seat_heat === undefined ||
+        seat.driver_seat_ventilation === undefined
           ? EMPTY
           : `${seat.driver_seat_heat > 0 ? '加热开' : '加热关'} · ${
               seat.driver_seat_ventilation > 0 ? '通风开' : '通风关'

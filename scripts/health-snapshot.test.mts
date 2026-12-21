@@ -82,7 +82,7 @@ test('schema 常量与 Spec §3.1 一致', () => {
   assert.equal(HEALTH_SNAPSHOT_VERSION, 1);
   assert.equal(HEALTH_SNAPSHOT_MAX_CHARS, 8000);
   assert.equal(HEALTH_TRACE_MAX_LINES, 24);
-  assert.equal(HEALTH_CLOUD_TRACE_MAX_LINES, 12);
+  assert.equal(HEALTH_CLOUD_TRACE_MAX_LINES, 24);
   assert.equal(HEALTH_TRACE_LINE_MAX_CHARS, 180);
   assert.equal(HEALTH_REPORT_MAX_CHARS, 4000);
   assert.equal(HEALTH_BUCKET_MAX, 8);

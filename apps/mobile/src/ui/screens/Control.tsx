@@ -9,7 +9,7 @@ import { usePalette, useScheme } from '../../core/theme';
 import { FeedbackBar, Keycap, ScreenScroll, SpinnerIcon } from '../components';
 import { Icon, type IconName } from '../icons';
 import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner, type CommandOutcome } from '../command-runner';
-import { fiveDoorText, windowPercent } from '../vehicle-summary';
+import { fiveDoorText, windowPercent, batteryReadout } from '../vehicle-summary';
 import { quickCommandId } from '../quick-dispatch';
 import { RemoteStartBanner } from '../remote-start-banner';
 import { TrunkConfirmSheet } from './TrunkConfirmSheet';
@@ -19,6 +19,11 @@ import { vehicleImageSource } from '../../core/vehicle-image';
 
 const CAR_GLOW = require('../../assets/car/car-glow.webp');
 const DASH = '—';
+/**
+ * 底部反馈条每条预留的滚动区底部 padding（px）：约一条 3 行失败提示的高度。
+ * 宁可多留一点，也不能让最后一行内容被固定层遮住。
+ */
+const FEEDBACK_BAR_SLOT = 84;
 
 const QUICK_META: Record<CustomCommandId, { label: string; icon: IconName }> = {
   doorLock: { label: '中控锁', icon: 'lock' },
@@ -84,6 +89,8 @@ export function ControlScreen(props: {
   remoteStartReason: string | null;
   onRemoteStartPress: () => void;
   remoteFeedback?: RemoteFeedbackView | null;
+  /** 关闭远程启动反馈条（App 持有其状态，时长与车控条各自独立）。 */
+  onDismissRemoteFeedback?: () => void;
 }): React.JSX.Element {
   const {
     vehicle,
@@ -107,6 +114,7 @@ export function ControlScreen(props: {
     remoteStartReason,
     onRemoteStartPress,
     remoteFeedback,
+    onDismissRemoteFeedback,
   } = props;
 
   const palette = usePalette();
@@ -153,16 +161,18 @@ export function ControlScreen(props: {
     setTemp(null);
   }, [remoteTemp]);
 
-  const soc = c?.battery_soc;
-  const socText = soc === undefined ? DASH : String(soc);
+  // 电量读数全部由纯函数算（可单测）：无数据时是 `SOC —`，不伪造「未充电」也不画格。
+  const battery = batteryReadout(c);
+  const socKnown = battery.known;
+  const socText = battery.socText;
+  const socLine = battery.socLine;
+  const charging = battery.charging;
   const range =
     status?.instant?.odometer?.avalible_driving_distance === undefined
       ? DASH
       : String(Math.round(status.instant.odometer.avalible_driving_distance));
-  const chargeMin = c?.time_to_complete_charge_min;
-  const charging = chargeMin !== undefined && chargeMin > 0;
-  const chargeText = charging ? `充电中 · 约 ${chargeMin} 分钟充满` : '未充电';
-  const filledTicks = soc === undefined ? 0 : Math.round((Math.max(0, Math.min(100, soc)) / 100) * 40);
+  // 无电量不画任何格（而不是画 0 格）：与真实 0% 靠「整排放灰」区分（见下方刻度条）。
+  const filledTicks = battery.filledTicks;
 
   const lockText = locked ? '已锁止' : unlocked ? '已解锁' : DASH;
   const tailgateText =
@@ -270,15 +280,20 @@ export function ControlScreen(props: {
   // 横幅的「立即锁车」只在联调开关打开时出现；键帽显隐由 showLockNow 显式门控，
   // 回调缺失时键帽置为禁用，避免出现可点却无动作的键帽。
   const lockNow = REMOTE_START_SHOW_LOCK_NOW ? () => void runner.runId('door.lock') : null;
-  const feedback =
-    remoteFeedback ??
-    (runner.feedback
-      ? { kind: runner.feedback.kind, text: `指令反馈：${runner.feedback.text}` }
-      : null);
+
+  // 两条反馈各自独立：远程启动（App 持有）与车控（command-runner 持有）不再用 `??` 互斥——
+  // 上一版后到的会顶掉先到的，用户只看到一条。最多同时两条：远程启动在上、车控固定在最下。
+  const remoteNote = remoteFeedback && remoteFeedback.text ? remoteFeedback : null;
+  const runnerFeedback = runner.feedback;
+  const runnerNote = runnerFeedback
+    ? { kind: runnerFeedback.kind, text: `指令反馈：${runnerFeedback.text}` }
+    : null;
+  const feedbackCount = (remoteNote ? 1 : 0) + (runnerNote ? 1 : 0);
 
   return (
-    <>
-      <ScreenScroll bottomInset={bottomInset}>
+    <View className="flex-1">
+      <ScreenScroll bottomInset={bottomInset + feedbackCount * FEEDBACK_BAR_SLOT}>
+
       {/* 车图展台 */}
       <View className="w-full">
         <View className="w-full" style={{ height: 168 }}>
@@ -315,7 +330,14 @@ export function ControlScreen(props: {
             </Text>
           </View>
         </View>
-        <View className="mt-2.5 flex-row justify-between items-center h-3">
+        {/*
+          40 格刻度：无电量读数时整排放灰（不画任何格）——与真实 0% 区分开：
+          真实 0% 是一排正常对比的灰色刻度，而「不知道」整排都淡下去。
+        */}
+        <View
+          testID="soc-ticks"
+          className="mt-2.5 flex-row justify-between items-center h-3"
+          style={socKnown ? undefined : { opacity: 0.35 }}>
           {Array.from({ length: 40 }).map((_, index) => (
             <View
               key={index}
@@ -326,9 +348,10 @@ export function ControlScreen(props: {
         </View>
         <View className="mt-1.5 flex-row items-center justify-between">
           <Text
+            testID="soc-line"
             className="text-[10px] font-label tracking-wider"
             style={{ color: charging ? palette.secondary : palette['on-surface-variant'] }}>
-            {`SOC ${socText}% · ${chargeText}`}
+            {socLine}
           </Text>
           <Text className="text-[10px] font-label text-on-surface-variant tabular-nums">
             {`${socText} / 100`}
@@ -373,7 +396,12 @@ export function ControlScreen(props: {
                 />
               );
             }
-            const pending = stateFor(id) === 'pending';
+            const outcome = stateFor(id);
+            const pending = outcome === 'pending';
+            // 失败态必须自解释：云控拒收后键帽回 error 边框 + 感叹号角标，而不是默默变回常态；
+            // 8 秒后自动回常态（command-runner 的失败键帽计时器），再次点击/成功/手动关提示/切车
+            // 都会提前清。
+            const failed = outcome === 'failed';
             const active = activeFor(id);
             const disabled = !supported || disabledFor(id);
             // 中控锁不是「选中态」而是风险指示器：已解锁用 error 红警示，已锁止与未同步
@@ -390,6 +418,7 @@ export function ControlScreen(props: {
               : highlight
                 ? palette['on-primary']
                 : palette['on-surface'];
+            const iconColor = failed ? palette.error : foreground;
             // 禁用态（尾门无蓝牙/非 DF）不再整卡压 opacity：实色底 + 虚线边框 + 高对比
             // 文案，低亮度屏幕上也能看清是什么键。点击仍走 runQuick 给出原因提示。
             if (disabled) {
@@ -430,6 +459,7 @@ export function ControlScreen(props: {
                 accessibilityLabel={QUICK_META[id].label}
                 className="flex-1 items-center justify-center gap-1.5 py-2.5 px-1 rounded-lg"
                 radius={8}
+                borderColor={failed ? palette.error : undefined}
                 style={{
                   backgroundColor: background,
                 }}>
@@ -442,16 +472,24 @@ export function ControlScreen(props: {
                     style={{ backgroundColor: palette.secondary }}
                   />
                 ) : null}
+                {/* 失败角标：与锁止绿点同一位置、同一尺寸，用户不需要学第二套语义。 */}
+                {failed ? (
+                  <Text
+                    className="absolute top-1 right-1 text-[11px] font-icon"
+                    style={{ color: palette.error }}>
+                    {Icon.priority_high}
+                  </Text>
+                ) : null}
                 {pending ? (
                   <SpinnerIcon size={20} color={foreground} />
                 ) : (
-                  <Text className="text-[20px] font-icon" style={{ color: foreground }}>
+                  <Text className="text-[20px] font-icon" style={{ color: iconColor }}>
                     {Icon[iconFor(id)]}
                   </Text>
                 )}
                 <Text
                   className="text-[12px] font-body font-medium"
-                  style={{ color: foreground }}
+                  style={{ color: failed ? palette.error : foreground }}
                   numberOfLines={1}>
                   {pending ? '执行中…' : QUICK_META[id].label}
                 </Text>
@@ -565,20 +603,43 @@ export function ControlScreen(props: {
           </View>
         </Pressable>
       </View>
+      </ScreenScroll>
 
-      {feedback ? (
-        <View className="mt-2">
-          <FeedbackBar kind={feedback.kind} text={feedback.text} testID="feedback-bar" />
+      {/*
+        底部固定反馈层：贴合 Tab 栏正上方（父容器为 flex-1 的页面区），不随滚动掉出。
+        失败条可点关闭；两条同时存在时各自计时、各自关闭。放在 ScreenScroll 之外是关键：
+        绝对定位层若留在 ScrollView 内容里，会跟着内容一起滚出视口。
+      */}
+      {feedbackCount > 0 ? (
+        <View
+          testID="feedback-stack"
+          className="absolute left-0 right-0 bottom-0 px-4 pb-1.5 bg-background">
+          {remoteNote ? (
+            <FeedbackBar
+              kind={remoteNote.kind}
+              text={remoteNote.text}
+              testID="feedback-bar-remote"
+              onDismiss={onDismissRemoteFeedback}
+            />
+          ) : null}
+          {runnerNote ? (
+            <FeedbackBar
+              kind={runnerNote.kind}
+              text={runnerNote.text}
+              testID="feedback-bar"
+              maxLines={3}
+              onDismiss={() => runner.dismissFeedback(runnerFeedback?.id)}
+            />
+          ) : null}
         </View>
       ) : null}
-      </ScreenScroll>
       <TrunkConfirmSheet
         visible={trunkConfirmVisible}
         vehicle={vehicle}
         status={status}
         onClose={() => setTrunkConfirmVisible(false)}
       />
-    </>
+    </View>
   );
 }
 

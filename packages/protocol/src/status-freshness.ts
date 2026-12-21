@@ -24,7 +24,16 @@ export const SEEN_PUSH_LIMIT = 64;
 /** 查询回执之后忽略非回执推送的窗口长度（毫秒）；实测迟到快照在 3.19 s 后到。 */
 export const IPUSH_WINDOW_MS = 6000;
 
-export function acceptPush(args: {
+/** 推送被拒的原因（体检报告要能回答「状态为什么没到」）。 */
+export type PushRejectReason = 'in-flight' | 'ignore-window' | 'replay';
+
+export interface PushVerdict {
+  accepted: boolean;
+  /** 仅在 `accepted === false` 时出现。 */
+  reason?: PushRejectReason;
+}
+
+export interface AcceptPushArgs {
   isReply: boolean;
   msgId: string;
   now: number;
@@ -36,17 +45,27 @@ export function acceptPush(args: {
    * 进去重集，回执后同一 msg_id 的真快照反而被当成重放而丢掉。
    */
   statusQueryInFlight?: boolean;
-}): boolean {
+}
+
+/**
+ * 与 `acceptPush` 同一套判定，但把「为什么没采纳」一并返回，供诊断行记录。
+ * 布尔入口 `acceptPush` 保留给既有调用方与单测，行为完全不变。
+ */
+export function acceptPushVerdict(args: AcceptPushArgs): PushVerdict {
   const { isReply, msgId, now, ignoreUntil, seen, statusQueryInFlight } = args;
-  if (isReply) return true;
-  if (statusQueryInFlight) return false;
-  if (now < ignoreUntil) return false;
-  if (msgId && seen.has(msgId)) return false;
+  if (isReply) return { accepted: true };
+  if (statusQueryInFlight) return { accepted: false, reason: 'in-flight' };
+  if (now < ignoreUntil) return { accepted: false, reason: 'ignore-window' };
+  if (msgId && seen.has(msgId)) return { accepted: false, reason: 'replay' };
   if (msgId) {
     if (seen.size >= SEEN_PUSH_LIMIT) seen.clear();
     seen.add(msgId);
   }
-  return true;
+  return { accepted: true };
+}
+
+export function acceptPush(args: AcceptPushArgs): boolean {
+  return acceptPushVerdict(args).accepted;
 }
 
 

@@ -501,16 +501,30 @@ export function SeatLevelCapsule({
   );
 }
 
+/**
+ * 反馈条：成功/普通提示保持单行简洁；失败/拒收换成醒目错误语义（警示容器 + 边框 +
+ * 感叹号图标 + 最多 3 行完整拒因），并支持点击关闭。
+ *
+ * `maxLines` 只约束普通提示；失败提示固定保底 3 行——服务端的中文拒因往往一次说不完，
+ * 截成 2 行等于让用户看不到原因。
+ */
 export function FeedbackBar({
   kind,
   text,
   testID,
+  maxLines = 2,
+  onDismiss,
 }: {
   kind: 'success' | 'failed' | 'unconfirmed' | 'idle';
   text: string;
   testID?: string;
+  /** 普通提示的最大行数（默认 2）；失败提示恒为至少 3 行。 */
+  maxLines?: number;
+  /** 传入后整条可点击关闭（失败提示必须传）。 */
+  onDismiss?: () => void;
 }) {
   const palette = usePalette();
+  const alert = kind === 'failed';
   const dotColor =
     kind === 'success'
       ? palette.success
@@ -519,17 +533,44 @@ export function FeedbackBar({
         : kind === 'unconfirmed'
           ? palette.accent
           : palette.outline;
-  return (
-    <View
-      testID={testID ?? 'feedback-bar'}
-      className="w-full flex-row items-center justify-center gap-2 border-t border-hairline py-2.5">
-      <View className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
+  const content = (
+    <>
+      {alert ? (
+        <Text
+          className="text-[16px] font-icon shrink-0"
+          style={{ color: palette['on-error-container'] }}>
+          {Icon.priority_high}
+        </Text>
+      ) : (
+        <View className="mt-1 w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
+      )}
       <Text
-        className="flex-1 text-[11px] font-label text-on-surface-variant text-center"
-        numberOfLines={2}
+        className="flex-1 text-[11px] font-label text-center"
+        style={{ color: alert ? palette['on-error-container'] : palette['on-surface-variant'] }}
+        numberOfLines={alert ? Math.max(3, maxLines) : maxLines}
         ellipsizeMode="tail">
         {text}
       </Text>
+    </>
+  );
+  if (alert) {
+    return (
+      <Pressable
+        testID={testID ?? 'feedback-bar'}
+        onPress={onDismiss}
+        disabled={!onDismiss}
+        accessibilityRole="button"
+        accessibilityLabel="关闭提示"
+        className="w-full flex-row items-start gap-2 border border-error bg-error-container rounded-lg px-3 py-2.5 active:translate-y-[1px]">
+        {content}
+      </Pressable>
+    );
+  }
+  return (
+    <View
+      testID={testID ?? 'feedback-bar'}
+      className="w-full flex-row items-start gap-2 border-t border-hairline py-2.5">
+      {content}
     </View>
   );
 }
