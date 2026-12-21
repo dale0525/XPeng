@@ -302,7 +302,7 @@ class CarLink {
         }),
       );
 
-      const conn = await native.mqttConnect(
+      const connResult = await native.mqttConnect(
         CONNECTION_ID,
         host,
         Number(portText || 8883),
@@ -319,8 +319,10 @@ class CarLink {
         // `clients.remove(id)?.disconnect()` 清掉旧 client）。
         return;
       }
-      const rc = conn?.rc ?? -1;
-      const subCodes = Array.isArray(conn?.sub) ? conn.sub : [];
+      // 新版原生回 { rc, sub }；旧原生壳（Dev 下 JS 先换）回裸 CONNACK 数字。
+      const rc = typeof connResult === 'number' ? connResult : (connResult?.rc ?? -1);
+      const subCodes =
+        typeof connResult === 'number' || !Array.isArray(connResult?.sub) ? [] : connResult.sub;
       // 体检报告里的 `mqttlink`：连接返回码 + 订阅了几条 + 每条通道的类别前缀 +
       // SUBACK 摘要。订阅被 broker 拒（codes 里出现 128）时以前是完全静默的——
       // 这里只回传数字与脱敏前缀，不动连接/发布/QoS 任何行为。

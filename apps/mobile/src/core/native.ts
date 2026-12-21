@@ -26,8 +26,11 @@ const Native = NativeModules.XpengNet as {
     clientKeyPem: string | null,
   ): Promise<{ status: number; body: string; setCookie: string[] }>;
   /**
-   * 连上 broker 并订阅。返回 `rc`（CONNACK 返回码）与 `sub`（每个订阅的 SUBACK 返回码；
-   * 空数组 = 没收到 SUBACK）。只回传数字，不含任何主题原文。
+   * 连上 broker 并订阅。新版原生返回 `{ rc, sub }`：`rc` 是 CONNACK 返回码，`sub` 是
+   * 每个订阅的 SUBACK 返回码（空数组 = 没收到 SUBACK），只含数字、不含任何主题原文。
+   *
+   * 兼容旧原生壳（Dev/Metro 下 JS 热换而 APK 未重装时）仍可能拿到裸 CONNACK 数字，
+   * 调用方必须两种形态都认——否则新 JS 配旧原生会把每次连接都误判成「被拒绝」。
    */
   mqttConnect(
     id: string,
@@ -37,7 +40,7 @@ const Native = NativeModules.XpengNet as {
     username: string,
     password: string,
     topics: Record<string, string>,
-  ): Promise<{ rc: number; sub: number[] }>;
+  ): Promise<number | { rc: number; sub: number[] }>;
   mqttPublish(id: string, topic: string, payload: string): Promise<void>;
   mqttDisconnect(id: string): Promise<void>;
   /** 断线退避重连：用原生 Handler 计时（RN setTimeout 后台被冻结），到点发 xpeng-mqtt-reconnect-due。 */

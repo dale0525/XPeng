@@ -285,6 +285,8 @@ test('car.ts：状态采纳记 statusadopt、丢弃按原因记 statusdrop（键
 
 test('car.ts：建连另写 mqttlink 行（返回码 + 通道前缀 + SUBACK 摘要）', () => {
   const car = readApp('src/core/car.ts');
+  assert.match(car, /const rc = typeof connResult === 'number' \? connResult : \(connResult\?\.rc \?\? -1\);/);
+  assert.match(car, /const subCodes =\s*\n?\s*typeof connResult === 'number' \|\| !Array\.isArray\(connResult\?\.sub\) \? \[\] : connResult\.sub;/);
   assert.match(car, /diagLog\(\s*`mqttlink rc=\$\{rc\} topics=\$\{Object\.keys\(topics\)\.length\}`/);
   assert.match(car, /topicChannelPrefix\(redactor\.topic\(topic\)\)/);
   assert.match(car, /slice\(0, MQTT_LINK_MAX_NAMES\)/);
