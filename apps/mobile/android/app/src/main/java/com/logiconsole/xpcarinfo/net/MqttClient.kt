@@ -42,8 +42,12 @@ class MqttClient(
      * 两处各读一份会把字节流拆散（谁读到哪里取决于调度）。所以 SUBACK 由读循环
      * 解析后落进 [subackCodes] 并 countDown，`subscribe()` 只等结果。
      *
-     * 每次 `subscribe()` 新建一个闸并替换本字段（不是一次性字段）：同一实例二次订阅
-     * 也能重新等待，不会因上一闸已归零而立刻返回空表。
+     * 每次 `subscribe()` 新建一个闸并替换本字段（不是一次性字段）：同一实例**顺序**二次
+     * 订阅也能重新等待，不会因上一闸已归零而立刻返回空表。
+     *
+     * 并发 `subscribe()` 未支持：本字段是实例级、读线程只 countDown「当前字段里的闸」，
+     * 两个订阅并发时第一个 SUBACK 会落到第二个闸上。当前调用方（`XpengNetModule` 每次
+     * 连接新建实例且只订阅一次）不可达；若将来要并发订阅，需把 subscribe 串行化。
      */
     @Volatile private var subackLatch: CountDownLatch? = null
     @Volatile private var subackCodes: List<Int> = emptyList()

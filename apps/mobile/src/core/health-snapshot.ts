@@ -56,16 +56,26 @@ const MQTT_LINK_SUB_RE = /^(none|count=\d{1,3} codes=\d{1,3}(?:,\d{1,3}){0,15})$
 /**
  * `mqttlink names=` 逐项校验：每项必须已经是一个「通道类别前缀」（`topicChannelPrefix`
  * 幂等成立），最多 6 项；任一项不合规就整体归一为 `-`——脏快照里的 uid 原文进不来。
+ *
+ * 超长按**整项**截断（保留完整前缀、丢弃放不下的整项），不做字符串 slice：切断半个
+ * 前缀会让下次解析时该前缀不再幂等，反而把整条 names 判死。
  */
 function normalizeMqttLinkNames(raw: string): string {
   const items = raw.split(',');
   if (items.length === 0 || items.length > MQTT_LINK_MAX_NAMES) return '-';
+  const kept: string[] = [];
+  let length = 0;
   for (const item of items) {
-    if (item === '-') continue;
-    if (!/^[A-Za-z0-9_./+-]{1,64}$/.test(item)) return '-';
-    if (topicChannelPrefix(item) !== item) return '-';
+    // `#` / `+` 是 MQTT 通配段（topicChannelPrefix 会原样保留），必须允许；
+    // `-` 表示「没有通道前缀」的占位。
+    if (!/^[A-Za-z0-9_./+#-]{1,64}$/.test(item)) return '-';
+    if (item !== '-' && topicChannelPrefix(item) !== item) return '-';
+    const next = kept.length === 0 ? item.length : length + 1 + item.length;
+    if (next > 200) break;
+    kept.push(item);
+    length = next;
   }
-  return items.join(',').slice(0, 200);
+  return kept.length > 0 ? kept.join(',') : '-';
 }
 /** 状态码/返回码归一：只收有限整数并夹到合理范围。 */
 function clampStatusNumber(value: number): number {
@@ -190,7 +200,9 @@ function normalizeLineText(line: string, maxChars: number): string {
  */
 function sanitizeTraceLine(line: string): string | null {
   const trimmed = line.trim();
-  if (trimmed.startsWith('downlink ')) return compactDownlinkLine(trimmed);
+  // 大小写/连续空白/制表符都可能是手工改盘或其它写入方的形态；真实写入方是小写单空格，
+  // 但「脏快照不输出原始敏感值」的宣称要对这些形态同样成立。
+  if (/^downlink\b/i.test(trimmed)) return compactDownlinkLine(trimmed);
   return line;
 }
 
@@ -788,11 +800,13 @@ function compactRemoteCapabilities(text: string, now: number): SnapshotPatch | n
  * 数字、布尔或 8 位哈希，可以原样进快照。
  */
 function compactDownlinkLine(text: string): string | null {
-  const match = /(?:^|\s)topic=(\S*)/.exec(text);
+  // 先把连续空白/制表符归一为单空格再解析：`downlink\ttopic=…` 也要能识别。
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  const match = /(?:^| )topic=(\S*)/i.exec(collapsed);
   // fail-closed：认不出 `topic=` 的 downlink 行本身就是异常脏行，丢掉比赌它没带裸标识安全。
   if (!match) return null;
   const prefix = topicChannelPrefix(REPORT_REDACTOR.topic(match[1]));
-  return text.replace(match[0], ` topic=${prefix}`);
+  return collapsed.replace(match[0], ` topic=${prefix}`);
 }
 
 /**
@@ -918,7 +932,7 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
     return { bleTrace: { at: now, line: normalizeLineText(text, HEALTH_TRACE_LINE_MAX_CHARS) } };
   }
 
-  if (text.startsWith('downlink ')) {
+  if (/^downlink\b/i.test(text)) {
     const compacted = compactDownlinkLine(text);
     if (compacted === null) return null;
     return {

@@ -157,6 +157,24 @@ test('F8 FeedbackBar：失败态醒目容器 + 固定 3 行 + 有 onDismiss 才�
   assert.ok(!/disabled=\{!onDismiss\}/.test(components), '不应再用 disabled 假按钮');
 });
 
+test('G8 TrunkConfirmSheet：children 可滚动，失败条 3 行时确认/取消按钮不被裁切', () => {
+  const trunk = readApp('src/ui/screens/TrunkConfirmSheet.tsx');
+  assert.match(trunk, /import \{ ScrollView, Text, View \} from 'react-native';/);
+  // children 区是 flex-1 的 ScrollView（42% 面板高度下按钮可滚出被 footer 压缩的区域）。
+  assert.match(
+    trunk,
+    /<ScrollView\s*\n\s*className="flex-1"\s*\n\s*contentContainerClassName="px-4 py-5 gap-4"\s*\n\s*showsVerticalScrollIndicator=\{false\}>/,
+  );
+  // 确认/取消按钮必须在 ScrollView 之内（不能留在固定区被 footer 挤掉）。
+  const scrollStart = trunk.indexOf('<ScrollView');
+  const scrollEnd = trunk.indexOf('</ScrollView>');
+  assert.ok(scrollStart > 0 && scrollEnd > scrollStart);
+  assert.ok(trunk.indexOf('trunk-confirm-submit') > scrollStart);
+  assert.ok(trunk.indexOf('trunk-confirm-submit') < scrollEnd);
+  // footer（失败提示条）仍固定在 Sheet 底部，不随内容滚动。
+  assert.ok(trunk.indexOf('<FeedbackBar') < scrollStart);
+});
+
 test('F8 Sheet footer 接上 dismiss（Climate / Trunk / Body 含远程启动）', () => {
   const climate = readApp('src/ui/screens/ClimateControlSheet.tsx');
   assert.match(climate, /onDismiss=\{runner\.feedback \? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\) : undefined\}/);

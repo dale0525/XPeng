@@ -44,7 +44,13 @@ export const STATUS_SERVICE_TYPE = 19;
  * 在健康车的体检报告里伪造「状态被丢弃」。只有状态帧才允许记 statusdrop。
  */
 export function isStatusFrame(input: { serviceType?: unknown; content?: unknown }): boolean {
-  if (input?.serviceType === STATUS_SERVICE_TYPE) return true;
+  // 与 `numericToken` 同口径：数字串 `'19'` 也算状态帧；但 `null` / `''` / `undefined`
+  // 必须先排除（`Number(null) === 0`、`Number('') === 0` 否则会被误当数字）。
+  const raw = input?.serviceType;
+  if (raw !== null && raw !== undefined && raw !== '') {
+    const st = typeof raw === 'number' ? raw : Number(raw);
+    if (st === STATUS_SERVICE_TYPE) return true;
+  }
   const content = input?.content;
   if (!content || typeof content !== 'object' || Array.isArray(content)) return false;
   const record = content as Record<string, unknown>;

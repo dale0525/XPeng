@@ -306,27 +306,17 @@ class CarLink {
         // `clients.remove(id)?.disconnect()` 清掉旧 client）。
         return;
       }
-      // SUBACK 摘要走独立原生方法（旧原生壳没有该方法 → 空表，不影响连接判定）。
-      let subCodes: number[] = [];
-      try {
-        if (typeof native.mqttLastSuback === 'function') {
-          subCodes = normalizeSubackCodes(await native.mqttLastSuback(CONNECTION_ID));
-        }
-      } catch {
-        subCodes = [];
-      }
-      // 体检报告 `[cloud]` 的 mqtt 行：连接返回码 + 订阅了几条 + 每条通道的类别前缀 +
-      // SUBACK 摘要（只出前缀与数字）。订阅被 broker 拒（codes 里出现 128）时以前是
-      // 完全静默的；不动连接/发布/QoS 任何行为。
-      diagLog(
-        mqttLinkLogLine(redactor, {
-          rc,
-          topics: Object.keys(topics).length,
-          topicList: Object.values(topics),
-          subCodes,
-        }),
-      );
       if (rc !== 0) {
+        // 失败时原生不会订阅（rc!=0 不 subscribe），SUBACK 必然为空；诊断行直接记 sub=none，
+        // 不为了取摘要去 await 可选原生方法。
+        diagLog(
+          mqttLinkLogLine(redactor, {
+            rc,
+            topics: Object.keys(topics).length,
+            topicList: Object.values(topics),
+            subCodes: [],
+          }),
+        );
         xpLog('mqtt', `connect refused rc=${rc}`, 'w');
         this.setState('offline', `broker 拒绝连接（返回码 ${rc}）`);
         this.finishConnectWithRetry('refused');
@@ -334,7 +324,10 @@ class CarLink {
       }
       xpLog('mqtt', `connect ok host=${host} topics=${Object.keys(topics).length}`);
       this.reconnectAttempt = 0;
+      // 先上线，再补诊断：SUBACK 取值是可选原生方法，绝不能阻塞连接状态机
+      // （旧原生壳没有该方法；新原生异常/挂起时也只是这条诊断缺失，sub=none）。
       this.setState('online');
+      void this.logMqttLink(rc, topics, gen);
       if (this.pendingNetworkReconnect) {
         this.pendingNetworkReconnect = false;
         this.scheduleReconnect(NETWORK_SWITCH_DEBOUNCE_MS, 'deferred-network-switch');
@@ -348,6 +341,36 @@ class CarLink {
       this.setState('offline', e instanceof Error ? e.message : String(e));
       this.finishConnectWithRetry('connect-error');
     }
+  }
+
+  /**
+   * 上线后补记 `mqttlink` 诊断（连接返回码 + 订阅条数 + 通道类别前缀 + SUBACK 摘要）。
+   *
+   * 必须与 `setState('online')` 解耦：`mqttLastSuback` 是可选原生方法，若它缺失、reject
+   * 或挂在原生队列里，`connect()` 也不能因此停在 connecting。取不到就按空表记 `sub=none`。
+   */
+  private async logMqttLink(
+    rc: number,
+    topics: Record<string, string>,
+    gen: number,
+  ): Promise<void> {
+    let subCodes: number[] = [];
+    try {
+      if (typeof native.mqttLastSuback === 'function') {
+        subCodes = normalizeSubackCodes(await native.mqttLastSuback(CONNECTION_ID));
+      }
+    } catch {
+      subCodes = [];
+    }
+    if (gen !== this.runtime.generation) return;
+    diagLog(
+      mqttLinkLogLine(redactor, {
+        rc,
+        topics: Object.keys(topics).length,
+        topicList: Object.values(topics),
+        subCodes,
+      }),
+    );
   }
 
   private finishConnectWithRetry(reason: string) {

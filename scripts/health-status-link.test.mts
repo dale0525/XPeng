@@ -134,6 +134,30 @@ test('F5：无 topic= 的 downlink 行 fail-closed 丢弃（不写快照、不�
   assert.equal(parsed?.cloudTrace.length, 0);
 });
 
+test('G5：Downlink / 制表符 / 大写脏行同样前缀化或 fail-closed 丢弃', () => {
+  // 大小写不敏感 + 连续空白/制表符归一：能识别 topic 的一律前缀化。
+  for (const line of [
+    'Downlink topic=Xmart/Msg/User/1234567890 serviceType=19',
+    'downlink\ttopic=Xmart/Msg/User/1234567890 serviceType=19',
+    'DOWNLINK   topic=Xmart/Msg/User/1234567890 serviceType=19',
+  ]) {
+    const parsed = parseHealthSnapshot(
+      JSON.stringify(baseSnapshot({ cloudTrace: [{ at: NOW, line }] })),
+    );
+    assert.equal(parsed?.cloudTrace.length, 1, `脏行被意外丢弃：${line}`);
+    assert.match(parsed!.cloudTrace[0].line, /topic=Xmart\/Msg\/User\/\.\.\./);
+    const report = reportOf(baseSnapshot({ cloudTrace: [{ at: NOW, line }] }));
+    assert.ok(!report.includes('1234567890'), `报告泄漏脏行里的 uid：${line}`);
+  }
+  // 非 topic= 的 downlink 脏行（任意大小写）仍旧 fail-closed 丢弃。
+  for (const line of ['DOWNLINK  uid=1234567890', 'Downlink\tuid=1234567890']) {
+    const parsed = parseHealthSnapshot(
+      JSON.stringify(baseSnapshot({ cloudTrace: [{ at: NOW, line }] })),
+    );
+    assert.equal(parsed?.cloudTrace.length, 0, `未 fail-closed：${line}`);
+  }
+});
+
 test('F5：脏快照（未压缩 topic）经 parse / render 也不得输出 uid 原文', () => {
   const dirty = baseSnapshot({
     cloudTrace: [{ at: NOW, line: 'downlink topic=Xmart/Msg/User/1234567890 serviceType=19 msgType=2' }],
@@ -229,6 +253,27 @@ test('compact mqttlink：脏 names / sub 归一为 -，不留任意文本', () =
   );
   assert.equal(patch?.cloud?.mqttLink?.names, '-');
   assert.equal(patch?.cloud?.mqttLink?.sub, '-');
+});
+
+test('G6 mqttLink names：`#` 通配前缀保留；超 200 字符按整项截断（不留半个前缀）', () => {
+  const withHash = compactDiagLineForSnapshot(
+    'mqttlink rc=0 topics=2 names=Xmart/Msg/User/#,Xp/Msg/Push/... sub=count=2 codes=0,0',
+    NOW,
+  );
+  assert.equal(withHash?.cloud?.mqttLink?.names, 'Xmart/Msg/User/#,Xp/Msg/Push/...');
+
+  // 6 个长合法前缀（结构段可重复，每项 51 字符，总长 311 > 200）：只保留能整项放下的前缀。
+  const longPrefixes = Array.from({ length: 6 }, () => `${'Xp/Msg/User/'.repeat(4)}...`);
+  const line = `mqttlink rc=0 topics=6 names=${longPrefixes.join(',')} sub=none`;
+  const patch = compactDiagLineForSnapshot(line, NOW);
+  const names = patch?.cloud?.mqttLink?.names ?? '-';
+  assert.ok(names.length <= 200);
+  assert.notEqual(names, '-');
+  for (const item of names.split(',')) {
+    assert.ok(longPrefixes.includes(item), `截断产生半个前缀：${item}`);
+    assert.equal(topicChannelPrefix(item), item);
+  }
+  assert.ok(names.split(',').length < 6, '超长时应有整项被丢弃');
 });
 
 // ── 4. 报告 [cloud] 段 ──
@@ -366,9 +411,38 @@ test('F2 isStatusFrame：st=19 或带状态域键才算状态帧；st=12 车控�
   assert.equal(isStatusFrame({ serviceType: 99, content: { digital_vehicle: {} } }), true);
   assert.equal(isStatusFrame({ serviceType: undefined, content: null }), false);
   assert.equal(isStatusFrame({ serviceType: 19, content: [1, 2] }), true);
+  // G3：数字串 `'19'` 与 numericToken 同口径也算状态帧；null / '' 不得被 Number() 化成 0。
+  assert.equal(isStatusFrame({ serviceType: '19', content: { code: 200 } }), true);
+  assert.equal(isStatusFrame({ serviceType: ' 19 ', content: { code: 200 } }), true);
+  assert.equal(isStatusFrame({ serviceType: null, content: { code: 200 } }), false);
+  assert.equal(isStatusFrame({ serviceType: '', content: { code: 200 } }), false);
+  assert.equal(isStatusFrame({ serviceType: undefined, content: { code: 200 } }), false);
+  assert.equal(isStatusFrame({ serviceType: 'abc', content: { code: 200 } }), false);
 });
 
-test('F4 safeKeyNames：滤掉敏感键名 / 纯数字键名 / 超长键名，最多 5 个', () => {
+test('G1 safeKeyNames：真实协议键名（≤32）不被误伤；敏感/纯数字/超 32 键被过滤', () => {
+  // 五个实测协议顶层键名逐个断言（长度 19/22/21/25/20），全部必须保留。
+  for (const key of [
+    'driver_door_lock_st',
+    'dipped_headlight_status',
+    'sky_sun_shade_position',
+    'front_left_window_position',
+    'hvac_quick_cool_mode',
+  ]) {
+    assert.equal(safeKeyNames({ code: 200, [key]: 1 }), `code,${key}`, `合法协议键名 ${key} 被丢弃`);
+  }
+  // 一条真实车控回执：5 个键名都要留下。
+  assert.equal(
+    safeKeyNames({
+      code: 200,
+      msg: 'ok',
+      driver_door_lock_st: 1,
+      sky_sun_shade_position: 0,
+      front_left_window_position: 50,
+    }),
+    'code,msg,driver_door_lock_st,sky_sun_shade_position,front_left_window_position',
+  );
+  // 敏感键名 / 纯数字键 / 超 32 字符键一律过滤。
   assert.equal(
     safeKeyNames({
       uid: '1234567890',
@@ -378,13 +452,9 @@ test('F4 safeKeyNames：滤掉敏感键名 / 纯数字键名 / 超长键名，�
       mobile: '13800138000',
       '1234567890': 1,
       instant: {},
-      interval: {},
-      code: 200,
-      msg: 'ok',
-      digital_vehicle: {},
-      very_long_field_name_over16: 1,
+      very_long_field_name_over_32_chars: 1,
     }),
-    'instant,interval,code,msg,digital_vehicle',
+    'instant',
   );
   // 全是敏感/非法键名 → '-'
   assert.equal(safeKeyNames({ uid: 1, vin: 'x', '123': 1 }), '-');
@@ -395,11 +465,16 @@ test('F4 safeKeyNames：滤掉敏感键名 / 纯数字键名 / 超长键名，�
   const raw = Object.keys({ uid: 1, vin: 'x', instant: {} }).join(',');
   assert.ok(raw.includes('uid'));
   assert.ok(!safeKeyNames({ uid: 1, vin: 'x', instant: {} }).includes('uid'));
+  // 32 字符键名仍保留、33 字符丢弃。
+  const k32 = 'a'.repeat(32);
+  const k33 = 'a'.repeat(33);
+  assert.equal(safeKeyNames({ [k32]: 1 }), k32);
+  assert.equal(safeKeyNames({ [k33]: 1 }), '-');
 });
 
 test('F1 normalizeSubackCodes：只留 0..255 整数，缺失/脏值→空表', () => {
   assert.deepEqual(normalizeSubackCodes([0, 1, 2, 128]), [0, 1, 2, 128]);
-  assert.deepEqual(normalizeSubackCodes([0, -1, 256, 1.9, NaN, '0', null]), [0, 1]);
+  assert.deepEqual(normalizeSubackCodes([0, -1, 256, 1.9, NaN, '0', null]), [0]);
   assert.deepEqual(normalizeSubackCodes(undefined), []);
   assert.deepEqual(normalizeSubackCodes(null), []);
   assert.deepEqual(normalizeSubackCodes({ rc: 0, sub: [0] }), []);
@@ -433,6 +508,24 @@ test('F4/F9 mqttLinkLogLine：真实输出只含通道前缀与数字（未脱�
     mqttLinkLogLine(REDACTOR, { rc: NaN, topics: -1, topicList: [], subCodes: [128] }),
     /^mqttlink rc=-1 topics=0 names=- sub=count=1 codes=128$/,
   );
+});
+
+test('G2 mqttLinkLogLine：codes 只留 0..255 整数；输出已过 redactor.text()', () => {
+  const dirty = mqttLinkLogLine(REDACTOR, {
+    rc: 0,
+    topics: 1,
+    topicList: ['Xmart/Msg/User/uid=1234567890'],
+    subCodes: [1e21, 1.5, -5, 999, 0, 128],
+  });
+  assert.match(dirty, /sub=count=2 codes=0,128$/);
+  // 小数 1.5 不得被截成 1 冒充合法返回码。
+  assert.ok(!dirty.includes('codes=1,'));
+  // 主题里的 uid 原值不得出现；输出与 redactor.text 幂等（证明返回前已过兜底擦除）。
+  assert.ok(!dirty.includes('1234567890'));
+  assert.equal(dirty, REDACTOR.text(dirty));
+  // 自检：未过 redactor 的原始串确实会被 text 改写（防止上面的幂等断言变成永真）。
+  const raw = 'mqttlink uid=1234567890';
+  assert.equal(REDACTOR.text(raw), 'mqttlink uid=***');
 });
 
 // ── 6. acceptPushVerdict / acceptPush ──
@@ -549,6 +642,37 @@ test('F1 car.ts：mqttConnect 用旧写法拿数字 rc + 可选 mqttLastSuback �
   assert.ok(!car.includes('connResult'), '旧的 connResult 对象兼容分支未删除');
 });
 
+test('G4 car.ts：SUBACK 诊断在上线之后异步补记，连接状态机不 await 可选原生方法', () => {
+  const car = readApp('src/core/car.ts');
+  const connectStart = car.indexOf('async connect(vin:');
+  assert.ok(connectStart > 0);
+  const connectBody = car.slice(connectStart, car.indexOf('private async logMqttLink('));
+  const onlineAt = connectBody.indexOf("this.setState('online')");
+  const asyncLogAt = connectBody.indexOf('void this.logMqttLink(rc, topics, gen);');
+  assert.ok(onlineAt > 0, '未找到 setState(online)');
+  assert.ok(asyncLogAt > onlineAt, 'SUBACK 诊断必须在 setState(online) 之后触发');
+  // 上线前不得出现对可选原生方法的 await。
+  assert.ok(
+    connectBody.indexOf('await native.mqttLastSuback(') === -1,
+    'connect 关键路径仍在 await mqttLastSuback',
+  );
+  // 失败分支不取 SUBACK（原生 rc!=0 不订阅），直接 sub=none。
+  const refusedStart = connectBody.indexOf('if (rc !== 0) {');
+  const refusedEnd = connectBody.indexOf('xpLog(\'mqtt\', `connect ok');
+  const refusedBody = connectBody.slice(refusedStart, refusedEnd);
+  assert.match(refusedBody, /subCodes: \[\]/);
+  assert.ok(!refusedBody.includes('mqttLastSuback'));
+  // 补记方法自身必须有 try/catch 兜底，且只在上线后调用。
+  const helper = car.slice(
+    car.indexOf('private async logMqttLink('),
+    car.indexOf('private finishConnectWithRetry('),
+  );
+  assert.match(helper, /typeof native\.mqttLastSuback === 'function'/);
+  assert.match(helper, /try \{[\s\S]*?await native\.mqttLastSuback\(CONNECTION_ID\)[\s\S]*?\} catch \{/);
+  assert.match(helper, /if \(gen !== this\.runtime\.generation\) return;/);
+  assert.match(helper, /diagLog\(\s*mqttLinkLogLine\(redactor, \{/);
+});
+
 test('F1 旧 JS 旧写法 rc !== 0 在新原生（resolve 数字 rc）下不会误判', async () => {
   // 新原生契约：mqttConnect 只 resolve 数字 rc。
   const newNativeConnect = async (rc: number): Promise<number> => rc;
@@ -601,6 +725,9 @@ test('原生：SUBACK 逐 topic 返回码（每次 subscribe 重建闸），QoS 
   assert.match(kt, /subackLatch = latch/);
   assert.match(kt, /latch\.await\(SUBACK_TIMEOUT_MS/);
   assert.ok(!/private val subackLatch = CountDownLatch\(1\)/.test(kt), '一次性 latch 未移除');
+  // G7：注释必须写明只保证顺序复用、并发订阅未支持（当前调用方不可达）。
+  assert.match(kt, /并发 `subscribe\(\)` 未支持/);
+  assert.match(kt, /需把 subscribe 串行化/);
   // 订阅报文与 QoS 必须逐字保持（不能顺手改协议行为）。
   assert.match(kt, /body \+= 1 \/\/ QoS 1/);
   assert.match(kt, /write\(frame\(0x82, body\.toByteArray\(\)\)\)/);

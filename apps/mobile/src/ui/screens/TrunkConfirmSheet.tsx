@@ -13,7 +13,7 @@
  */
 import type * as React from 'react';
 import { useState } from 'react';
-import { Text, View } from 'react-native';
+import { ScrollView, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { FeedbackBar, Keycap, SheetShell, SpinnerIcon } from '../components';
 import { usePalette } from '../../core/theme';
@@ -76,7 +76,12 @@ export function TrunkConfirmSheet({
           onDismiss={runner.feedback ? () => runner.dismissFeedback(runner.feedback?.id) : undefined}
         />
       }>
-      <View className="px-4 py-5 gap-4">
+      {/* 失败提示固定 3 行后 footer 会变高：抽屉只有 42% 高，children 必须可滚动，
+          否则矮屏 + 失败态会把「确认/取消」按钮挤出可视区。 */}
+      <ScrollView
+        className="flex-1"
+        contentContainerClassName="px-4 py-5 gap-4"
+        showsVerticalScrollIndicator={false}>
         <Text className="text-[15px] font-body text-on-surface">
           {`确认${actionLabel}尾门？`}
         </Text>
@@ -108,7 +113,7 @@ export function TrunkConfirmSheet({
             )}
           </Keycap>
         </View>
-      </View>
+      </ScrollView>
     </SheetShell>
   );
 }

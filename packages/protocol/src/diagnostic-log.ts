@@ -486,14 +486,20 @@ function shapeOf(value: unknown): string {
 
 /** 诊断行 `keys=` 最多列几个顶层键名。 */
 export const SAFE_KEY_NAMES_MAX = 5;
-/** 协议实际顶层字段长上限（`digital_vehicle` 15 字符，留 1 位余量）。 */
-const SAFE_KEY_NAME_MAX_CHARS = 16;
+/**
+ * 协议顶层字段名长上限：实测最长 25（`front_left_window_position`），取 32 留余量。
+ *
+ * 不能按 `digital_vehicle`（15）收紧：`driver_door_lock_st`（19）、
+ * `sky_sun_shade_position`（21）、`dipped_headlight_status`（22）等都是车控回执顶层键，
+ * 被长度上限误伤等于把「下行到了但带了什么」的诊断信息丢掉（用 32 不影响隐私）。
+ */
+const SAFE_KEY_NAME_MAX_CHARS = 32;
 
 /**
  * `msg_content` 顶层键名摘要（**只出键名、不出取值**）。
  *
  * 白名单收紧（隐私纵深）：跳过命中 `isSensitiveKeyName` 的敏感键名（uid/vin/token/…）、
- * 拒绝纯数字键名与非法字符、键名长度收到协议实际字段长（≤16）；最多 [max] 个。
+ * 拒绝纯数字键名与非法字符、键名长度收到协议实际字段长（≤32）；最多 [max] 个。
  * 逗号分隔的键名清单不会被 `redactor.text` 的 `key=value` 规则擦掉，所以这里必须自己挡住。
  */
 export function safeKeyNames(content: unknown, max: number = SAFE_KEY_NAMES_MAX): string {
@@ -541,11 +547,15 @@ export function mqttLinkLogLine(redactor: DiagnosticRedactor, input: MqttLinkLog
       .map((topic) => topicChannelPrefix(redactor.topic(typeof topic === 'string' ? topic : '')))
       .slice(0, MQTT_LINK_MAX_NAMES)
       .join(',') || '-';
+  // 与 `normalizeSubackCodes` 同口径：只收 0..255 的整数（128 = broker 拒绝订阅）；
+  // 小数/越界/非数字一律丢弃（1.5 不能被截成 1 冒充合法返回码）。
   const codes = (Array.isArray(input?.subCodes) ? input.subCodes : []).filter(
-    (code): code is number => typeof code === 'number' && Number.isFinite(code),
+    (code): code is number =>
+      typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 255,
   );
   const sub = codes.length === 0 ? 'none' : `count=${codes.length} codes=${codes.join(',')}`;
-  return `mqttlink rc=${rc} topics=${topics} names=${names} sub=${sub}`;
+  // 与同文件其它 `*LogLine` 契约一致：返回前过 `redactor.text()`（纵深防御，正常调用方已脱敏）。
+  return redactor.text(`mqttlink rc=${rc} topics=${topics} names=${names} sub=${sub}`);
 }
 
 /**

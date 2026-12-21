@@ -188,16 +188,17 @@ export function buildCarMessage(
 
 /**
  * 归一原生回传的 SUBACK 返回码：只留 0..255 的整数；非数组 / 缺失 / 脏值一律丢弃。
+ *
+ * 小数（1.5）不是合法返回码，不能截成 1 冒充；原生实际只传 Int，这条只防脏值。
  * 旧原生壳没有 `mqttLastSuback`，调用方拿到 undefined 时应得到空表（= 未收到 SUBACK）。
  */
 export function normalizeSubackCodes(raw: unknown): number[] {
   if (!Array.isArray(raw)) return [];
   const out: number[] = [];
   for (const item of raw) {
-    if (typeof item !== 'number' || !Number.isFinite(item)) continue;
-    const code = Math.trunc(item);
-    if (code < 0 || code > 255) continue;
-    out.push(code);
+    if (typeof item !== 'number' || !Number.isInteger(item)) continue;
+    if (item < 0 || item > 255) continue;
+    out.push(item);
   }
   return out;
 }
