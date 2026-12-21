@@ -71,6 +71,11 @@ export function ControlScreen(props: {
   caps?: CloudCapabilities | null;
   status: VehicleStatus | null;
   bottomInset: number;
+  /**
+   * 底部 Tab 栏占据的高度（含安全区）。固定反馈层必须停在这条线之上；
+   * 页面区本身铺满全屏（Tab 栏是绝对定位的兄弟节点），所以不能直接用 `bottom-0`。
+   */
+  bottomOverlayInset: number;
   /** 当前车「本车蓝牙数字钥匙」总开关；null=尚未读到（冷启动占位）。 */
   bleKeyEnabled: boolean | null;
   /** 数字钥匙材料是否已准备好（可触发单次按需建连，即使未持常驻连接）。 */
@@ -98,6 +103,7 @@ export function ControlScreen(props: {
     caps: capsProp = null,
     status,
     bottomInset,
+    bottomOverlayInset,
     bleKeyEnabled,
     bleContextReady,
     quickCommands,
@@ -613,7 +619,8 @@ export function ControlScreen(props: {
       {feedbackCount > 0 ? (
         <View
           testID="feedback-stack"
-          className="absolute left-0 right-0 bottom-0 px-4 pb-1.5 bg-background">
+          className="absolute left-0 right-0 px-4 pb-1.5 bg-background"
+          style={{ bottom: bottomOverlayInset }}>
           {remoteNote ? (
             <FeedbackBar
               kind={remoteNote.kind}

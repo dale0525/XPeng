@@ -1,0 +1,30 @@
+{
+  "name": "xpeng-sfix-r3-status-and-feedback",
+  "description": "XPeng S 级快修二期（sfix/r3）取证：① 无状态数据态（SOC —、续航 — km、电量条置灰无格、门锁/车窗/空调温度干净留白）；② 从车控页快捷方式键帽制造一次云控拒收（debug 测试替身注入 code=1 + 中文拒因）后，底部固定反馈层在首屏可见、完整多行拒因、键帽失败态可见。前置：Debug 构建 + 演示模式 + 设置内 Debug 接缝开启（debug.seams=1）。两处 fixture 仅为取证临时注入、不随代码提交：demo-data 的 DEMO_STATUS 清空（①）、debug-seams 的 light.flash code=1 与 command-runner 的拒因文案（②）。截图另存于本目录 sfix-r3-01-* / sfix-r3-02-*。",
+  "targetType": "android",
+  "deviceId": "{{deviceId}}",
+  "appPackage": "com.logiconsole.xpcarinfo",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "等待 App 就绪", "action": "wait", "ms": 800 },
+    { "name": "回到车控", "action": "click", "target": "车控" },
+    { "name": "等待车控渲染", "action": "wait", "ms": 800 },
+    {
+      "name": "截图无状态数据态（SOC — / 续航 — km / 电量条置灰）",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "viewport"
+    },
+    { "name": "点闪灯键帽制造云控拒收", "action": "click", "target": "闪灯" },
+    { "name": "等待失败反馈层渲染", "action": "wait", "ms": 1200 },
+    {
+      "name": "截图首屏可见的失败反馈 + 键帽失败态",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "viewport"
+    },
+    { "name": "点击反馈条手动关闭", "action": "click", "target": "关闭提示" },
+    { "name": "等待关闭", "action": "wait", "ms": 300 },
+    { "name": "截图手动关闭后（键帽失败态同步清除）", "action": "wait", "ms": 200, "screenshot": "viewport" }
+  ]
+}

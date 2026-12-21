@@ -115,7 +115,13 @@ test('车控页：反馈层固定在底部，放在 ScreenScroll 之外且压在
   const scrollCloseAt = control.indexOf('</ScreenScroll>');
   assert.ok(stackAt > 0, '缺少固定反馈层');
   assert.ok(stackAt > scrollCloseAt, '反馈层必须在 ScreenScroll 之外（否则随内容滚走）');
-  assert.match(control, /className="absolute left-0 right-0 bottom-0 px-4 pb-1\.5 bg-background"/);
+  // 不能贴 `bottom-0`：页面区铺满全屏而 Tab 栏是绝对定位的兄弟节点，`bottom-0` 会被 Tab 栏盖住。
+  assert.match(control, /className="absolute left-0 right-0 px-4 pb-1\.5 bg-background"/);
+  assert.match(control, /style=\{\{ bottom: bottomOverlayInset \}\}/);
+  assert.match(control, /bottomOverlayInset: number;/);
+  // App 必须把 Tab 栏高度传进来。
+  const app = readApp('App.tsx');
+  assert.match(app, /bottomOverlayInset=\{52 \+ insets\.bottom\}/);
   // 滚动区补底部 padding，防最后一行被固定层遮住。
   assert.match(control, /bottomInset \+ feedbackCount \* FEEDBACK_BAR_SLOT/);
 });

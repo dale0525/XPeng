@@ -1870,6 +1870,7 @@ function Shell() {
             bleKeyEnabled={bleKeyEnabled}
             bleContextReady={materialsReady}
             bottomInset={52 + insets.bottom + 12}
+            bottomOverlayInset={52 + insets.bottom}
             quickCommands={quickCommands}
             onCustomize={() => setSheetVisible(true)}
             onUnsupported={setUnsupported}
