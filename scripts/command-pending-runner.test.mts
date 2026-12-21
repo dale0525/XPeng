@@ -260,6 +260,9 @@ test('commandZone：只有座椅指令带座区 cmd_type', () => {
 test('resultCode：从错误文案还原回执码', () => {
   assert.equal(resultCode('BLE acknowledgement code: 163'), 163);
   assert.equal(resultCode('车辆返回 40101'), 40101);
+  // 下行回执带上了 `：<msg>` 原因后缀（car.ts），反抽 code 的正则不得被后缀破坏。
+  assert.equal(resultCode('车辆返回 40101：温度条件不满足'), 40101);
+  assert.equal(resultCode('车辆返回 40101：'), 40101);
   assert.equal(resultCode('车辆未回执（超时）'), undefined);
   assert.equal(resultCode(undefined), undefined);
 });

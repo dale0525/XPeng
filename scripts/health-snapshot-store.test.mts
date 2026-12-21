@@ -21,9 +21,17 @@ import {
   initHealthSnapshotCapture,
   probeUnsupportedKeyMeta,
   setActiveVehicle,
+  setHealthSnapshotResetListener,
   type HealthSnapshotStoreDeps,
 } from '../apps/mobile/src/core/health-snapshot-store.ts';
-import { diagBleCapability, diagLog, redactor as diagRedactor } from '../apps/mobile/src/core/diag.ts';
+import {
+  diagBleCapability,
+  diagLog,
+  diagRemoteCapabilities,
+  diagStatusSchema,
+  diagVehicleFunctions,
+  redactor as diagRedactor,
+} from '../apps/mobile/src/core/diag.ts';
 import { KEY_META_PATHS, probeKeyMeta } from '../apps/mobile/src/core/key-meta-probe.ts';
 import { StorageKey, healthSnapshotKey } from '../apps/mobile/src/core/storage-keys.ts';
 import {
@@ -31,6 +39,7 @@ import {
   parseHealthSnapshot,
 } from '../apps/mobile/src/core/health-snapshot.ts';
 import { shortHash } from '../packages/protocol/src/diagnostic-log.ts';
+import { cloudCapabilityLogLine, resolveCloudCapabilities } from '../packages/protocol/src/cloud-capability.ts';
 
 const BASE = 1_700_000_000_000;
 const VIN_A = 'L1N12345678901234';
@@ -1934,4 +1943,120 @@ test('buildHealthReport：典型满载 + 三段 ≤4000 五段标题齐；饱和
     assert.ok(fixed.includes(title), `固定段护栏场景缺少标题「${title}」`);
   }
   assert.ok(!fixed.includes('条已省略'));
+});
+
+test('[cloud] 四行：桶被清空/换盐重造后同一进程内能重新写入（去重标记随桶复位）', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+
+  // 模拟 App 的接线：四个「每 vin 一次」去重标记 + 桶重造时由 store 回调整体复位。
+  const loggedCap = new Set<string>();
+  const loggedFunctions = new Set<string>();
+  const loggedStatusSig: Record<string, string> = {};
+  const loggedRemote = new Map<string, 'ok'>();
+  setHealthSnapshotResetListener(() => {
+    loggedCap.clear();
+    loggedFunctions.clear();
+    for (const vin of Object.keys(loggedStatusSig)) delete loggedStatusSig[vin];
+    loggedRemote.clear();
+  });
+
+  const writeCloudRows = (): void => {
+    const vin = VIN_A;
+    if (!loggedCap.has(vin)) {
+      loggedCap.add(vin);
+      diagLog(cloudCapabilityLogLine('DF', resolveCloudCapabilities({ vehicleTypeCode: 'DF' })));
+    }
+    if (!loggedFunctions.has(vin)) {
+      loggedFunctions.add(vin);
+      diagVehicleFunctions({ vin, typeCode: 'DF', functions: { FRONT_DEFOREST: true } });
+    }
+    const signature = 'instant.door=object';
+    if (loggedStatusSig[vin] !== signature) {
+      loggedStatusSig[vin] = signature;
+      diagStatusSchema({ vin, status: { instant: { door: { trunk_ajar_st: 1 } } } });
+    }
+    if (loggedRemote.get(vin) !== 'ok') {
+      loggedRemote.set(vin, 'ok');
+      diagRemoteCapabilities({ vin, result: 'ok', keys: ['FRONT_DEFOREST'] });
+    }
+  };
+
+  writeCloudRows();
+  await flushHealthSnapshot();
+  const saltBefore = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketBefore = shortHash(saltBefore, VIN_A.toLowerCase());
+  const snapBefore = snapshotOf(storage, bucketBefore);
+  assert.match(snapBefore?.cloud.cloudCap ?? '', /^cloudcap type=DF/, '首次应写入 cloudcap');
+  assert.equal(snapBefore?.cloud.vehicleFunctions?.type, 'DF');
+  assert.ok(snapBefore?.cloud.statusSchema, '首次应写入 statusschema');
+  assert.equal(snapBefore?.cloud.remoteCapabilities?.result, 'ok');
+
+  // 设置页「清空日志」(clearHealthSnapshots)：桶与盐整体作废，去重标记同步复位。
+  await clearHealthSnapshots();
+  assert.equal(snapshotOf(storage, bucketBefore), null, '清空后旧桶必须消失');
+  assert.equal(loggedCap.size, 0, 'cloudcap 去重标记未随桶复位');
+  assert.equal(loggedFunctions.size, 0, 'vehiclefunctions 去重标记未随桶复位');
+  assert.deepEqual(Object.keys(loggedStatusSig), [], 'statusschema 签名未随桶复位');
+  assert.equal(loggedRemote.size, 0, 'remotecap 去重标记未随桶复位');
+
+  // 同一进程内（不重启、不换账号）四行必须能重新写进重造的桶。
+  writeCloudRows();
+  await flushHealthSnapshot();
+  const saltAfter = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucketAfter = shortHash(saltAfter, VIN_A.toLowerCase());
+  const snapAfter = snapshotOf(storage, bucketAfter);
+  assert.match(snapAfter?.cloud.cloudCap ?? '', /^cloudcap type=DF/, '清空后 cloudcap 必须可重写');
+  assert.equal(snapAfter?.cloud.vehicleFunctions?.type, 'DF', '清空后 vehiclefunctions 必须可重写');
+  assert.ok(snapAfter?.cloud.statusSchema, '清空后 statusschema 必须可重写');
+  assert.equal(snapAfter?.cloud.remoteCapabilities?.result, 'ok', '清空后 remotecap 必须可重写');
+  setHealthSnapshotResetListener(null);
+});
+
+test('vehiclefunctions：不依赖 MQTT 状态推送，车辆 REST 信息（function）就绪即落桶', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  // 全程没有任何状态推送 / 回执 / 原生环，只有 myVehicles 带回的车辆对象。
+  diagVehicleFunctions({
+    vin: VIN_A,
+    typeCode: 'DF',
+    functions: { FRONT_DEFOREST: true, REAR_DEFOREST: false, MQTT_TRUNK: true },
+  });
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const snap = snapshotOf(storage, shortHash(salt, VIN_A.toLowerCase()));
+  assert.equal(snap?.cloud.vehicleFunctions?.type, 'DF');
+  assert.equal(snap?.cloud.vehicleFunctions?.total, 3);
+  assert.deepEqual(snap?.cloud.vehicleFunctions?.on, ['FRONT_DEFOREST', 'MQTT_TRUNK']);
+  assert.equal(snap?.cloud.statusSchema, undefined, 'statusschema 仍属 MQTT 状态，不得被这一行带出');
+});
+
+test('activeVin 未就绪：诊断行先缓冲，绑定活跃车后落桶（不静默丢行）', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  // 首次 setActiveVehicle 之前（启动初期）落下的行不得被丢掉。
+  diagLog('cloudcap type=DF src=early seatHeat=1');
+  await flushHealthSnapshot();
+  assert.equal(bucketKeys(storage).length, 0, '未绑定活跃车时不得建桶');
+
+  setActiveVehicle(VIN_A);
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const snap = snapshotOf(storage, shortHash(salt, VIN_A.toLowerCase()));
+  assert.match(snap?.cloud.cloudCap ?? '', /^cloudcap type=DF src=early/, '缓冲行必须在绑定时回放');
+});
+
+test('activeVin 未就绪的缓冲行随登出清空丢弃，不复用到下一个账号的桶', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  diagLog('cloudcap type=DF src=logout-window seatHeat=1');
+  setActiveVehicle(null);
+  await clearHealthSnapshots();
+  setActiveVehicle(VIN_B);
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const snapB = snapshotOf(storage, shortHash(salt, VIN_B.toLowerCase()));
+  assert.equal(snapB, null, '登出窗口的缓冲行不得复活进下一个账号的桶');
 });

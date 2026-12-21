@@ -90,14 +90,22 @@ test('P5(DF)：除霜/云端尾门/方向盘/后视镜全隐藏；极速三模�
   assert.deepEqual(caps.seatZoneCmdType, { driver: 1, passenger: 0, leftRear: 3, rightRear: 4 });
 });
 
-test('DM：极速降温/升温/高温抑菌全部隐藏', () => {
+test('DM：随包表三项全隐；override 只开极速降温/升温，高温抑菌保持隐藏', () => {
   const caps = resolveCloudCapabilities({ vehicleTypeCode: 'DM' });
-  assert.equal(caps.quickCool, false);
-  assert.equal(caps.quickWarm, false);
+  assert.equal(caps.quickCool, true);
+  assert.equal(caps.quickWarm, true);
+  assert.equal(caps.source.quickCool, 'override');
+  assert.equal(caps.source.quickWarm, 'override');
   assert.equal(caps.highTemp, false);
+  assert.equal(caps.source.highTemp, 'table');
   assert.equal(caps.frontDeforest, true);
   assert.equal(caps.rearDeforest, false);
   assert.equal(caps.mqttTrunk, true);
+  // 纠偏只发生在 OVERRIDES：官方 JSON 转录基线（`CLOUD_CAPABILITIES.DM`）一个字段都不改。
+  assert.deepEqual(CLOUD_CAPABILITY_OVERRIDES.DM, { quickCool: true, quickWarm: true });
+  assert.equal(CLOUD_CAPABILITIES.DM.quickCool, false);
+  assert.equal(CLOUD_CAPABILITIES.DM.quickWarm, false);
+  assert.equal(CLOUD_CAPABILITIES.DM.highTemp, false);
 });
 
 test('FC/FJ：副驾座区 cmd_type 覆盖为 2，其余座区沿用默认', () => {
@@ -296,8 +304,8 @@ test('Override 可显式纠偏 steeringHeat/mirrorHeat，且对 mqttTrunk 生效
   }
 });
 
-test('Override 默认空表', () => {
-  assert.deepEqual({ ...CLOUD_CAPABILITY_OVERRIDES }, {});
+test('Override 只预置实测纠偏项（DM 极速降温/升温），其余车型为空', () => {
+  assert.deepEqual({ ...CLOUD_CAPABILITY_OVERRIDES }, { DM: { quickCool: true, quickWarm: true } });
 });
 
 test('cloudCapabilityLogLine：单行纯文本，含关键读数且无敏感值', () => {

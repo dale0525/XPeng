@@ -49,6 +49,7 @@ import {
 } from './src/core/diag';
 import { cloudCapabilityLogLine, resolveCloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import {
+  clearRemoteCapabilitiesCache,
   getCachedRemoteCapabilities,
   probeRemoteCapabilities,
   shouldLogRemoteCapabilities,
@@ -79,6 +80,7 @@ import {
   initHealthSnapshotCapture,
   probeUnsupportedKeyMeta,
   setActiveVehicle,
+  setHealthSnapshotResetListener,
   type HealthHintState,
 } from './src/core/health-snapshot-store';
 import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported, experimentalRangingVisible, experimentalV3Visible, toKeyTypeCode } from '@xpeng/protocol/src/vehicle-capability';
@@ -660,6 +662,31 @@ function Shell() {
   const remoteCapLoggedVins = useRef<Map<string, 'ok' | 'error'>>(new Map());
   /** 每个 vin 已写过 cloudcap 车型能力概况行的去重集合（每 vin 每进程一次）。 */
   const cloudCapLoggedVins = useRef<Set<string>>(new Set());
+  /**
+   * 体检快照桶重建代次：桶被清空/换盐（登出、登录失效、设置页「清空日志」）后 +1，
+   * 让「切车 / 车辆信息就绪就写一次」的 cloudcap 与 vehiclefunctions 两个 effect 重跑一遍。
+   */
+  const [snapshotEpoch, setSnapshotEpoch] = useState(0);
+  /**
+   * 快照桶被整体作废时，复位四个「每 vin 一次」的体检行去重标记。
+   *
+   * 复位点必须在 store 里：`clearHealthSnapshots` 是桶被重造的唯一入口（登出 / 登录失效 /
+   * 设置页「清空日志」/ 换盐重生成都走它）。在那里回调，桶没了标记也一起没了，同一进程内
+   * 重建的新桶才能重新写回 [cloud] 四行；否则「清空日志」后新报告的 [cloud] 段恒空。
+   * remotecap 还要一并清结果缓存：`ensureRemoteCapabilities` 命中缓存就不补探，
+   * 缓存不清这一行永远补不回来。
+   */
+  useEffect(() => {
+    setHealthSnapshotResetListener(() => {
+      functionsLoggedVins.current.clear();
+      statusSchemaSigRef.current = {};
+      remoteCapLoggedVins.current.clear();
+      cloudCapLoggedVins.current.clear();
+      clearRemoteCapabilitiesCache();
+      setSnapshotEpoch((n) => n + 1);
+    });
+    return () => setHealthSnapshotResetListener(null);
+  }, []);
   /** 上一次写入桌面组件的四项快捷池序列化值：内容没变就不重复写/重画（P3-10）。 */
   const lastWidgetPoolRef = useRef<string | null>(null);
   /**
@@ -1003,19 +1030,10 @@ function Shell() {
     const unsubStatus = carLink.subscribeStatus((s) => {
       setStatus(s);
       setLatency(carLink.latencyMs);
-      // 体检快照（Spec §1.6）：每 vin 首次写 vehiclefunctions；statusschema 仅在字段目录变化时重写。
-      // 两者只在收到真实状态时写，且用 ref 去重，不受明细闸门影响。
+      // 体检快照（Spec §1.6）：statusschema 仅在字段目录变化时重写（受明细闸门影响的是
+      // cap / fallback / ctl 三类 BLE 明细）；vehiclefunctions 与 MQTT 无关，见上方车辆 effect。
       const schemaVin = vehicleRef.current?.vin ?? null;
       if (schemaVin) {
-        if (!functionsLoggedVins.current.has(schemaVin)) {
-          functionsLoggedVins.current.add(schemaVin);
-          const v = vehicleRef.current;
-          diagVehicleFunctions({
-            vin: schemaVin,
-            typeCode: v?.vehicleTypeCode ?? '',
-            functions: v?.function,
-          });
-        }
         const signature = statusSchemaSignature(s);
         if (statusSchemaSigRef.current[schemaVin] !== signature) {
           statusSchemaSigRef.current[schemaVin] = signature;
@@ -1155,6 +1173,24 @@ function Shell() {
   }, [vehicle, quickCommands, typeOverride]);
 
   /**
+   * `vehiclefunctions` 行（车辆 REST `function` 位全量键值）：车辆信息就绪即写一条。
+   *
+   * 这一行的数据来源是 `myVehicles` 返回的 `vehicle.function`，与 MQTT **无关**；挂在
+   * `carLink.subscribeStatus` 回调里写，等于「没有首条 instant 状态推送就永远不写」——
+   * 云端车型、拒连 MQTT 或推送迟迟不来时，报告 [cloud] 段恒缺这一行。
+   */
+  useEffect(() => {
+    if (!vehicle) return;
+    if (functionsLoggedVins.current.has(vehicle.vin)) return;
+    functionsLoggedVins.current.add(vehicle.vin);
+    diagVehicleFunctions({
+      vin: vehicle.vin,
+      typeCode: vehicle.vehicleTypeCode ?? '',
+      functions: vehicle.function,
+    });
+  }, [vehicle, snapshotEpoch]);
+
+  /**
    * 车型能力概况（`cloudcap` 行）：切车 / 覆盖车型变化时按 vin 写一条（每 vin 每进程一次）。
    * 与界面渲染用的是同一份 `caps`（含 Debug Seam 覆盖），排查「为何这辆车没显示某按钮」
    * 时能直接对上 `src=` 来源（override / function / table / default）。
@@ -1164,7 +1200,7 @@ function Shell() {
     if (cloudCapLoggedVins.current.has(vehicle.vin)) return;
     cloudCapLoggedVins.current.add(vehicle.vin);
     diagLog(cloudCapabilityLogLine(capabilityVehicle?.vehicleTypeCode ?? vehicle.vehicleTypeCode, caps));
-  }, [vehicle, typeOverride]);
+  }, [vehicle, typeOverride, snapshotEpoch]);
 
   /**
    * 组件尾门二次确认：启动与回前台时读一次性标记 `widget.pendingConfirm`，非空则拉起

@@ -60,8 +60,12 @@ export type CloudCapabilityOverride = Partial<CloudCapability> & {
   mirrorHeat?: boolean;
 };
 
-/** 实测白名单纠偏表：默认空，支持按 typeCode 秒级开关；优先级最高（DF 的 mqttTrunk 除外）。 */
-export const CLOUD_CAPABILITY_OVERRIDES: Readonly<Record<string, CloudCapabilityOverride>> = {};
+/** 实测白名单纠偏表（DM 的极速降温/升温）：支持按 typeCode 秒级开关；优先级最高（DF 的 mqttTrunk 除外）。 */
+export const CLOUD_CAPABILITY_OVERRIDES: Readonly<Record<string, CloudCapabilityOverride>> = {
+  // M03 老款（D01）：随包表 `quickCool`/`quickWarm` 为 false，但车端接受这两条极速温控
+  // 下发（实测纠偏），只开这两项；`highTemp` 仍按随包表保持 false。
+  DM: { quickCool: true, quickWarm: true },
+};
 
 export type CloudCapabilitySource = 'override' | 'function' | 'table' | 'default';
 

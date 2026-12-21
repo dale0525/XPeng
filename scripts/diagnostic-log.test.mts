@@ -23,7 +23,10 @@ import {
   createSessionSalt,
   DIAGNOSTIC_PRIVACY_NOTE,
   diagnosticFileHeader,
+  DOWNLINK_REASON_MAX_CHARS,
   downlinkLogLine,
+  downlinkReasonOf,
+  downlinkReasonText,
   fieldShape,
   fieldShapes,
   remoteCapabilitiesLogLine,
@@ -248,6 +251,38 @@ test('downlink line reports hasVin / vinHash / matchedCurrent and the drop mark'
   assert.match(legacy, /hasVin=false/);
   assert.match(legacy, /vin=- /);
   assert.ok(!legacy.includes('dropped='), '没有 vin 的报文不算异车，不能被打上丢弃标记');
+});
+
+test('下行回执原因：msg → desc → error_message 回退，脱敏并折叠成 ≤40 字的单行', () => {
+  const redactor = createRedactor('salt-a');
+  // 三个候选字段按 msg → desc → error_message 取第一个非空；空串/纯空白按缺失处理。
+  assert.equal(downlinkReasonText(redactor, { msg: '温度条件不满足' }), '温度条件不满足');
+  assert.equal(downlinkReasonText(redactor, { desc: '车辆已启动' }), '车辆已启动');
+  assert.equal(downlinkReasonText(redactor, { error_message: '服务不可用' }), '服务不可用');
+  assert.equal(
+    downlinkReasonText(redactor, { msg: '   ', desc: '车辆已启动' }),
+    '车辆已启动',
+  );
+  assert.equal(downlinkReasonText(redactor, { msg: '优先', desc: '其次' }), '优先');
+  assert.equal(downlinkReasonText(redactor, { code: 200 }), undefined);
+  assert.equal(downlinkReasonText(redactor, null), undefined);
+  assert.equal(downlinkReasonText(redactor, { msg: '   ' }), undefined);
+  assert.equal(downlinkReasonOf({ msg: 42 }), undefined);
+
+  // 多行/超长原因折成一行并截到 40 字（末尾是省略号，总长含省略号）。
+  const folded = downlinkReasonText(redactor, {
+    msg: `前置条件不满足\n请先结束充电：${'原因'.repeat(30)}`,
+  });
+  assert.ok(folded !== undefined);
+  assert.ok(!folded!.includes('\n'), '原因必须是单行');
+  assert.equal(folded!.length, DOWNLINK_REASON_MAX_CHARS);
+  assert.match(folded!, /…$/);
+
+  // 原因里混入标识原文时先脱敏：整车 VIN 与完整手机号一个字都不许留下。
+  const redacted = downlinkReasonText(redactor, { msg: `vin=${VIN_A} mobile=${MOBILE}` });
+  assert.ok(redacted !== undefined);
+  assert.ok(!redacted!.includes(VIN_A), 'VIN 原文泄漏');
+  assert.ok(!redacted!.includes(MOBILE), '手机号原文泄漏');
 });
 
 test('ble line keeps only hashes, card tail and counts', () => {

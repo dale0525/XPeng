@@ -235,6 +235,15 @@ let activeVin: string | null = null;
 let activeVehicleEpoch = 0;
 let activeBucket: string | null = null;
 const pendingActive: string[] = [];
+/**
+ * 尚无活跃车（`activeVin === null`）时到达的诊断行。
+ *
+ * 这些行不能直接丢：启动/登出初期上层可能先落体检行、随后才 `setActiveVehicle`，
+ * 而「每 vin 只写一次」的去重标记是上层在本行**发现时**就置位的——直接丢等于永久丢行。
+ * 绑定活跃车时整段回放到新车的桶；登出（`setActiveVehicle(null)`）与 `clearHealthSnapshots`
+ * 把它整体丢弃，绝不复用给下一个账号/下一辆车。
+ */
+const pendingUnbound: string[] = [];
 
 /** 原生 BLE 环全局游标（环只有一份，保证同一原生明细只入快照一次）。 */
 let nativeBleDiagCursor = 0;
@@ -431,7 +440,14 @@ function scheduleActiveResolve(): void {
 
 function handleDiagLine(line: string): void {
   try {
-    if (!activeVin) return;
+    if (!activeVin) {
+      // 没有活跃车：先缓冲，等下一次 `setActiveVehicle` 绑定时回放（见 `pendingUnbound`）。
+      pendingUnbound.push(line);
+      if (pendingUnbound.length > PENDING_LINE_MAX) {
+        pendingUnbound.splice(0, pendingUnbound.length - PENDING_LINE_MAX);
+      }
+      return;
+    }
     if (!activeBucket) {
       pendingActive.push(line);
       if (pendingActive.length > PENDING_LINE_MAX) {
@@ -498,7 +514,17 @@ export function setActiveVehicle(vin: string | null): void {
     const epoch = activeVehicleEpoch;
     // 切车/登出：清掉原生 BLE 环与游标，旧车原生明细不得带入新车桶。
     void runExclusive(() => clearNativeRingInner(epoch));
-    if (normalized) void runExclusive(() => resolveActiveBucketInner(normalized));
+    if (normalized) {
+      // 无车期间缓冲的诊断行随这辆新车一起回放：直接丢就等于永久丢行（见 `pendingUnbound`）。
+      if (pendingUnbound.length > 0) {
+        pendingActive.push(...pendingUnbound);
+        pendingUnbound.length = 0;
+      }
+      void runExclusive(() => resolveActiveBucketInner(normalized));
+    } else {
+      // 登出/无车：缓冲行没有归属车，丢弃，绝不复用给下一个账号。
+      pendingUnbound.length = 0;
+    }
   } catch {
     // 切车失败静默。
   }
@@ -711,6 +737,17 @@ export function flushHealthSnapshot(): Promise<void> {
 }
 
 /**
+ * 桶被整体作废（清空/换盐/登出）时的回调：上层用它把「每 vin 只写一次」的体检行
+ * 去重标记一并复位（桶都没了，行也没了，必须能重新写，否则新报告里 [cloud] 段恒空）。
+ *
+ * 同步调用（在清空的同步段里）、异常吞掉：回调异常绝不能影响清空本身。
+ */
+let bucketsResetListener: (() => void) | null = null;
+export function setHealthSnapshotResetListener(fn: (() => void) | null): void {
+  bucketsResetListener = fn;
+}
+
+/**
  * 清空全部快照桶、索引、安装盐、游标与原生环（「清空日志」与登出时调用，C2）。
  *
  * 作为队列里的一次原子操作：进入时先在**同步段**把内存态（桶/索引/盐/游标/缓冲）清空，
@@ -742,8 +779,17 @@ async function clearHealthSnapshotsInner(): Promise<void> {
     indexCache = [];
     activeBucket = null;
     pendingActive.length = 0;
+    pendingUnbound.length = 0;
     nativeBleDiagCursor = 0;
     legacyNativeSnapshot = [];
+    // 桶已整体作废：同步通知上层复位体检行去重标记（否则同一进程内再也写不回来）。
+    if (bucketsResetListener) {
+      try {
+        bucketsResetListener();
+      } catch {
+        // 回调异常不得影响清空。
+      }
+    }
     // 异步段：盘上可能还有内存里没加载过的桶，以索引为准一并删除。
     const rawIndex = await safeGet(StorageKey.healthSnapshotIndex);
     if (rawIndex) {
@@ -1013,6 +1059,7 @@ export function __resetHealthSnapshotStoreForTest(): void {
   dirtyVersions.clear();
   dirtyVersionCounter = 0;
   pendingActive.length = 0;
+  pendingUnbound.length = 0;
   salt = null;
   indexCache = null;
   initScheduled = false;
@@ -1024,5 +1071,6 @@ export function __resetHealthSnapshotStoreForTest(): void {
   legacyNativeSnapshot = [];
   depsOverride = null;
   nativeBridgeCache = undefined;
+  bucketsResetListener = null;
   setDiagLineObserver(null);
 }

@@ -101,6 +101,21 @@ test('mqtt downlink filters by vin before it can touch any state', () => {
   assert.match(car, /downlinkLogLine\(redactor/);
 });
 
+test('downlink reject reason：msg/desc/error_message 透传，无原因时文案不变', () => {
+  const car = read('src/core/car.ts');
+  // 原因字段由协议纯函数统一取（msg → desc → error_message）并脱敏+截断。
+  assert.ok(car.includes('downlinkReasonText(redactor, content)'), '下行回执未透传失败原因');
+  // 整包 msg_content 仍原样带出（字段一个不丢），只有无原因时文案停在原样。
+  assert.ok(car.includes('echo: content'));
+  assert.ok(
+    car.includes("`车辆返回 ${code}${reason ? `：${reason}` : ''}`"),
+    '有原因时的错误文案与「无原因保持原样」拼接不符',
+  );
+  // `code === undefined` 判成功的分支不得被本改动碰到。
+  assert.ok(car.includes('ok: code === 200 || code === undefined'));
+  assert.ok(!car.includes('ok: code === 200 || code === undefined || reason'), '成功分支被改写');
+});
+
 test('switch clears the probed runtime through the shared pure helpers', () => {
   const car = read('src/core/car.ts');
   assert.match(car, /resetForSwitch\(this\.runtime, target, String\(uid\)\)/);

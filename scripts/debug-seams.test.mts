@@ -85,15 +85,18 @@ test('HE：全部功能位为真', () => {
   assert.ok(Object.values(preset).every((value) => value === true), 'HE 应全 true');
 });
 
-test('DM：极速三模式位为假', () => {
+test('DM：预设极速三模式位为假，override 仍开极速降温/升温（高温抑菌隐藏）', () => {
   const preset = debugFunctionPreset('DM');
   assert.equal(preset.OPEN_QUICK_COLD, false);
   assert.equal(preset.OPEN_QUICK_WARM, false);
   assert.equal(preset.OPEN_HIGH_TEMP, false);
-  // 随包表 DM 的极速三模式也应为 false。
+  // 极速降温/升温由 `CLOUD_CAPABILITY_OVERRIDES.DM` 纠偏为 true（不看 function 位）；
+  // 高温抑菌仍跟随包表 false。
   const caps = resolveCloudCapabilities({ vehicleTypeCode: 'DM', function: preset });
-  assert.equal(caps.quickCool, false);
-  assert.equal(caps.quickWarm, false);
+  assert.equal(caps.quickCool, true);
+  assert.equal(caps.quickWarm, true);
+  assert.equal(caps.source.quickCool, 'override');
+  assert.equal(caps.source.quickWarm, 'override');
   assert.equal(caps.highTemp, false);
 });
 
@@ -171,6 +174,32 @@ test('P1-6 / P3-4 App 改用 diag 包装，并补 cloudcap 行（每 vin 一次�
   assert.match(app, /const cloudCapLoggedVins = useRef<Set<string>>\(new Set\(\)\)/);
   assert.match(app, /if \(cloudCapLoggedVins\.current\.has\(vehicle\.vin\)\) return;/);
   assert.match(app, /cloudCapLoggedVins\.current\.add\(vehicle\.vin\)/);
+});
+
+test('体检快照接线：vehiclefunctions 由车辆 REST 信息触发，不再依赖 MQTT 状态推送', () => {
+  const app = readFileSync(APP, 'utf8');
+  const statusStart = app.indexOf('const unsubStatus = carLink.subscribeStatus(');
+  assert.ok(statusStart > 0, '找不到 subscribeStatus 接线');
+  const statusEnd = app.indexOf('\n    });', statusStart);
+  assert.ok(statusEnd > statusStart, '找不到 subscribeStatus 回调结尾');
+  const statusBlock = app.slice(statusStart, statusEnd);
+  // vehiclefunctions 的数据源是 REST `vehicle.function`，挂在状态回调里等于「没有首条 instant
+  // 推送就永远不写」；statusschema 仍属 MQTT 状态，触发点保持原样。
+  assert.ok(
+    !statusBlock.includes('diagVehicleFunctions'),
+    'vehiclefunctions 不得再挂在 MQTT 状态回调里',
+  );
+  assert.match(statusBlock, /diagStatusSchema\(\{ vin: schemaVin, status: s \}\)/, 'statusschema 仍由状态推送触发');
+  const functionsAt = app.indexOf('diagVehicleFunctions({');
+  assert.ok(functionsAt > statusEnd, 'vehiclefunctions 应写在独立的车辆 effect 里');
+  assert.match(app, /\}, \[vehicle, snapshotEpoch\]\);/, 'vehiclefunctions effect 缺 vehicle 依赖');
+  // 桶被清空/换盐重造时复位四个「每 vin 一次」的去重标记（否则 [cloud] 四行再也写不回来）。
+  assert.match(
+    app,
+    /setHealthSnapshotResetListener\(\(\) => \{[\s\S]{0,400}?functionsLoggedVins\.current\.clear\(\);[\s\S]{0,200}?statusSchemaSigRef\.current = \{\};[\s\S]{0,200}?remoteCapLoggedVins\.current\.clear\(\);[\s\S]{0,200}?cloudCapLoggedVins\.current\.clear\(\);[\s\S]{0,200}?clearRemoteCapabilitiesCache\(\);/,
+    '桶重造时没有复位体检行去重标记',
+  );
+  assert.match(app, /return \(\) => setHealthSnapshotResetListener\(null\);/, '复位监听未在卸载时摘除');
 });
 
 test('P3-7 / P3-9 / P3-10 / P2-4 App 壳修正', () => {

@@ -463,6 +463,43 @@ function shapeOf(value: unknown): string {
   return value === undefined || value === null ? '-' : String(value).slice(0, 12);
 }
 
+/**
+ * 下行回执里的失败原因：`msg` → `desc` → `error_message` 依次取第一个非空字符串。
+ *
+ * 车端在不同车型/不同错误上分别只填其中一个字段（远程启动路径已按同一顺序消费，见
+ * `remote-start.ts`）。这里返回**原文**，脱敏与截断交给 `downlinkReasonText`。
+ */
+export function downlinkReasonOf(content: unknown): string | undefined {
+  if (content === null || typeof content !== 'object') return undefined;
+  const record = content as Record<string, unknown>;
+  for (const key of ['msg', 'desc', 'error_message'] as const) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+}
+
+/** 回执原因落日志/上屏的最大长度（含省略号）：够读出「为什么被拒」，又不把整段报文带出去。 */
+export const DOWNLINK_REASON_MAX_CHARS = 40;
+
+/**
+ * 回执原因 → 可直接落日志与上屏的单行短文本：脱敏 → 折叠换行/连续空白 → 截断到 40 字符。
+ *
+ * 原因缺失（无字段或全空白）返回 `undefined`，调用方据此保持原有文案不变。
+ */
+export function downlinkReasonText(
+  redactor: DiagnosticRedactor,
+  content: unknown,
+  maxChars: number = DOWNLINK_REASON_MAX_CHARS,
+): string | undefined {
+  const raw = downlinkReasonOf(content);
+  if (raw === undefined) return undefined;
+  const cleaned = redactor.text(raw).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  const limit = Math.max(1, maxChars);
+  return cleaned.length > limit ? `${cleaned.slice(0, limit - 1)}…` : cleaned;
+}
+
 export interface BlePrepareDiagnosticInput {
   /** 阶段：prepare / hold / switch / release。 */
   phase: string;

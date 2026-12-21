@@ -29,7 +29,7 @@ import {
 } from '@xpeng/protocol/src/vehicle-runtime';
 import { sessionStore } from './session';
 import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
-import { downlinkLogLine } from '@xpeng/protocol/src/diagnostic-log';
+import { downlinkLogLine, downlinkReasonText } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor } from './diag';
 
 const CONNECTION_ID = 'car';
@@ -571,12 +571,21 @@ class CarLink {
     // 实测迟到的旧快照在回执后 3.19 s 到达，窗口取 6 s 留余量：这期间不采纳非回执推送，
     // 界面停在刚查到的权威值上。真正的变化车端会在 6 s 后再推，不会丢。
     if (content?.instant) this.runtime.ignorePushesUntil = Date.now() + IPUSH_WINDOW_MS;
+    // 失败回执的原因（`msg`/`desc`/`error_message`）必须带到上层：车端把「为什么被拒」
+    // 只写在这几个字段里，丢掉它等于用户与日志都只剩一个数字码。整包 `echo` 仍原样带出，
+    // 字段一个不丢。原因先脱敏再截到 40 字，不进原始报文/token/VIN。
+    const reason =
+      code !== 200 && code !== undefined ? downlinkReasonText(redactor, content) : undefined;
     // 由回调决定是否终结：st=19 的确认帧（无 instant）不终结，等同一 msg_ref 的完整快照。
     const done = resolve({
       msgId: msg.msg_ref,
       ok: code === 200 || code === undefined,
       echo: content,
-      error: code !== 200 && code !== undefined ? `车辆返回 ${code}` : undefined,
+      // 无原因时文案与改动前逐字一致（`车辆返回 <code>`），有原因才追加 `：<msg>`。
+      error:
+        code !== 200 && code !== undefined
+          ? `车辆返回 ${code}${reason ? `：${reason}` : ''}`
+          : undefined,
     });
     if (done) {
       this.pending.delete(msg.msg_ref);
