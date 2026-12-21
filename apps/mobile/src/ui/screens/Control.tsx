@@ -9,7 +9,7 @@ import { usePalette, useScheme } from '../../core/theme';
 import { FeedbackBar, Keycap, ScreenScroll, SpinnerIcon } from '../components';
 import { Icon, type IconName } from '../icons';
 import { TEMP_PARK_COMMAND, useBleConnected, useCommandRunner, type CommandOutcome } from '../command-runner';
-import { fiveDoorText, windowPercent, batteryReadout } from '../vehicle-summary';
+import { fiveDoorText, windowPercent, batteryReadout, SOC_TICK_COUNT } from '../vehicle-summary';
 import { quickCommandId } from '../quick-dispatch';
 import { RemoteStartBanner } from '../remote-start-banner';
 import { TrunkConfirmSheet } from './TrunkConfirmSheet';
@@ -344,7 +344,7 @@ export function ControlScreen(props: {
           testID="soc-ticks"
           className="mt-2.5 flex-row justify-between items-center h-3"
           style={socKnown ? undefined : { opacity: 0.35 }}>
-          {Array.from({ length: 40 }).map((_, index) => (
+          {Array.from({ length: SOC_TICK_COUNT }).map((_, index) => (
             <View
               key={index}
               className="w-[2px] h-3"

@@ -44,11 +44,11 @@ export const HEALTH_KEY_META_TTL_MS = 24 * 3600_000;
 export const HEALTH_KEY_META_FAIL_TTL_MS = 6 * 3600_000;
 /** 报告新增三段各自的硬上限（渲染时即截断，永不参与外部 trace 裁剪）。 */
 export const HEALTH_REPORT_RANGING_MAX_CHARS = 220;
+export const HEALTH_REPORT_CLOUD_KEY_MAX_CHARS = 150;
+export const HEALTH_REPORT_V3_MAX_CHARS = 220;
 
 /** `statusdrop reason=` 允许的原因 token；其它一律归一为 `-`（不得让行内容带任意文本）。 */
 const STATUS_DROP_REASON_RE = /^[a-z][a-z-]{0,23}$/;
-export const HEALTH_REPORT_CLOUD_KEY_MAX_CHARS = 150;
-export const HEALTH_REPORT_V3_MAX_CHARS = 220;
 
 /** 快照里保存的单条链路行：`at` = epoch ms；`line` = 已脱敏单行（≤180 字符）。 */
 export interface TraceLine {
@@ -1105,7 +1105,8 @@ function renderStatusLink(
   status: HealthSnapshot['cloud']['status'],
   drop: HealthSnapshot['cloud']['statusDrop'],
 ): string {
-  const at = status ? formatClockSeconds(status.at) : '-';
+  // `at` 为 0 表示「有记录但时刻无效」（脏快照归一后的形态），一样按「没到过」展示。
+  const at = status && status.at > 0 ? formatClockSeconds(status.at) : '-';
   const frames = status ? status.frames : 0;
   return `status at=${at} frames=${frames} lastdrop=${drop?.reason ?? '-'}`;
 }
