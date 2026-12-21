@@ -24,6 +24,33 @@ export const SEEN_PUSH_LIMIT = 64;
 /** 查询回执之后忽略非回执推送的窗口长度（毫秒）；实测迟到快照在 3.19 s 后到。 */
 export const IPUSH_WINDOW_MS = 6000;
 
+/**
+ * 状态帧 `msg_content` 的顶层状态域键（实测 st=19 的 `instant` / `interval` /
+ * `digital_vehicle`）。非状态下行（st=12 等车控回执）不含这些键，也没有 `instant`。
+ */
+export const STATUS_DOMAIN_KEYS = ['instant', 'interval', 'digital_vehicle'] as const;
+
+/** 状态查询通道的 service_type（与 `commands.ts` 的 `READ_STATUS.serviceType` 同值）。 */
+export const STATUS_SERVICE_TYPE = 19;
+
+/**
+ * 下行报文是否属于「状态帧」。
+ *
+ * 判据（任一成立）：`service_type === 19`（状态查询/推送通道）或 `msg_content` 顶层带
+ * 状态域键（`instant` / `interval` / `digital_vehicle`）。
+ *
+ * 为什么必须区分：`handleDownlink` 处理订阅主题上的全部下行，车控回执（st=12 等）本来
+ * 就不带 `instant`——把「收到一条车控回执」记成 `statusdrop reason=no-instant` 等于
+ * 在健康车的体检报告里伪造「状态被丢弃」。只有状态帧才允许记 statusdrop。
+ */
+export function isStatusFrame(input: { serviceType?: unknown; content?: unknown }): boolean {
+  if (input?.serviceType === STATUS_SERVICE_TYPE) return true;
+  const content = input?.content;
+  if (!content || typeof content !== 'object' || Array.isArray(content)) return false;
+  const record = content as Record<string, unknown>;
+  return STATUS_DOMAIN_KEYS.some((key) => Object.prototype.hasOwnProperty.call(record, key));
+}
+
 /** 推送被拒的原因（体检报告要能回答「状态为什么没到」）。 */
 export type PushRejectReason = 'in-flight' | 'ignore-window' | 'replay';
 

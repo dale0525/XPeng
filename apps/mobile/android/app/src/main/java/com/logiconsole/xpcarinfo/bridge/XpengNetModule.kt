@@ -27,6 +27,8 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
 
     private val io = Executors.newCachedThreadPool()
     private val clients = ConcurrentHashMap<String, MqttClient>()
+    /** 最近一次 mqttConnect 的 SUBACK 返回码（按连接 id）；独立方法回传，不进 mqttConnect 返回值。 */
+    private val lastSubacks = ConcurrentHashMap<String, List<Int>>()
     private val networkLock = Any()
 
     /**
@@ -239,7 +241,12 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
         }
     }
 
-    /** 连上 broker 并订阅；同一 id 重复连接会先断开旧的。返回 CONNACK 返回码。 */
+    /**
+     * 连上 broker 并订阅；同一 id 重复连接会先断开旧的。
+     *
+     * 返回契约恒为 CONNACK 返回码数字（promise.resolve(rc)）：不得改成对象/Map，否则旧 JS 的
+     * `rc !== 0` 会把每次连接都误判成「broker 拒绝连接」。SUBACK 摘要由 [mqttLastSuback] 另取。
+     */
     @ReactMethod
     fun mqttConnect(
         id: String,
@@ -254,6 +261,7 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
         io.execute {
             try {
                 clients.remove(id)?.disconnect()
+                lastSubacks.remove(id)
                 val topics = mutableListOf<String>()
                 val it = topicsJson.keySetIterator()
                 while (it.hasNextKey()) topics += topicsJson.getString(it.nextKey()) ?: ""
@@ -268,20 +276,36 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
                 )
                 clients[id] = client
                 val rc = client.connect()
-                // 订阅被 broker 拒（SUBACK=128）以前是完全静默的：把返回码带回去供 JS 记诊断行。
+                // 订阅被 broker 拒（SUBACK=128）以前是完全静默的：把返回码记下来供 JS 另取。
                 // 只在 rc==0 时订阅（与以前一致），不改 QoS、不改主题、不改发布任何行为。
                 val codes = if (rc == 0) client.subscribe(topics) else emptyList()
+                lastSubacks[id] = codes
                 XpengLog.log("mqtt", "connect id=$id host=$host rc=$rc sub=${codes.joinToString(",")}")
-                val result = Arguments.createMap()
-                result.putInt("rc", rc)
-                val sub = Arguments.createArray()
-                for (code in codes) sub.pushInt(code)
-                result.putArray("sub", sub)
-                promise.resolve(result)
+                promise.resolve(rc)
             } catch (e: Throwable) {
                 android.util.Log.e("XpengNet", "mqttConnect 失败", e)
                 XpengLog.log("mqtt", "connect failed id=$id err=${e.message ?: e.javaClass.simpleName}")
                 promise.reject("E_MQTT", e.message ?: e.javaClass.simpleName, e)
+            }
+        }
+    }
+
+    /**
+     * 最近一次 [mqttConnect] 的 SUBACK 返回码（每个订阅一个数字；空数组 = 没收到 SUBACK）。
+     *
+     * 为什么单独开方法：`mqttConnect` 的返回契约必须恒为 CONNACK 返回码数字（旧 JS 直接
+     * `rc !== 0` 判定），不能塞对象；新 JS 连接成功后可选调用本方法拿诊断摘要，旧 JS 不调也无影响。
+     */
+    @ReactMethod
+    fun mqttLastSuback(id: String, promise: Promise) {
+        io.execute {
+            try {
+                val codes = lastSubacks[id] ?: emptyList()
+                val array = Arguments.createArray()
+                for (code in codes) array.pushInt(code)
+                promise.resolve(array)
+            } catch (e: Throwable) {
+                promise.reject("E_MQTT_SUBACK", e.message ?: e.javaClass.simpleName, e)
             }
         }
     }
@@ -303,6 +327,7 @@ class XpengNetModule(private val ctx: ReactApplicationContext) :
     fun mqttDisconnect(id: String, promise: Promise) {
         io.execute {
             clients.remove(id)?.disconnect()
+            lastSubacks.remove(id)
             promise.resolve(null)
         }
     }

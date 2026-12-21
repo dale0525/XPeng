@@ -2079,13 +2079,17 @@ test('登出 + clearHealthSnapshots 完成之后到达的旧账号行不回放�
 
 // ── 状态链路诊断（sfix/r3 项 1）：整条链路过 store 落到报告 ──
 
-test('状态链路：statusadopt / statusdrop / downlink 经观察者进桶并出现在报告 [cloud] 段', async () => {
+test('状态链路：statusadopt / statusdrop / statusother / mqttlink / downlink 经观察者进桶并出现在报告', async () => {
   const storage = setup();
   initHealthSnapshotCapture();
   setActiveVehicle(VIN_A);
+  // 非状态下行（st=12 车控回执）：不得产生 statusdrop、不得改 lastdrop。
+  diagLog('statusother serviceType=12 msgType=2 keys=code,msg');
+  // 状态帧（st=19）没带 instant → no-instant(st=19,mt=2)。
   diagLog('statusdrop reason=no-instant serviceType=19 msgType=2 keys=msg,code,interval');
   diagLog('downlink topic=Xmart/Msg/User/a1b2c3d4 serviceType=19 msgType=2 hasVin=true' +
     ' vin=9f8e7d6c current=1a2b3c4d matchedCurrent=true');
+  diagLog('mqttlink rc=0 topics=3 names=Xmart/Msg/User/...,Xp/Msg/Push/... sub=count=3 codes=0,0,0');
   diagLog('statusadopt frames=3');
   diagLog('statusdrop reason=timeout elapsedMs=15002');
   await flushHealthSnapshot();
@@ -2095,6 +2099,8 @@ test('状态链路：statusadopt / statusdrop / downlink 经观察者进桶并�
   const snap = snapshotOf(storage, bucket);
   assert.equal(snap?.cloud.status?.frames, 3);
   assert.equal(snap?.cloud.statusDrop?.reason, 'timeout');
+  assert.equal(snap?.cloud.mqttLink?.rc, 0);
+  assert.equal(snap?.cloud.mqttLink?.names, 'Xmart/Msg/User/...,Xp/Msg/Push/...');
   assert.ok(
     snap?.cloudTrace.some((line) => line.line.startsWith('downlink topic=Xmart/Msg/User/...')),
     'downlink 行未进 cloudTrace 或 topic 未截成通道前缀',
@@ -2107,7 +2113,13 @@ test('状态链路：statusadopt / statusdrop / downlink 经观察者进桶并�
     appVersion: '0.21.1',
   });
   assert.match(report, /^status at=\d{2}:\d{2}:\d{2} frames=3 lastdrop=timeout$/m);
+  assert.match(
+    report,
+    /^mqtt rc=0 topics=3 names=Xmart\/Msg\/User\/\.\.\.,Xp\/Msg\/Push\/\.\.\. sub=count=3 codes=0,0,0$/m,
+  );
   assert.match(report, /downlink topic=Xmart\/Msg\/User\/\.\.\./);
+  assert.ok(!report.includes('statusother'), '非状态下行不得进报告');
+  assert.ok(!report.includes('serviceType=12'), '非状态下行不得进报告');
   // 整份报告（含 trace 行）都不出现 uid / 明文 VIN。
   assert.ok(!report.includes('a1b2c3d4'), '报告泄漏 topic 里的 uid');
   assert.ok(!report.includes(VIN_A), '报告泄漏明文 VIN');

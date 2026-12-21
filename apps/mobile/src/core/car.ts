@@ -8,12 +8,18 @@
 import {
   buildCarMessage,
   downlinkTopics,
+  normalizeSubackCodes,
   uplinkTopic,
   type DownlinkMessage,
 } from '@xpeng/protocol/src/mqtt';
 import { COMMANDS, READ_STATUS, type CommandDef } from '@xpeng/protocol/src/commands';
 import type { MqttAccount, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { acceptPushVerdict, IPUSH_WINDOW_MS, statusReplySettles } from '@xpeng/protocol/src/status-freshness';
+import {
+  acceptPushVerdict,
+  IPUSH_WINDOW_MS,
+  isStatusFrame,
+  statusReplySettles,
+} from '@xpeng/protocol/src/status-freshness';
 import {
   decideNetworkChangeAction,
   NETWORK_SWITCH_DEBOUNCE_MS,
@@ -29,44 +35,24 @@ import {
 } from '@xpeng/protocol/src/vehicle-runtime';
 import { sessionStore } from './session';
 import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
-import { downlinkLogLine, downlinkReasonText, topicChannelPrefix } from '@xpeng/protocol/src/diagnostic-log';
+import {
+  downlinkLogLine,
+  downlinkReasonText,
+  mqttLinkLogLine,
+  safeKeyNames,
+} from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor } from './diag';
 
 const CONNECTION_ID = 'car';
-/** `mqttlink` 行里的通道前缀清单上限（再多也读不过来，且会撑长日志行）。 */
-const MQTT_LINK_MAX_NAMES = 6;
-/** `statusdrop` 行里的顶层键名上限：够看出「这帧到底带了什么」，又不至于刷屏。 */
-const STATUS_DROP_MAX_KEYS = 5;
-
-/** 诊断行里的单个 token：只允许安全字符，避免脏键名把行拼坏。 */
-function safeToken(value: unknown, max = 24): string {
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  if (typeof value !== 'string') return '-';
-  const text = value.trim();
-  return /^[A-Za-z0-9_.-]{1,64}$/.test(text) ? text.slice(0, max) : '-';
-}
-
-/** 下行 state 的顶层键名摘要（**只出键名，不出取值**；最多 5 个）。 */
-function topLevelKeyNames(content: unknown): string {
-  if (!content || typeof content !== 'object' || Array.isArray(content)) return '-';
-  const keys: string[] = [];
-  for (const key of Object.keys(content as Record<string, unknown>)) {
-    if (!/^[A-Za-z0-9_.-]{1,24}$/.test(key)) continue;
-    keys.push(key);
-    if (keys.length >= STATUS_DROP_MAX_KEYS) break;
-  }
-  return keys.length > 0 ? keys.join(',') : '-';
-}
 
 /**
- * `mqttlink` 行里的 SUBACK 摘要：只有数量与返回码数字，没有任何主题原文。
- *
- * MQTT 3.1.1 的 SUBACK 返回码：`0/1/2` = 授予对应 QoS、`128` = broker 拒绝订阅。
- * 只回传数字，是为了在日志里能直接区分「订阅被拒（128）」与「根本没收到 SUBACK」。
+ * 诊断行里的 `serviceType` / `msgType` token：只接受有限数字（或纯数字串），
+ * 其余一律 `-`——防止脏字符串把行拼坏或变成原文出口。
  */
-function subackSummary(codes: readonly number[]): string {
-  if (codes.length === 0) return 'none';
-  return `count=${codes.length} codes=${codes.join(',')}`;
+function numericToken(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value));
+  if (typeof value === 'string' && /^\d{1,12}$/.test(value.trim())) return value.trim();
+  return '-';
 }
 
 export type LinkState = 'idle' | 'connecting' | 'online' | 'offline';
@@ -302,7 +288,8 @@ class CarLink {
         }),
       );
 
-      const connResult = await native.mqttConnect(
+      // 返回契约恒为 CONNACK 返回码（数字）：旧 JS 的 `rc !== 0` 判据在新原生下照常成立。
+      const rc = await native.mqttConnect(
         CONNECTION_ID,
         host,
         Number(portText || 8883),
@@ -319,22 +306,25 @@ class CarLink {
         // `clients.remove(id)?.disconnect()` 清掉旧 client）。
         return;
       }
-      // 新版原生回 { rc, sub }；旧原生壳（Dev 下 JS 先换）回裸 CONNACK 数字。
-      const rc = typeof connResult === 'number' ? connResult : (connResult?.rc ?? -1);
-      const subCodes =
-        typeof connResult === 'number' || !Array.isArray(connResult?.sub) ? [] : connResult.sub;
-      // 体检报告里的 `mqttlink`：连接返回码 + 订阅了几条 + 每条通道的类别前缀 +
-      // SUBACK 摘要。订阅被 broker 拒（codes 里出现 128）时以前是完全静默的——
-      // 这里只回传数字与脱敏前缀，不动连接/发布/QoS 任何行为。
+      // SUBACK 摘要走独立原生方法（旧原生壳没有该方法 → 空表，不影响连接判定）。
+      let subCodes: number[] = [];
+      try {
+        if (typeof native.mqttLastSuback === 'function') {
+          subCodes = normalizeSubackCodes(await native.mqttLastSuback(CONNECTION_ID));
+        }
+      } catch {
+        subCodes = [];
+      }
+      // 体检报告 `[cloud]` 的 mqtt 行：连接返回码 + 订阅了几条 + 每条通道的类别前缀 +
+      // SUBACK 摘要（只出前缀与数字）。订阅被 broker 拒（codes 里出现 128）时以前是
+      // 完全静默的；不动连接/发布/QoS 任何行为。
       diagLog(
-        `mqttlink rc=${rc} topics=${Object.keys(topics).length}` +
-          ` names=${
-            Object.values(topics)
-              .map((topic) => topicChannelPrefix(redactor.topic(topic)))
-              .slice(0, MQTT_LINK_MAX_NAMES)
-              .join(',')
-          }` +
-          ` sub=${subackSummary(subCodes)}`,
+        mqttLinkLogLine(redactor, {
+          rc,
+          topics: Object.keys(topics).length,
+          topicList: Object.values(topics),
+          subCodes,
+        }),
       );
       if (rc !== 0) {
         xpLog('mqtt', `connect refused rc=${rc}`, 'w');
@@ -620,21 +610,28 @@ class CarLink {
       }
       const status = mergeStatus(this.runtime.lastStatus, content as VehicleStatus);
       this.runtime.lastStatus = status;
-      // 状态链路事实：到过没有、到了几帧、最后一帧什么时候到的（体检报告直接取用）。
-      this.runtime.statusAt = Date.now();
+      // 状态链路事实：到过几帧（体检报告的 frames/at 来自这条 statusadopt 诊断行）。
       this.runtime.statusFrames += 1;
       diagLog(`statusadopt frames=${this.runtime.statusFrames}`);
       for (const fn of this.statusListeners) fn(status);
-    } else {
-      // 「状态为什么没到」必须在日志里能查：拆成两类原因——推送被新鲜度守卫丢弃
-      // （in-flight / ignore-window / replay），或帧本身没带 instant（no-instant，
+    } else if (isStatusFrame({ serviceType: msg.service_type, content })) {
+      // 只有状态帧才允许记 statusdrop：「状态为什么没到」拆成两类原因——推送被新鲜度
+      // 守卫丢弃（in-flight / ignore-window / replay），或帧本身没带 instant（no-instant，
       // 车端只回了受理确认帧）。只记键名与类型码，不记任何取值。
       const reason = accepted ? 'no-instant' : (verdict.reason ?? 'dropped');
       diagLog(
         `statusdrop reason=${reason}` +
-          ` serviceType=${safeToken(msg.service_type)}` +
-          ` msgType=${safeToken(msg.msg_type)}` +
-          ` keys=${topLevelKeyNames(content)}`,
+          ` serviceType=${numericToken(msg.service_type)}` +
+          ` msgType=${numericToken(msg.msg_type)}` +
+          ` keys=${safeKeyNames(content)}`,
+      );
+    } else {
+      // 非状态下行（st=12 等车控回执 / 其它推送）：不含 instant 是正常的，**不得**算成
+      // 状态帧被丢弃，也不改报告的 lastdrop；只留一条独立 token 供排查下行是否到达。
+      diagLog(
+        `statusother serviceType=${numericToken(msg.service_type)}` +
+          ` msgType=${numericToken(msg.msg_type)}` +
+          ` keys=${safeKeyNames(content)}`,
       );
     }
 

@@ -135,7 +135,13 @@ export function ClimateControlSheet({
       onClose={onClose}
       title="空调与温控"
       height="86%"
-      footer={<FeedbackBar kind={feedback.kind} text={feedback.text} />}>
+      footer={
+        <FeedbackBar
+          kind={feedback.kind}
+          text={feedback.text}
+          onDismiss={runner.feedback ? () => runner.dismissFeedback(runner.feedback?.id) : undefined}
+        />
+      }>
       <ScrollView
         className="flex-1"
         contentContainerClassName="px-4 py-4 gap-4"

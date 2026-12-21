@@ -116,6 +116,16 @@ test('debugSimFor：默认 null，已知指令返回约定形态', () => {
   assert.equal(noChange.noChange, true);
 });
 
+test('F10 取证预设：light.flash 正式进 DEBUG_SIMS（code=1 + 多行中文拒因）', () => {
+  const flash = debugSimFor('light.flash');
+  assert.ok(flash, 'light.flash 模拟预设未进 DEBUG_SIMS');
+  assert.equal(flash.receipt, 'reject');
+  assert.equal(flash.code, 1);
+  assert.equal(typeof flash.msg, 'string');
+  assert.ok((flash.msg ?? '').length >= 30, '拒因文案太短，无法验证 3 行完整展示');
+  assert.match(flash.msg ?? '', /[\u4e00-\u9fff]/);
+});
+
 test('P1-3 App 接线：debugFunctionPreset 注入 capabilityVehicle，caps/trunkSupported 统一走它', () => {
   const app = readFileSync(APP, 'utf8');
   // 预设函数真的被 App 引用（不再是零调用点的死函数）。

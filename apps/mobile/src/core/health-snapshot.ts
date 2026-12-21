@@ -20,6 +20,7 @@ import {
   fieldShape,
   fieldShapes,
   shortHash,
+  MQTT_LINK_MAX_NAMES,
   topicChannelPrefix,
 } from '@xpeng/protocol/src/diagnostic-log.ts';
 import type { BleTier } from '@xpeng/protocol/src/vehicle-capability.ts';
@@ -49,6 +50,27 @@ export const HEALTH_REPORT_V3_MAX_CHARS = 220;
 
 /** `statusdrop reason=` 允许的原因 token；其它一律归一为 `-`（不得让行内容带任意文本）。 */
 const STATUS_DROP_REASON_RE = /^[a-z][a-z-]{0,23}$/;
+/** `mqttlink sub=` 只允许 `none` 或 `count=N codes=a,b,c`。 */
+const MQTT_LINK_SUB_RE = /^(none|count=\d{1,3} codes=\d{1,3}(?:,\d{1,3}){0,15})$/;
+
+/**
+ * `mqttlink names=` 逐项校验：每项必须已经是一个「通道类别前缀」（`topicChannelPrefix`
+ * 幂等成立），最多 6 项；任一项不合规就整体归一为 `-`——脏快照里的 uid 原文进不来。
+ */
+function normalizeMqttLinkNames(raw: string): string {
+  const items = raw.split(',');
+  if (items.length === 0 || items.length > MQTT_LINK_MAX_NAMES) return '-';
+  for (const item of items) {
+    if (item === '-') continue;
+    if (!/^[A-Za-z0-9_./+-]{1,64}$/.test(item)) return '-';
+    if (topicChannelPrefix(item) !== item) return '-';
+  }
+  return items.join(',').slice(0, 200);
+}
+/** 状态码/返回码归一：只收有限整数并夹到合理范围。 */
+function clampStatusNumber(value: number): number {
+  return Math.max(-1, Math.min(1_000_000, Math.trunc(value)));
+}
 
 /** 快照里保存的单条链路行：`at` = epoch ms；`line` = 已脱敏单行（≤180 字符）。 */
 export interface TraceLine {
@@ -92,8 +114,16 @@ export interface HealthSnapshot {
     keyMeta?: KeyMetaSnapshot; // 仅 unsupported 车型
     /** 状态帧到达摘要（`statusadopt` 行）：最近一次采纳时刻 + 本次链路帧数。 */
     status?: { at: number; frames: number };
-    /** 最近一次状态被丢弃的原因（`statusdrop` 行）：回答「状态为什么没到」，不含任何原文。 */
-    statusDrop?: { at: number; reason: string };
+    /** 最近一次状态帧被丢弃的原因（`statusdrop` 行）：回答「状态为什么没到」，不含任何原文。 */
+    statusDrop?: {
+      at: number;
+      reason: string;
+      /** 该状态帧的 service_type / msg_type（数字，安全）；timeout/publish-failed 行没有。 */
+      serviceType?: number;
+      msgType?: number;
+    };
+    /** 最近一次建连的 MQTT 通道摘要（`mqttlink` 行）：返回码/条数/通道前缀/SUBACK 摘要。 */
+    mqttLink?: { rc: number; topics: number; names: string; sub: string; at: number };
   };
   ble: {
     cap?: {
@@ -151,6 +181,19 @@ function normalizeLineText(line: string, maxChars: number): string {
   return collapsed.slice(0, Math.max(0, maxChars));
 }
 
+/**
+ * 链路行读/写两道的统一净化：`downlink` 行的 topic 一律重写成通道类别前缀（无法识别
+ * `topic=` 时 fail-closed 丢弃该行，返回 `null`）。
+ *
+ * 写路径（`compactDiagLineForSnapshot`）已做过一次；这里保证「脏快照 / 旧版本写入 /
+ * 手工改盘」读回与渲染时也不会把 uid / deviceId 原文带进报告。
+ */
+function sanitizeTraceLine(line: string): string | null {
+  const trimmed = line.trim();
+  if (trimmed.startsWith('downlink ')) return compactDownlinkLine(trimmed);
+  return line;
+}
+
 function normalizeTraceList(value: unknown, maxLines: number): TraceLine[] {
   if (!Array.isArray(value)) return [];
   const out: TraceLine[] = [];
@@ -159,7 +202,9 @@ function normalizeTraceList(value: unknown, maxLines: number): TraceLine[] {
     const at = asFiniteNumber(item.at);
     const line = asString(item.line);
     if (at === null || line === null) continue;
-    out.push({ at, line: normalizeLineText(line, HEALTH_TRACE_LINE_MAX_CHARS) });
+    const safe = sanitizeTraceLine(line);
+    if (safe === null) continue;
+    out.push({ at, line: normalizeLineText(safe, HEALTH_TRACE_LINE_MAX_CHARS) });
   }
   return out.slice(-maxLines);
 }
@@ -280,9 +325,26 @@ function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
   if (isRecord(value.statusDrop)) {
     const sd = value.statusDrop;
     const reason = asString(sd.reason);
-    out.statusDrop = {
+    const drop: NonNullable<HealthSnapshot['cloud']['statusDrop']> = {
       at: asFiniteNumber(sd.at) ?? 0,
       reason: reason !== null && STATUS_DROP_REASON_RE.test(reason) ? reason : '-',
+    };
+    const serviceType = asFiniteNumber(sd.serviceType);
+    if (serviceType !== null) drop.serviceType = clampStatusNumber(serviceType);
+    const msgType = asFiniteNumber(sd.msgType);
+    if (msgType !== null) drop.msgType = clampStatusNumber(msgType);
+    out.statusDrop = drop;
+  }
+  if (isRecord(value.mqttLink)) {
+    const ml = value.mqttLink;
+    const names = asString(ml.names) ?? '-';
+    const sub = asString(ml.sub) ?? '-';
+    out.mqttLink = {
+      at: asFiniteNumber(ml.at) ?? 0,
+      rc: clampStatusNumber(asFiniteNumber(ml.rc) ?? -1),
+      topics: Math.max(0, Math.min(1_000, Math.trunc(asFiniteNumber(ml.topics) ?? 0))),
+      names: normalizeMqttLinkNames(names),
+      sub: MQTT_LINK_SUB_RE.test(sub) ? sub.slice(0, 80) : '-',
     };
   }
   return out;
@@ -725,9 +787,10 @@ function compactRemoteCapabilities(text: string, now: number): SnapshotPatch | n
  * （serviceType / msgType / hasVin / vin / current / matchedCurrent / dropped）都是
  * 数字、布尔或 8 位哈希，可以原样进快照。
  */
-function compactDownlinkLine(text: string): string {
+function compactDownlinkLine(text: string): string | null {
   const match = /(?:^|\s)topic=(\S*)/.exec(text);
-  if (!match) return text;
+  // fail-closed：认不出 `topic=` 的 downlink 行本身就是异常脏行，丢掉比赌它没带裸标识安全。
+  if (!match) return null;
   const prefix = topicChannelPrefix(REPORT_REDACTOR.topic(match[1]));
   return text.replace(match[0], ` topic=${prefix}`);
 }
@@ -737,8 +800,10 @@ function compactDownlinkLine(text: string): string {
  *
  * - `vehiclefunctions` → 只留 `type/total/on(=1 的键)`；
  * - `statusschema` → 只留 `fields/domains/sig` 摘要（不存全量叶子）；
- * - `statusadopt` → `cloud.status`（最近一次状态帧到达时刻与帧数）；
- * - `statusdrop` → `cloud.statusDrop`（只留原因 token，回答「状态为什么没到」）；
+ * - `statusadopt` → `cloud.status`（到达时刻与帧数），并清掉旧的 `statusDrop`；
+ * - `statusdrop` → `cloud.statusDrop`（只留原因 token + 安全数字 st/mt）；
+ * - `mqttlink` → `cloud.mqttLink`（返回码/条数/通道前缀/SUBACK 摘要）；
+ * - `statusother`（非状态下行）→ 忽略，不进快照也不改 lastdrop；
  * - `remotecap` / `cloudcap` / `cap` → 结构化摘要或原样（长度受控）；
  * - `ctl` / `fallback` → `bleTrace`；`cloudcmd/cloudack/cloudreject/clouddiff/downlink`
  *   → `cloudTrace`（`downlink` 的 topic 只留通道类别前缀）；
@@ -781,18 +846,45 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
 
   if (text.startsWith('statusadopt ')) {
     const frames = parseOptionalNumber(fieldToken(text, 'frames'));
+    // 采纳成功即清掉上一次丢弃记录：`lastdrop` 只表示「自上次成功采纳以来最近一次
+    // 真实丢弃」，否则健康车会常驻 lastdrop=no-instant。
     return {
       cloud: {
         status: { at: now, frames: Math.max(0, Math.min(1_000_000, Math.trunc(frames ?? 0))) },
+        statusDrop: undefined,
       },
     };
   }
 
   if (text.startsWith('statusdrop ')) {
     const raw = fieldToken(text, 'reason');
+    const drop: NonNullable<HealthSnapshot['cloud']['statusDrop']> = {
+      at: now,
+      reason: raw !== undefined && STATUS_DROP_REASON_RE.test(raw) ? raw : '-',
+    };
+    const serviceType = parseOptionalNumber(fieldToken(text, 'serviceType'));
+    if (serviceType !== null) drop.serviceType = clampStatusNumber(serviceType);
+    const msgType = parseOptionalNumber(fieldToken(text, 'msgType'));
+    if (msgType !== null) drop.msgType = clampStatusNumber(msgType);
+    return { cloud: { statusDrop: drop } };
+  }
+
+  if (text.startsWith('mqttlink ')) {
+    const names = fieldToken(text, 'names') ?? '-';
+    // `sub=count=3 codes=0,0,0` 自身含空格，取 ` sub=` 之后的整段（到行尾）。
+    const subMatch = /\bsub=(.+)$/.exec(text);
+    const sub = subMatch ? subMatch[1].trim() : '-';
+    const rc = parseOptionalNumber(fieldToken(text, 'rc')) ?? -1;
+    const topics = parseOptionalNumber(fieldToken(text, 'topics')) ?? 0;
     return {
       cloud: {
-        statusDrop: { at: now, reason: raw !== undefined && STATUS_DROP_REASON_RE.test(raw) ? raw : '-' },
+        mqttLink: {
+          at: now,
+          rc: clampStatusNumber(rc),
+          topics: Math.max(0, Math.min(1_000, Math.trunc(topics))),
+          names: normalizeMqttLinkNames(names),
+          sub: MQTT_LINK_SUB_RE.test(sub) ? sub.slice(0, 80) : '-',
+        },
       },
     };
   }
@@ -826,16 +918,22 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
     return { bleTrace: { at: now, line: normalizeLineText(text, HEALTH_TRACE_LINE_MAX_CHARS) } };
   }
 
+  if (text.startsWith('downlink ')) {
+    const compacted = compactDownlinkLine(text);
+    if (compacted === null) return null;
+    return {
+      cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
+    };
+  }
+
   if (
     text.startsWith('cloudcmd ') ||
     text.startsWith('cloudack ') ||
     text.startsWith('cloudreject ') ||
-    text.startsWith('clouddiff ') ||
-    text.startsWith('downlink ')
+    text.startsWith('clouddiff ')
   ) {
-    const compacted = text.startsWith('downlink ') ? compactDownlinkLine(text) : text;
     return {
-      cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
+      cloudTrace: { at: now, line: normalizeLineText(text, HEALTH_TRACE_LINE_MAX_CHARS) },
     };
   }
 
@@ -858,7 +956,8 @@ export function appendTraceLine(
   const out = list.map((item) => ({ at: item.at, line: item.line }));
   if (maxLines <= 0) return out.slice(0, 0);
   const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Date.now();
-  const rawLine = typeof entry.line === 'string' ? normalizeLineText(entry.line, Number.MAX_SAFE_INTEGER) : '';
+  const rawSource = typeof entry.line === 'string' ? normalizeLineText(entry.line, Number.MAX_SAFE_INTEGER) : '';
+  const rawLine = rawSource ? (sanitizeTraceLine(rawSource) ?? '') : '';
   if (!rawLine) return out.slice(-maxLines);
   const base = rawLine.slice(0, cap);
 
@@ -1108,7 +1207,21 @@ function renderStatusLink(
   // `at` 为 0 表示「有记录但时刻无效」（脏快照归一后的形态），一样按「没到过」展示。
   const at = status && status.at > 0 ? formatClockSeconds(status.at) : '-';
   const frames = status ? status.frames : 0;
-  return `status at=${at} frames=${frames} lastdrop=${drop?.reason ?? '-'}`;
+  let lastdrop = '-';
+  if (drop && drop.reason && drop.reason !== '-') {
+    // 状态帧丢弃带上 st/mt，读报告的人能直接区分「st=19 确认帧」与其它类别。
+    const meta =
+      drop.serviceType !== undefined || drop.msgType !== undefined
+        ? `(st=${drop.serviceType ?? '-'},mt=${drop.msgType ?? '-'})`
+        : '';
+    lastdrop = `${drop.reason}${meta}`;
+  }
+  return `status at=${at} frames=${frames} lastdrop=${lastdrop}`;
+}
+
+/** `[cloud]` 的 MQTT 建连摘要：`mqtt rc=0 topics=3 names=… sub=count=3 codes=0,0,0`。 */
+function renderMqttLink(link: NonNullable<HealthSnapshot['cloud']['mqttLink']>): string {
+  return `mqtt rc=${link.rc} topics=${link.topics} names=${link.names || '-'} sub=${link.sub || '-'}`;
 }
 
 function renderRemoteCapabilities(
@@ -1222,15 +1335,43 @@ function renderKeyMeta(meta: KeyMetaSnapshot): string {
   return build(0, 0, 40, 20, 20, 10).slice(0, KEY_META_MAX_CHARS);
 }
 
+/** `downlink` 行在链路环里只作辅助证据：裁剪时优先淘汰，绝不挤掉云控证据。 */
+function isDownlinkTraceLine(line: string): boolean {
+  return typeof line === 'string' && line.startsWith('downlink ');
+}
+
+/**
+ * 按 `limit` 选行。给了 `isPriority` 时：先从新到旧收优先行，再用其余行（从新到旧）
+ * 填满剩余名额，最后按原时间顺序输出。云控证据（cloudcmd/ack/reject/diff）是优先行，
+ * `downlink` 行只填剩余名额——24 行里 20 行下行也挤不掉 cloudreject。
+ */
+function selectTraceLines(
+  lines: readonly TraceLine[],
+  limit: number,
+  isPriority?: (line: string) => boolean,
+): TraceLine[] {
+  if (limit <= 0) return [];
+  if (!isPriority || lines.length <= limit) return lines.slice(Math.max(0, lines.length - limit));
+  const keep = new Set<TraceLine>();
+  for (let i = lines.length - 1; i >= 0 && keep.size < limit; i -= 1) {
+    if (isPriority(lines[i].line)) keep.add(lines[i]);
+  }
+  for (let i = lines.length - 1; i >= 0 && keep.size < limit; i -= 1) {
+    keep.add(lines[i]);
+  }
+  return lines.filter((item) => keep.has(item));
+}
+
 function renderTraceBlock(
   title: string,
   lines: readonly TraceLine[],
   limit: number,
   total: number,
+  isPriority?: (line: string) => boolean,
 ): string[] {
   const out: string[] = [`${title} (${total}):`];
   if (total === 0) return out;
-  const shown = limit > 0 ? lines.slice(Math.max(0, lines.length - limit)) : [];
+  const shown = selectTraceLines(lines, limit, isPriority);
   for (const item of shown) {
     out.push(`  ${formatClock(item.at)} ${normalizeLineText(item.line, HEALTH_TRACE_LINE_MAX_CHARS)}`);
   }
@@ -1400,6 +1541,7 @@ function buildReport(
   lines.push('[cloud]');
   // 状态链路摘要放在最前：DM 车型「一帧都没到」是报告里最该先被看到的一条。
   lines.push(renderStatusLink(snap.cloud.status, snap.cloud.statusDrop));
+  if (snap.cloud.mqttLink) lines.push(renderMqttLink(snap.cloud.mqttLink));
   if (snap.cloud.cloudCap) lines.push(normalizeLineText(snap.cloud.cloudCap, CLOUD_CAP_MAX_CHARS));
   if (snap.cloud.vehicleFunctions) lines.push(renderVehicleFunctions(snap.cloud.vehicleFunctions));
   if (snap.cloud.statusSchema) lines.push(renderStatusSchema(snap.cloud.statusSchema));
@@ -1423,7 +1565,15 @@ function buildReport(
   lines.push('[cloud trace]');
   const cloudTraceTotal = snap.cloudTrace.length;
   if (cloudTraceTotal > 0) {
-    lines.push(...renderTraceBlock('cloud trace', snap.cloudTrace, cloudLimit, cloudTraceTotal));
+    lines.push(
+      ...renderTraceBlock(
+        'cloud trace',
+        snap.cloudTrace,
+        cloudLimit,
+        cloudTraceTotal,
+        (line) => !isDownlinkTraceLine(line),
+      ),
+    );
   }
 
   return lines.join('\n');
@@ -1433,7 +1583,8 @@ function buildReport(
  * 渲染紧凑体检报告（Spec §3.4）。
  *
  * - 输入先 `trimSnapshot`，输出恒 ≤ `HEALTH_REPORT_MAX_CHARS`（4000 字符）；
- * - 超长时从最旧的 BLE trace 行开始丢，再丢最旧 cloudTrace 行，段尾标 `…(+N 条已省略)`；
+ * - 超长时从最旧的 BLE trace 行开始丢，再丢 cloudTrace 行（优先淘汰 downlink 行，
+ *   保留 cloudcmd/ack/reject/diff 云控证据），段尾标 `…(+N 条已省略)`；
  * - 返回前整段再过一道材料段预擦 + redactor（含 8 位 hex 幂等放行与能力键白名单保护），
  *   保证即使调用方塞进脏快照也不输出任何原始敏感值。
  */

@@ -230,6 +230,15 @@ export function ControlScreen(props: {
         }
       }
       // 开/关都需二次确认，由确认抽屉按实时状态决定方向。
+      // 再次点击尾门键帽不走 runCommand（不置 pending），这里显式清掉上一次的键帽失败态。
+      const tailgateCommandId = quickCommandId('tailgateOpen', {
+        locked,
+        tailgateOpen,
+        sentinelOn,
+        hvacOn: h?.hvac_on === 1,
+        defrostOn: (h?.hvac_defrost ?? 0) > 0,
+      });
+      if (tailgateCommandId) runner.clearFailed(tailgateCommandId);
       setTrunkConfirmVisible(true);
       return;
     }
@@ -634,7 +643,6 @@ export function ControlScreen(props: {
               kind={runnerNote.kind}
               text={runnerNote.text}
               testID="feedback-bar"
-              maxLines={3}
               onDismiss={() => runner.dismissFeedback(runnerFeedback?.id)}
             />
           ) : null}

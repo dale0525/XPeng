@@ -41,8 +41,11 @@ class MqttClient(
      * 为什么不在 `subscribe()` 里自己读：读循环线程已经占着同一个 InputStream，
      * 两处各读一份会把字节流拆散（谁读到哪里取决于调度）。所以 SUBACK 由读循环
      * 解析后落进 [subackCodes] 并 countDown，`subscribe()` 只等结果。
+     *
+     * 每次 `subscribe()` 新建一个闸并替换本字段（不是一次性字段）：同一实例二次订阅
+     * 也能重新等待，不会因上一闸已归零而立刻返回空表。
      */
-    private val subackLatch = CountDownLatch(1)
+    @Volatile private var subackLatch: CountDownLatch? = null
     @Volatile private var subackCodes: List<Int> = emptyList()
 
     fun connect(timeoutMs: Int = 15_000): Int {
@@ -91,9 +94,11 @@ class MqttClient(
             body += b.toList()
             body += 1 // QoS 1
         }
+        val latch = CountDownLatch(1)
+        subackLatch = latch
         subackCodes = emptyList()
         write(frame(0x82, body.toByteArray()))
-        subackLatch.await(SUBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        latch.await(SUBACK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         val codes = subackCodes
         Log.i("MqttClient", "SUBACK topics=${topics.size} codes=${if (codes.isEmpty()) "none" else codes.joinToString(",")}")
         return codes
@@ -152,7 +157,7 @@ class MqttClient(
                         val codes = mutableListOf<Int>()
                         for (i in 3 until pkt.size) codes += pkt[i].toInt() and 0xFF
                         subackCodes = codes
-                        subackLatch.countDown()
+                        subackLatch?.countDown()
                     }
                     else -> Unit
                 }

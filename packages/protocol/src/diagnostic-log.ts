@@ -227,7 +227,7 @@ const SENSITIVE_KEY_SET = new Set(SENSITIVE_KEYS.map((key) => key.toLowerCase())
 const COORDINATE_KEY_SET = new Set(['lat', 'latitude', 'lon', 'lng', 'longitude']);
 
 /** 键名是否像敏感标识（`vin` 也显式算在内）。 */
-function isSensitiveKeyName(name: string): boolean {
+export function isSensitiveKeyName(name: string): boolean {
   const lower = name.toLowerCase();
   return SENSITIVE_KEY_SET.has(lower) || lower === 'vin' || COORDINATE_KEY_SET.has(lower);
 }
@@ -482,6 +482,70 @@ export function downlinkLogLine(
 
 function shapeOf(value: unknown): string {
   return value === undefined || value === null ? '-' : String(value).slice(0, 12);
+}
+
+/** 诊断行 `keys=` 最多列几个顶层键名。 */
+export const SAFE_KEY_NAMES_MAX = 5;
+/** 协议实际顶层字段长上限（`digital_vehicle` 15 字符，留 1 位余量）。 */
+const SAFE_KEY_NAME_MAX_CHARS = 16;
+
+/**
+ * `msg_content` 顶层键名摘要（**只出键名、不出取值**）。
+ *
+ * 白名单收紧（隐私纵深）：跳过命中 `isSensitiveKeyName` 的敏感键名（uid/vin/token/…）、
+ * 拒绝纯数字键名与非法字符、键名长度收到协议实际字段长（≤16）；最多 [max] 个。
+ * 逗号分隔的键名清单不会被 `redactor.text` 的 `key=value` 规则擦掉，所以这里必须自己挡住。
+ */
+export function safeKeyNames(content: unknown, max: number = SAFE_KEY_NAMES_MAX): string {
+  if (!content || typeof content !== 'object' || Array.isArray(content)) return '-';
+  const limit = Math.max(1, Math.trunc(max));
+  const keys: string[] = [];
+  for (const key of Object.keys(content as Record<string, unknown>)) {
+    if (key.length > SAFE_KEY_NAME_MAX_CHARS) continue;
+    // 必须字母开头（拒绝纯数字键名 / 以数字开头的脏键名）且只含安全字符。
+    if (!/^[A-Za-z][A-Za-z0-9_.-]*$/.test(key)) continue;
+    if (isSensitiveKeyName(key)) continue;
+    keys.push(key);
+    if (keys.length >= limit) break;
+  }
+  return keys.length > 0 ? keys.join(',') : '-';
+}
+
+/** `mqttlink` 行里最多列几个通道前缀。 */
+export const MQTT_LINK_MAX_NAMES = 6;
+
+export interface MqttLinkLogInput {
+  /** CONNACK 返回码（非有限数归一 -1）。 */
+  rc: number;
+  /** 订阅主题条数。 */
+  topics: number;
+  /** 订阅主题清单（只用于提取通道类别前缀，绝不输出原文）。 */
+  topicList: readonly string[];
+  /** SUBACK 每个订阅的返回码（空表 = 没收到 SUBACK）。 */
+  subCodes: readonly number[];
+}
+
+/**
+ * `mqttlink` 诊断行：连接返回码 + 订阅条数 + 通道类别前缀清单 + SUBACK 摘要。
+ *
+ * 只出通道前缀（先 `redactor.topic()` 再 `topicChannelPrefix()`，两道只减不增）与
+ * 数字，绝不含主题原文里的 uid / deviceId；订阅被 broker 拒（codes 含 128）时一眼可见。
+ */
+export function mqttLinkLogLine(redactor: DiagnosticRedactor, input: MqttLinkLogInput): string {
+  const rc = Number.isFinite(input?.rc) ? Math.trunc(input.rc) : -1;
+  const topics =
+    Number.isFinite(input?.topics) && input.topics >= 0 ? Math.trunc(input.topics) : 0;
+  const list = Array.isArray(input?.topicList) ? input.topicList : [];
+  const names =
+    list
+      .map((topic) => topicChannelPrefix(redactor.topic(typeof topic === 'string' ? topic : '')))
+      .slice(0, MQTT_LINK_MAX_NAMES)
+      .join(',') || '-';
+  const codes = (Array.isArray(input?.subCodes) ? input.subCodes : []).filter(
+    (code): code is number => typeof code === 'number' && Number.isFinite(code),
+  );
+  const sub = codes.length === 0 ? 'none' : `count=${codes.length} codes=${codes.join(',')}`;
+  return `mqttlink rc=${rc} topics=${topics} names=${names} sub=${sub}`;
 }
 
 /**

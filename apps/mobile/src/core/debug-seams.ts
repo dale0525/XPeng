@@ -141,6 +141,8 @@ export interface DebugCommandSim {
   receipt: 'ok' | 'reject';
   /** 拒收时车端返回的错误码（仅日志/提示展示）。 */
   code?: number;
+  /** 拒收时车端返回的中文原因（仅提示展示；缺省用通用调试文案）。 */
+  msg?: string;
   /** 模拟延迟回读值（0/1/2/3）；缺省表示不回读，交由超时结算。 */
   readbackValue?: number;
   /** true = 永不匹配（演示 55 秒窗口结束仍「未检测到状态变化」）。 */
@@ -159,6 +161,13 @@ const DEBUG_SIMS: Record<string, DebugCommandSim> = {
   'mirror.heatOn': { receipt: 'ok' },
   'steering.heatOn': { receipt: 'ok' },
   'hvac.highTemp': { receipt: 'reject', code: 40001 },
+  // UX 取证（sfix-r3 反馈条）：长中文拒因验证「失败提示完整 3 行 + 8 秒停留 + 点击关闭」，
+  // 以及点击关闭后键帽失败态同步清除。仅 `__DEV__ && debugSeams` 生效，不触发真实云控。
+  'light.flash': {
+    receipt: 'reject',
+    code: 1,
+    msg: '车身控制器拒绝执行：车辆当前处于充电状态，闪灯与喇叭功能已被远程禁用，请先结束充电、将挡位挂入 P 挡并把车钥匙带离车辆后重试',
+  },
 };
 
 /** 取某条指令的模拟形态；默认 `null` 表示不做任何模拟（真实下发）。 */

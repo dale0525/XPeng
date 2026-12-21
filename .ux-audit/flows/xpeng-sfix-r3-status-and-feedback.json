@@ -1,30 +1,91 @@
 {
   "name": "xpeng-sfix-r3-status-and-feedback",
-  "description": "XPeng S 级快修二期（sfix/r3）取证：① 无状态数据态（SOC —、续航 — km、电量条置灰无格、门锁/车窗/空调温度干净留白）；② 从车控页快捷方式键帽制造一次云控拒收（debug 测试替身注入 code=1 + 中文拒因）后，底部固定反馈层在首屏可见、完整多行拒因、键帽失败态可见。前置：Debug 构建 + 演示模式 + 设置内 Debug 接缝开启（debug.seams=1）。两处 fixture 仅为取证临时注入、不随代码提交：demo-data 的 DEMO_STATUS 清空（①）、debug-seams 的 light.flash code=1 与 command-runner 的拒因文案（②）。截图另存于本目录 sfix-r3-01-* / sfix-r3-02-*。",
+  "description": "XPeng S 级快修二期（sfix/r3）取证：① 无状态数据态（SOC —、续航 — km、电量条置灰无格、门锁/车窗/空调温度干净留白）；② 从车控页快捷方式键帽制造一次云控拒收（debug 测试替身 light.flash code=1 + 多行中文拒因）后，底部固定反馈层在首屏可见、完整 3 行拒因、键帽失败态可见；③ 点击关闭提示条后，反馈条回常态且键帽失败态同步清除。前置：Debug 构建 + 演示模式 + 设置内 Debug 接缝开启（debug.seams=1）。②③ 的拒收预设已正式写入 debug-seams 的 DEBUG_SIMS（仅 __DEV__ && debugSeams 生效），无需临时改动；① 的无状态态仍需临时清空 demo-data 的 DEMO_STATUS（取证用 fixture，不随代码提交）。（现有断言键只有 text/visible，无法断言「某文本不存在」；提示条与键帽失败态已消失由截图 03 呈现。）截图另存于本目录 sfix-r3-01-* / sfix-r3-02-cloud-reject-* / sfix-r3-03-dismiss-*。",
   "targetType": "android",
   "deviceId": "{{deviceId}}",
   "appPackage": "com.logiconsole.xpcarinfo",
   "networkPolicy": "none",
   "steps": [
-    { "name": "等待 App 就绪", "action": "wait", "ms": 800 },
-    { "name": "回到车控", "action": "click", "target": "车控" },
-    { "name": "等待车控渲染", "action": "wait", "ms": 800 },
+    {
+      "name": "等待 App 就绪",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "回到车控",
+      "action": "click",
+      "target": "车控"
+    },
+    {
+      "name": "等待车控渲染",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "断言车控页首屏就绪（快捷控制可见）",
+      "action": "assert",
+      "expect": {
+        "visible": "闪灯"
+      }
+    },
     {
       "name": "截图无状态数据态（SOC — / 续航 — km / 电量条置灰）",
       "action": "wait",
       "ms": 300,
       "screenshot": "viewport"
     },
-    { "name": "点闪灯键帽制造云控拒收", "action": "click", "target": "闪灯" },
-    { "name": "等待失败反馈层渲染", "action": "wait", "ms": 1200 },
+    {
+      "name": "点闪灯键帽制造云控拒收",
+      "action": "click",
+      "target": "闪灯"
+    },
+    {
+      "name": "等待失败反馈层渲染",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "断言失败反馈条展示完整中文拒因且可点击关闭",
+      "action": "assert",
+      "expect": {
+        "text": "车身控制器拒绝执行"
+      }
+    },
+    {
+      "name": "断言失败反馈条声明关闭提示",
+      "action": "assert",
+      "expect": {
+        "visible": "关闭提示"
+      }
+    },
     {
       "name": "截图首屏可见的失败反馈 + 键帽失败态",
       "action": "wait",
       "ms": 300,
       "screenshot": "viewport"
     },
-    { "name": "点击反馈条手动关闭", "action": "click", "target": "关闭提示" },
-    { "name": "等待关闭", "action": "wait", "ms": 300 },
-    { "name": "截图手动关闭后（键帽失败态同步清除）", "action": "wait", "ms": 200, "screenshot": "viewport" }
+    {
+      "name": "点击反馈条手动关闭",
+      "action": "click",
+      "target": "关闭提示"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "断言回到车控常态（提示条已关闭，见截图 03）",
+      "action": "assert",
+      "expect": {
+        "visible": "快捷控制"
+      }
+    },
+    {
+      "name": "截图手动关闭后（键帽失败态同步清除）",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    }
   ]
 }

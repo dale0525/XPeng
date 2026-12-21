@@ -2043,6 +2043,7 @@ function Shell() {
             remoteStartReason={remoteStartReason}
             onRemoteStartPress={onRemoteStartPress}
             remoteFeedback={remoteFeedback}
+            onDismissRemoteFeedback={() => setRemoteFeedback(null)}
           />
           <TrunkConfirmSheet
             visible={widgetTrunkConfirmVisible}

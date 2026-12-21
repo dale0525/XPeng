@@ -186,6 +186,22 @@ export function buildCarMessage(
   return { payload, msgId };
 }
 
+/**
+ * 归一原生回传的 SUBACK 返回码：只留 0..255 的整数；非数组 / 缺失 / 脏值一律丢弃。
+ * 旧原生壳没有 `mqttLastSuback`，调用方拿到 undefined 时应得到空表（= 未收到 SUBACK）。
+ */
+export function normalizeSubackCodes(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isFinite(item)) continue;
+    const code = Math.trunc(item);
+    if (code < 0 || code > 255) continue;
+    out.push(code);
+  }
+  return out;
+}
+
 export function uplinkTopic(uid: string): string {
   return `Xmart/Send/User/${uid}`;
 }

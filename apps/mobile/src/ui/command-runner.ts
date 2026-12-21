@@ -405,6 +405,19 @@ function setStoreState(store: RunnerStore, id: string, outcome: CommandOutcome):
 }
 
 /**
+ * 立即清掉某条指令的键帽失败态（再次点击该键帽时用；不动其它指令）。
+ *
+ * 尾门键帽只弹确认抽屉、不走 `runCommand`（不置 pending），所以必须显式调本函数，
+ * 否则「再次点击该键帽立即清除失败」在尾门键帽上不成立。
+ */
+function clearFailedState(store: RunnerStore, id: string): void {
+  if (store.states[id] !== 'failed') return;
+  cancelStateTimer(store, id);
+  store.states = { ...store.states, [id]: 'idle' };
+  emit(store);
+}
+
+/**
  * 落一条反馈并安排自动消失。
  *
  * 失败/拒收停 8 秒、其余停 3 秒。计时回调**必须**比对 `id`：期间来了新反馈时旧计时器
@@ -422,6 +435,18 @@ function setStoreFeedback(
     store.feedback = null;
     emit(store);
     return;
+  }
+  // A 指令失败被 B 的提示顶掉时，A 的键帽失败态就没有提示条可点关闭了：这里把被覆盖的
+  // 那条 failed 键帽一并清掉，避免「键帽还红着、提示条已换成别的」。
+  const previous = store.feedback;
+  if (
+    previous?.kind === 'failed' &&
+    previous.commandId &&
+    previous.commandId !== feedback.commandId &&
+    store.states[previous.commandId] === 'failed'
+  ) {
+    cancelStateTimer(store, previous.commandId);
+    store.states = { ...store.states, [previous.commandId]: 'idle' };
   }
   feedbackSeq += 1;
   const entry: CommandFeedback = { ...feedback, id: feedbackSeq };
@@ -733,9 +758,10 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
     if (!spec) {
       if (sim.receipt === 'reject') {
         setStoreState(store, def.id, 'failed');
+        const debugCode = sim.code !== undefined ? `车辆返回 ${sim.code}：` : '';
         setStoreFeedback(store, {
           kind: 'failed',
-          text: `${def.label} · 指令被车辆拒绝（调试模拟）`,
+          text: `${def.label} · ${debugCode}${sim.msg ?? '指令被车辆拒绝（调试模拟）'}`,
           commandId: def.id,
         });
         return 'failed';
@@ -764,7 +790,9 @@ async function runCommand(store: RunnerStore, def: CommandDef): Promise<CommandO
         key: def.id,
         ok: false,
         code: sim.code,
-        msg: `指令被车辆拒绝（调试模拟${sim.code !== undefined ? ` code=${sim.code}` : ''}）`,
+        msg:
+          sim.msg ??
+          `指令被车辆拒绝（调试模拟${sim.code !== undefined ? ` code=${sim.code}` : ''}）`,
         now: Date.now(),
       });
       return 'failed';
@@ -992,6 +1020,9 @@ export function useCommandRunner(vehicle: Vehicle) {
     [store],
   );
 
+  /** 再次点击某键帽时清掉它的失败态（尾门确认抽屉等不走 runCommand 的路径要用）。 */
+  const clearFailed = useCallback((id: string): void => clearFailedState(store, id), [store]);
+
   return {
     run,
     runId,
@@ -1000,6 +1031,7 @@ export function useCommandRunner(vehicle: Vehicle) {
     feedback: snapshot.feedback,
     setFeedback,
     dismissFeedback,
+    clearFailed,
     pendingField,
   };
 }

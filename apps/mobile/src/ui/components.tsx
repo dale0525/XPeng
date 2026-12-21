@@ -503,10 +503,13 @@ export function SeatLevelCapsule({
 
 /**
  * 反馈条：成功/普通提示保持单行简洁；失败/拒收换成醒目错误语义（警示容器 + 边框 +
- * 感叹号图标 + 最多 3 行完整拒因），并支持点击关闭。
+ * 感叹号图标 + 固定 3 行完整拒因），并支持点击关闭。
  *
- * `maxLines` 只约束普通提示；失败提示固定保底 3 行——服务端的中文拒因往往一次说不完，
+ * `maxLines` 只约束普通提示；失败提示固定 3 行——服务端的中文拒因往往一次说不完，
  * 截成 2 行等于让用户看不到原因。
+ *
+ * 无障碍：只有真的传了 `onDismiss` 才渲染成可点的按钮并播报「关闭提示」；没接关闭
+ * 回调的宿主（未接线的 footer）用普通 View，不声明按不动的按钮角色。
  */
 export function FeedbackBar({
   kind,
@@ -518,9 +521,9 @@ export function FeedbackBar({
   kind: 'success' | 'failed' | 'unconfirmed' | 'idle';
   text: string;
   testID?: string;
-  /** 普通提示的最大行数（默认 2）；失败提示恒为至少 3 行。 */
+  /** 普通提示的最大行数（默认 2）；失败提示固定 3 行，不受它影响。 */
   maxLines?: number;
-  /** 传入后整条可点击关闭（失败提示必须传）。 */
+  /** 传入后整条可点击关闭（失败提示用）；缺省时失败态渲染为不可点的普通 View。 */
   onDismiss?: () => void;
 }) {
   const palette = usePalette();
@@ -547,23 +550,31 @@ export function FeedbackBar({
       <Text
         className="flex-1 text-[11px] font-label text-center"
         style={{ color: alert ? palette['on-error-container'] : palette['on-surface-variant'] }}
-        numberOfLines={alert ? Math.max(3, maxLines) : maxLines}
+        numberOfLines={alert ? 3 : maxLines}
         ellipsizeMode="tail">
         {text}
       </Text>
     </>
   );
-  if (alert) {
+  if (alert && onDismiss) {
     return (
       <Pressable
         testID={testID ?? 'feedback-bar'}
         onPress={onDismiss}
-        disabled={!onDismiss}
         accessibilityRole="button"
         accessibilityLabel="关闭提示"
         className="w-full flex-row items-start gap-2 border border-error bg-error-container rounded-lg px-3 py-2.5 active:translate-y-[1px]">
         {content}
       </Pressable>
+    );
+  }
+  if (alert) {
+    return (
+      <View
+        testID={testID ?? 'feedback-bar'}
+        className="w-full flex-row items-start gap-2 border border-error bg-error-container rounded-lg px-3 py-2.5">
+        {content}
+      </View>
     );
   }
   return (

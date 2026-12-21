@@ -69,7 +69,13 @@ export function TrunkConfirmSheet({
       onClose={onClose}
       title="电动尾门"
       height="42%"
-      footer={<FeedbackBar kind={feedback.kind} text={feedback.text} />}>
+      footer={
+        <FeedbackBar
+          kind={feedback.kind}
+          text={feedback.text}
+          onDismiss={runner.feedback ? () => runner.dismissFeedback(runner.feedback?.id) : undefined}
+        />
+      }>
       <View className="px-4 py-5 gap-4">
         <Text className="text-[15px] font-body text-on-surface">
           {`确认${actionLabel}尾门？`}

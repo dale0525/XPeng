@@ -43,6 +43,7 @@ export function BodySecuritySheet({
   remoteStartReason = null,
   onRemoteStartPress,
   remoteFeedback = null,
+  onDismissRemoteFeedback,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -65,6 +66,8 @@ export function BodySecuritySheet({
   remoteStartReason?: string | null;
   onRemoteStartPress?: () => void;
   remoteFeedback?: { kind: 'success' | 'failed' | 'unconfirmed' | 'idle'; text: string } | null;
+  /** 手动关掉远程启动反馈条（仅当 footer 正在显示远程启动反馈时生效）。 */
+  onDismissRemoteFeedback?: () => void;
 }): React.JSX.Element {
   const runner = useCommandRunner(vehicle);
   const bleConnected = useBleConnected();
@@ -137,8 +140,14 @@ export function BodySecuritySheet({
         kind: 'idle' as const,
         text: `指令反馈：${locked ? '车辆已锁止' : unlocked ? '车辆已解锁' : '车辆锁状态未知'}`,
       };
-  const feedback =
-    remoteFeedback && remoteFeedback.text.length > 0 ? remoteFeedback : localFeedback;
+  const remoteShown = Boolean(remoteFeedback && remoteFeedback.text.length > 0);
+  const feedback = remoteShown ? remoteFeedback! : localFeedback;
+  // footer 的失败提示也要能点掉：显示远程启动反馈时关远程那条，否则关车控 runner 的当前条。
+  const dismissFeedback = remoteShown
+    ? onDismissRemoteFeedback
+    : runner.feedback
+      ? () => runner.dismissFeedback(runner.feedback?.id)
+      : undefined;
 
   return (
     <>
@@ -148,7 +157,14 @@ export function BodySecuritySheet({
       title="车身控制与安全"
       titleAccent
       height="90%"
-      footer={<FeedbackBar testID="feedback-bar" kind={feedback.kind} text={feedback.text} />}>
+      footer={
+        <FeedbackBar
+          testID="feedback-bar"
+          kind={feedback.kind}
+          text={feedback.text}
+          onDismiss={dismissFeedback}
+        />
+      }>
       <ScrollView
         ref={scrollRef}
         className="flex-1"

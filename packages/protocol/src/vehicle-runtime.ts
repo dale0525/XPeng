@@ -32,13 +32,12 @@ export interface VehicleRuntime {
   /** 最近一次发出 st=19 查询的时刻（ms）。 */
   statusQueryAt: number | null;
   /**
-   * 最近一次**采纳**状态帧的时刻（ms）；本次链路一帧都没到过则为 null。
+   * 本车当前运行时已采纳的状态帧数（回执与主动推送都算；1 帧都没到为 0）。
    *
-   * 与 `statusQueryAt`（我们发查询的时刻）分开记：体检报告要能区分「查询发出去了但
-   * 车端没回」与「状态帧到过」。
+   * 与 `statusQueryAt` 同语义（「本车当前运行时」）：切车与显式 disconnect 清零；异常断线
+   * 自动重连不清（沿用既有按车运行时的口径）。体检报告的 `frames` 由 `statusadopt` 诊断行
+   * 的到达时刻/帧数落快照，不直接读本字段。
    */
-  statusAt: number | null;
-  /** 本次链路已采纳的状态帧数（回执与主动推送都算；1 帧都没到为 0）。 */
   statusFrames: number;
   /** 最近一次读状态的往返耗时（ms）。 */
   rtt: number | null;
@@ -55,7 +54,6 @@ export function createVehicleRuntime(): VehicleRuntime {
     seenPushIds: new Set<string>(),
     ignorePushesUntil: 0,
     statusQueryAt: null,
-    statusAt: null,
     statusFrames: 0,
     rtt: null,
     pending: createPendingState(),
@@ -87,9 +85,8 @@ export function resetForSwitch(runtime: VehicleRuntime, nextVin: string, nextUid
   runtime.seenPushIds.clear();
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
-  // 状态到达时刻与帧数都是**按车**的：留着上一辆车的帧数，新车的体检报告会显示
-  // 「状态已到 37 帧」而实际一帧都没有。切车一律清零。
-  runtime.statusAt = null;
+  // 帧数是**按车**的：留着上一辆车的帧数，新车的体检报告会显示「状态已到 37 帧」而
+  // 实际一帧都没有。切车一律清零。
   runtime.statusFrames = 0;
   runtime.rtt = null;
   runtime.pending = createPendingState();
@@ -104,10 +101,9 @@ export function resetForDisconnect(runtime: VehicleRuntime): number {
   runtime.seenPushIds.clear();
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
-  // 与其它按链路字段同语义（`resetForDisconnect` 清空「这辆车」的全部运行时状态）：
-  // 断链后到达时刻与帧数说的都是上一条链路，重连从 0 重新计，报告才不会把两条连接
-  // 的帧数混在一起。
-  runtime.statusAt = null;
+  // 与其它按车字段同语义（`resetForDisconnect` 清空「这辆车」的全部运行时状态）：
+  // 显式断开后帧数归零，重新连接从 0 计。异常断线自动重连不经过本函数（与
+  // `statusQueryAt` 一致）。
   runtime.statusFrames = 0;
   runtime.rtt = null;
   runtime.pending = createPendingState();

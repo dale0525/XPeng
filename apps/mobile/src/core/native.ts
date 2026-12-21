@@ -26,11 +26,10 @@ const Native = NativeModules.XpengNet as {
     clientKeyPem: string | null,
   ): Promise<{ status: number; body: string; setCookie: string[] }>;
   /**
-   * 连上 broker 并订阅。新版原生返回 `{ rc, sub }`：`rc` 是 CONNACK 返回码，`sub` 是
-   * 每个订阅的 SUBACK 返回码（空数组 = 没收到 SUBACK），只含数字、不含任何主题原文。
+   * 连上 broker 并订阅。返回 CONNACK 返回码（数字，0 = 成功）。
    *
-   * 兼容旧原生壳（Dev/Metro 下 JS 热换而 APK 未重装时）仍可能拿到裸 CONNACK 数字，
-   * 调用方必须两种形态都认——否则新 JS 配旧原生会把每次连接都误判成「被拒绝」。
+   * 返回契约恒为数字、不塞对象：旧 JS 的 `rc !== 0` 判据在新原生下照常成立（新原生 +
+   * 旧 JS 不会误判成「broker 拒绝连接」）。SUBACK 摘要走独立的 `mqttLastSuback`。
    */
   mqttConnect(
     id: string,
@@ -40,7 +39,13 @@ const Native = NativeModules.XpengNet as {
     username: string,
     password: string,
     topics: Record<string, string>,
-  ): Promise<number | { rc: number; sub: number[] }>;
+  ): Promise<number>;
+  /**
+   * 最近一次 `mqttConnect` 的 SUBACK 返回码（每个订阅一个数字：0/1/2 授予、128 拒绝；
+   * 空数组 = 没收到 SUBACK）。**可选方法**：旧原生壳没有它，调用方必须守卫后再调，
+   * 拿不到就按空表处理。
+   */
+  mqttLastSuback?(id: string): Promise<number[] | null>;
   mqttPublish(id: string, topic: string, payload: string): Promise<void>;
   mqttDisconnect(id: string): Promise<void>;
   /** 断线退避重连：用原生 Handler 计时（RN setTimeout 后台被冻结），到点发 xpeng-mqtt-reconnect-due。 */

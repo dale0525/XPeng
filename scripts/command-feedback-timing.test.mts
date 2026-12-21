@@ -133,7 +133,8 @@ test('车控页：远程启动与车控反馈分开渲染，最多两条，不�
   assert.match(control, /testID="feedback-bar"/);
   assert.match(control, /onDismiss=\{onDismissRemoteFeedback\}/);
   assert.match(control, /onDismiss=\{\(\) => runner\.dismissFeedback\(runnerFeedback\?\.id\)\}/);
-  assert.match(control, /maxLines=\{3\}/);
+  // F8：失败态固定 3 行，不再靠调用方传 maxLines={3}。
+  assert.ok(!control.includes('maxLines={3}'), 'Control 不应再传 maxLines={3}（失败态固定 3 行）');
 });
 
 test('车控页：失败键帽有 error 边框 + 图标，并由 failed 态驱动', () => {
@@ -144,10 +145,50 @@ test('车控页：失败键帽有 error 边框 + 图标，并由 failed 态驱�
   assert.match(control, /style=\{\{ color: palette\.error \}\}>\s*\{Icon\.priority_high\}/);
 });
 
-test('FeedbackBar：失败态醒目容器 + 最多 3 行 + 点击关闭', () => {
+test('F8 FeedbackBar：失败态醒目容器 + 固定 3 行 + 有 onDismiss 才可点（缺省用普通 View）', () => {
   const components = readApp('src/ui/components.tsx');
   assert.match(components, /border border-error bg-error-container/);
-  assert.match(components, /numberOfLines=\{alert \? Math\.max\(3, maxLines\) : maxLines\}/);
-  assert.match(components, /onPress=\{onDismiss\}/);
-  assert.match(components, /accessibilityLabel="关闭提示"/);
+  // F8：失败态固定 3 行（不再「至少 3 行」），普通提示才看 maxLines。
+  assert.match(components, /numberOfLines=\{alert \? 3 : maxLines\}/);
+  // 可点分支只在 alert && onDismiss 时出现。
+  assert.match(components, /if \(alert && onDismiss\) \{[\s\S]{0,260}onPress=\{onDismiss\}[\s\S]{0,260}accessibilityLabel="关闭提示"/);
+  // 没传 onDismiss 时用普通 View，不声明按不动的按钮角色/关闭标签。
+  assert.match(components, /if \(alert\) \{[\s\S]{0,260}<View[\s\S]{0,120}bg-error-container rounded-lg px-3 py-2\.5">/);
+  assert.ok(!/disabled=\{!onDismiss\}/.test(components), '不应再用 disabled 假按钮');
+});
+
+test('F8 Sheet footer 接上 dismiss（Climate / Trunk / Body 含远程启动）', () => {
+  const climate = readApp('src/ui/screens/ClimateControlSheet.tsx');
+  assert.match(climate, /onDismiss=\{runner\.feedback \? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\) : undefined\}/);
+  const trunk = readApp('src/ui/screens/TrunkConfirmSheet.tsx');
+  assert.match(trunk, /onDismiss=\{runner\.feedback \? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\) : undefined\}/);
+  const body = readApp('src/ui/screens/BodySecuritySheet.tsx');
+  assert.match(body, /onDismissRemoteFeedback\?: \(\) => void;/);
+  assert.match(body, /const dismissFeedback = remoteShown\s*\n?\s*\? onDismissRemoteFeedback\s*\n?\s*: runner\.feedback\s*\n?\s*\? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\)\s*\n?\s*: undefined;/);
+  assert.match(body, /<FeedbackBar[\s\S]{0,200}onDismiss=\{dismissFeedback\}/);
+  const app = readApp('App.tsx');
+  assert.match(app, /remoteFeedback=\{remoteFeedback\}\s*\n\s*onDismissRemoteFeedback=\{\(\) => setRemoteFeedback\(null\)\}/);
+});
+
+test('F7 尾门键帽再次点击清 failed；被覆盖的失败提示同时清旧键帽', () => {
+  // runQuick 的 tailgateOpen 分支（只弹确认抽屉、不走 runCommand）显式 clearFailed。
+  const control = readApp('src/ui/screens/Control.tsx');
+  const branch = control.slice(
+    control.indexOf("if (id === 'tailgateOpen') {"),
+    control.indexOf("if (id === 'tempPark') {"),
+  );
+  assert.ok(branch.length > 0);
+  assert.match(branch, /const tailgateCommandId = quickCommandId\('tailgateOpen', \{/);
+  assert.match(branch, /if \(tailgateCommandId\) runner\.clearFailed\(tailgateCommandId\);/);
+  assert.match(branch, /setTrunkConfirmVisible\(true\);/);
+  // clearFailedState 只清 failed、撤计时并回 idle；hook 暴露 clearFailed。
+  assert.match(runnerSource, /function clearFailedState\(store: RunnerStore, id: string\): void \{/);
+  assert.match(runnerSource, /if \(store\.states\[id\] !== 'failed'\) return;/);
+  assert.match(runnerSource, /const clearFailed = useCallback\(\(id: string\): void => clearFailedState\(store, id\), \[store\]\);/);
+  assert.match(runnerSource, /dismissFeedback,\s*\n\s*clearFailed,/);
+  // A 失败被 B 提示顶掉时，被覆盖的 failed commandId 也清掉。
+  assert.match(
+    runnerSource,
+    /previous\?\.kind === 'failed' &&\s*\n\s*previous\.commandId &&\s*\n\s*previous\.commandId !== feedback\.commandId &&\s*\n\s*store\.states\[previous\.commandId\] === 'failed'/,
+  );
 });
