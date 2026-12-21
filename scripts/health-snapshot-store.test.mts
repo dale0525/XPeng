@@ -2048,15 +2048,31 @@ test('activeVin 未就绪：诊断行先缓冲，绑定活跃车后落桶（不�
   assert.match(snap?.cloud.cloudCap ?? '', /^cloudcap type=DF src=early/, '缓冲行必须在绑定时回放');
 });
 
-test('activeVin 未就绪的缓冲行随登出清空丢弃，不复用到下一个账号的桶', async () => {
+test('setActiveVehicle(null) 单独调用就作废启动首窗口缓冲（不依赖 clearHealthSnapshots）', async () => {
   const storage = setup();
   initHealthSnapshotCapture();
-  diagLog('cloudcap type=DF src=logout-window seatHeat=1');
+  // 启动首窗口：还没有任何活跃车（门初值 true），这一行进缓冲。
+  diagLog('cloudcap type=DF src=startup-window seatHeat=1');
+  // 登出，且此时 activeVin 本来就是 null：不得因「已经是 null」早退而漏清缓冲。
   setActiveVehicle(null);
-  await clearHealthSnapshots();
+  // 登出后到达的行必须直接丢弃（不再进缓冲）。
+  diagLog('cloudcap type=DF src=after-logout seatHeat=1');
   setActiveVehicle(VIN_B);
   await flushHealthSnapshot();
-  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
-  const snapB = snapshotOf(storage, shortHash(salt, VIN_B.toLowerCase()));
-  assert.equal(snapB, null, '登出窗口的缓冲行不得复活进下一个账号的桶');
+  // B 桶一个键都不该建：两条行都不属于 B。
+  assert.deepEqual(bucketKeys(storage), [], '登出窗口的行不得回放进下一个账号/下一辆车的桶');
+});
+
+test('登出 + clearHealthSnapshots 完成之后到达的旧账号行不回放进下一车', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  diagLog('cloudcap type=DF src=account-a seatHeat=1');
+  setActiveVehicle(null);
+  await clearHealthSnapshots();
+  // 清空完成之后、下一车绑定之前的窗口里到达的旧账号行。
+  diagLog('cloudcap type=DF src=after-clear seatHeat=1');
+  setActiveVehicle(VIN_B);
+  await flushHealthSnapshot();
+  assert.deepEqual(bucketKeys(storage), [], '清空后窗口的行不得复活进下一车的桶');
 });

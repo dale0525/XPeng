@@ -194,11 +194,19 @@ test('体检快照接线：vehiclefunctions 由车辆 REST 信息触发，不再
   assert.ok(functionsAt > statusEnd, 'vehiclefunctions 应写在独立的车辆 effect 里');
   assert.match(app, /\}, \[vehicle, snapshotEpoch\]\);/, 'vehiclefunctions effect 缺 vehicle 依赖');
   // 桶被清空/换盐重造时复位四个「每 vin 一次」的去重标记（否则 [cloud] 四行再也写不回来）。
-  assert.match(
-    app,
-    /setHealthSnapshotResetListener\(\(\) => \{[\s\S]{0,400}?functionsLoggedVins\.current\.clear\(\);[\s\S]{0,200}?statusSchemaSigRef\.current = \{\};[\s\S]{0,200}?remoteCapLoggedVins\.current\.clear\(\);[\s\S]{0,200}?cloudCapLoggedVins\.current\.clear\(\);[\s\S]{0,200}?clearRemoteCapabilitiesCache\(\);/,
-    '桶重造时没有复位体检行去重标记',
-  );
+  // 先切出监听块再逐句 includes：只钉「块内包含这几句复位」，换序/换行距不误红。
+  const listenerAt = app.indexOf('setHealthSnapshotResetListener(() => {');
+  assert.ok(listenerAt > 0, '缺少桶重造复位监听');
+  const listenerBlock = app.slice(listenerAt, app.indexOf('\n    });', listenerAt));
+  for (const call of [
+    'functionsLoggedVins.current.clear();',
+    'statusSchemaSigRef.current = {};',
+    'remoteCapLoggedVins.current.clear();',
+    'cloudCapLoggedVins.current.clear();',
+    'clearRemoteCapabilitiesCache();',
+  ]) {
+    assert.ok(listenerBlock.includes(call), `桶重造复位块缺少 ${call}`);
+  }
   assert.match(app, /return \(\) => setHealthSnapshotResetListener\(null\);/, '复位监听未在卸载时摘除');
 });
 

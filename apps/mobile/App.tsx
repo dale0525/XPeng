@@ -649,7 +649,7 @@ function Shell() {
   const vehicleLoadUid = useRef<number | null>(null);
   /** 账号下全部车辆的最新值（切车与诊断头需要在回调里读到，不能靠 state 闭包）。 */
   const vehiclesRef = useRef<Vehicle[]>([]);
-  /** 每个 vin 已写过 vehiclefunctions 体检行的去重集合（每 vin 每进程一次）。 */
+  /** 每个 vin 已写过 vehiclefunctions 体检行的去重集合（每 vin 每代次（`snapshotEpoch`）一次）。 */
   const functionsLoggedVins = useRef<Set<string>>(new Set());
   /** 每个 vin 已写过的 statusschema 字段目录签名（schema 变才重写）。 */
   const statusSchemaSigRef = useRef<Record<string, string>>({});
@@ -660,7 +660,7 @@ function Shell() {
    * 必须补写一条 `result=ok` 行（error→ok 视为变更）；`ok` 才是终态（P1-5）。
    */
   const remoteCapLoggedVins = useRef<Map<string, 'ok' | 'error'>>(new Map());
-  /** 每个 vin 已写过 cloudcap 车型能力概况行的去重集合（每 vin 每进程一次）。 */
+  /** 每个 vin 已写过 cloudcap 车型能力概况行的去重集合（每 vin 每代次（`snapshotEpoch`）一次）。 */
   const cloudCapLoggedVins = useRef<Set<string>>(new Set());
   /**
    * 体检快照桶重建代次：桶被清空/换盐（登出、登录失效、设置页「清空日志」）后 +1，
@@ -1178,6 +1178,8 @@ function Shell() {
    * 这一行的数据来源是 `myVehicles` 返回的 `vehicle.function`，与 MQTT **无关**；挂在
    * `carLink.subscribeStatus` 回调里写，等于「没有首条 instant 状态推送就永远不写」——
    * 云端车型、拒连 MQTT 或推送迟迟不来时，报告 [cloud] 段恒缺这一行。
+   *
+   * `snapshotEpoch` 变化（桶被清空/换盐重造）后会重写一行：桶没了，这一行也得重新落。
    */
   useEffect(() => {
     if (!vehicle) return;
@@ -1191,7 +1193,7 @@ function Shell() {
   }, [vehicle, snapshotEpoch]);
 
   /**
-   * 车型能力概况（`cloudcap` 行）：切车 / 覆盖车型变化时按 vin 写一条（每 vin 每进程一次）。
+   * 车型能力概况（`cloudcap` 行）：切车 / 覆盖车型变化时按 vin 写一条（每 vin 每代次（`snapshotEpoch`）一次）。
    * 与界面渲染用的是同一份 `caps`（含 Debug Seam 覆盖），排查「为何这辆车没显示某按钮」
    * 时能直接对上 `src=` 来源（override / function / table / default）。
    */

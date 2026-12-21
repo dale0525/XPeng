@@ -6,7 +6,7 @@
  * 本表与 `vehicle-capability.ts` 的 6 款蓝牙能力表互不替代：前者管云端专属车控，后者管
  * 蓝牙数字钥匙与安全门禁。
  *
- * 裁决优先级：`CLOUD_CAPABILITY_OVERRIDES`（实测白名单纠偏）> 单车 `vehicle.function` > 随包表。
+ * 裁决优先级：`CLOUD_CAPABILITY_OVERRIDES`（外部核对后的纠偏）> 单车 `vehicle.function` > 随包表。
  * 座椅前排按 2A 规则按主/副驾分别判定；后排只认随包表，function 位不能打开后排。
  */
 
@@ -54,16 +54,20 @@ export const CLOUD_CAPABILITIES: Readonly<Record<string, CloudCapability>> = {
   HR: { frontSeatHeat: true, frontSeatWind: true, backSeatHeat: true, backSeatWind: true, frontDeforest: true, rearDeforest: true, mqttTrunk: true, quickCool: true, quickWarm: true, highTemp: true },
 };
 
-/** 实测纠偏可覆盖的能力键：随包表字段 + 仅由 function 派生的方向盘/后视镜加热。 */
+/** 可被 override 纠偏的能力键：随包表字段 + 仅由 function 派生的方向盘/后视镜加热。 */
 export type CloudCapabilityOverride = Partial<CloudCapability> & {
   steeringHeat?: boolean;
   mirrorHeat?: boolean;
 };
 
-/** 实测白名单纠偏表（DM 的极速降温/升温）：支持按 typeCode 秒级开关；优先级最高（DF 的 mqttTrunk 除外）。 */
+/**
+ * 外部核对（用户实车 + 官方 App 对照）后的能力纠偏表（按 typeCode 秒级开关）；
+ * 优先级最高（DF 的 mqttTrunk 除外）。
+ */
 export const CLOUD_CAPABILITY_OVERRIDES: Readonly<Record<string, CloudCapabilityOverride>> = {
-  // M03 老款（D01）：随包表 `quickCool`/`quickWarm` 为 false，但车端接受这两条极速温控
-  // 下发（实测纠偏），只开这两项；`highTemp` 仍按随包表保持 false。
+  // M03 老款（D01）：外部用户实车核对 + 官方 App 对照确认 24 款 620 MONA M03 具备极速
+  // 升温/降温，而随包 `DM` 表与其余 24 款不一致（见 Issue #18），故用 override 覆盖这两项；
+  // `highTemp` 仍按随包表保持 false。车端是否接受这两条下发待实车回执确认。
   DM: { quickCool: true, quickWarm: true },
 };
 

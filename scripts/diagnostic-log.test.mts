@@ -45,6 +45,9 @@ import {
   setDiagSink,
 } from '../apps/mobile/src/core/diag.ts';
 
+/** 孤立代理：高位后不跟低位，或低位前没有高位（UTF-16 单元匹配，不加 u 标志）。 */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /** 用收集器把 `diagLog` 的落盘输出抓下来（生产出口是原生 xpLog，Node 里没有）。 */
 function captureDiag(fn: () => void): string[] {
   const lines: string[] = [];
@@ -283,6 +286,23 @@ test('下行回执原因：msg → desc → error_message 回退，脱敏并折�
   assert.ok(redacted !== undefined);
   assert.ok(!redacted!.includes(VIN_A), 'VIN 原文泄漏');
   assert.ok(!redacted!.includes(MOBILE), '手机号原文泄漏');
+});
+
+test('原因按码点截断：emoji/代理对不被切断，UTF-8 回读等于原串', () => {
+  const redactor = createRedactor('salt-a');
+  // 未触及上限：原样返回。
+  const short = downlinkReasonText(redactor, { msg: '😀'.repeat(30) });
+  assert.equal(short, '😀'.repeat(30));
+  assert.equal(Buffer.from(short!, 'utf8').toString('utf8'), short);
+
+  // 超过上限：截到 40 个码点（含末尾省略号），不得切出孤立代理。
+  const long = downlinkReasonText(redactor, { msg: '😀'.repeat(50) });
+  assert.ok(long !== undefined);
+  assert.equal(Array.from(long!).length, DOWNLINK_REASON_MAX_CHARS);
+  assert.match(long!, /…$/);
+  assert.ok(!LONE_SURROGATE.test(long!), `截断切出了孤立代理：${JSON.stringify(long)}`);
+  // UTF-8 往返一致：孤立代理在编码时会被替换，往返即暴露。
+  assert.equal(Buffer.from(long!, 'utf8').toString('utf8'), long);
 });
 
 test('ble line keeps only hashes, card tail and counts', () => {

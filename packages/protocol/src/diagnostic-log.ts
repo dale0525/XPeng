@@ -466,8 +466,9 @@ function shapeOf(value: unknown): string {
 /**
  * 下行回执里的失败原因：`msg` → `desc` → `error_message` 依次取第一个非空字符串。
  *
- * 车端在不同车型/不同错误上分别只填其中一个字段（远程启动路径已按同一顺序消费，见
- * `remote-start.ts`）。这里返回**原文**，脱敏与截断交给 `downlinkReasonText`。
+ * 只读 `msg_content`（即调用方传入的 content）**顶层**这三个字段；`remote-start.ts` 的
+ * 路径另有 `JSON.parse` 字符串内容与 `root.*` 兜底，本路径未涉及（也不为对齐而扩大解析
+ * 范围）。这里返回**原文**，脱敏与截断交给 `downlinkReasonText`。
  */
 export function downlinkReasonOf(content: unknown): string | undefined {
   if (content === null || typeof content !== 'object') return undefined;
@@ -483,7 +484,10 @@ export function downlinkReasonOf(content: unknown): string | undefined {
 export const DOWNLINK_REASON_MAX_CHARS = 40;
 
 /**
- * 回执原因 → 可直接落日志与上屏的单行短文本：脱敏 → 折叠换行/连续空白 → 截断到 40 字符。
+ * 回执原因 → 可直接落日志与上屏的单行短文本：脱敏 → 折叠换行/连续空白 → 截断到 40 个码点。
+ *
+ * 截断按**码点**而不是 UTF-16 单元：emoji/其它代理对不能被切成孤立代理（那既是乱码，
+ * 也会让日志文件/剪贴板出现非法编码）。`maxChars` 语义是「结果长度（含末尾省略号）」。
  *
  * 原因缺失（无字段或全空白）返回 `undefined`，调用方据此保持原有文案不变。
  */
@@ -497,7 +501,10 @@ export function downlinkReasonText(
   const cleaned = redactor.text(raw).replace(/\s+/g, ' ').trim();
   if (!cleaned) return undefined;
   const limit = Math.max(1, maxChars);
-  return cleaned.length > limit ? `${cleaned.slice(0, limit - 1)}…` : cleaned;
+  // Array.from 按码点切分：`length` 也是码点数，保证「截断位置」与「长度断言」同一口径。
+  const codepoints = Array.from(cleaned);
+  if (codepoints.length <= limit) return cleaned;
+  return `${codepoints.slice(0, limit - 1).join('')}…`;
 }
 
 export interface BlePrepareDiagnosticInput {

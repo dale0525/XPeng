@@ -238,12 +238,23 @@ const pendingActive: string[] = [];
 /**
  * 尚无活跃车（`activeVin === null`）时到达的诊断行。
  *
- * 这些行不能直接丢：启动/登出初期上层可能先落体检行、随后才 `setActiveVehicle`，
- * 而「每 vin 只写一次」的去重标记是上层在本行**发现时**就置位的——直接丢等于永久丢行。
- * 绑定活跃车时整段回放到新车的桶；登出（`setActiveVehicle(null)`）与 `clearHealthSnapshots`
- * 把它整体丢弃，绝不复用给下一个账号/下一辆车。
+ * 这些行不能直接丢：App 启动首窗口（车辆尚未绑定）上层就可能先落体检行、随后才
+ * `setActiveVehicle`，而「每 vin 只写一次」的去重标记是上层在本行**发现时**就置位的——
+ * 直接丢等于永久丢行。绑定活跃车时整段回放到新车的桶。
+ *
+ * 只在「启动首窗口」收行（`acceptUnboundLines` 初值 true）；任何一次登出
+ * （`setActiveVehicle(null)`）都会清空缓冲并关门，登出后到达的旧账号行直接丢弃，
+ * 绝不复用到下一个账号/下一辆车。
  */
 const pendingUnbound: string[] = [];
+/**
+ * 是否还接受「无活跃车」时的诊断行入 `pendingUnbound`。
+ *
+ * 初值 true：App 启动到首次 `setActiveVehicle(vin)` 之间需要缓冲（不静默丢行）。
+ * `setActiveVehicle(null)` 置 false 并清缓冲（登出即作废），`setActiveVehicle(vin)` 也置 false
+ * （已绑车，行直接归车桶）；此后只有同一次 App 启动的首窗口可能为 true。
+ */
+let acceptUnboundLines = true;
 
 /** 原生 BLE 环全局游标（环只有一份，保证同一原生明细只入快照一次）。 */
 let nativeBleDiagCursor = 0;
@@ -441,7 +452,8 @@ function scheduleActiveResolve(): void {
 function handleDiagLine(line: string): void {
   try {
     if (!activeVin) {
-      // 没有活跃车：先缓冲，等下一次 `setActiveVehicle` 绑定时回放（见 `pendingUnbound`）。
+      // 无活跃车：只在启动首窗口缓冲（等下一次 `setActiveVehicle` 回放），登出后直接丢。
+      if (!acceptUnboundLines) return;
       pendingUnbound.push(line);
       if (pendingUnbound.length > PENDING_LINE_MAX) {
         pendingUnbound.splice(0, pendingUnbound.length - PENDING_LINE_MAX);
@@ -497,10 +509,20 @@ export function initHealthSnapshotCapture(): void {
  * 同步更新路由所需的 `activeVin`（让紧接着产生的诊断行就归新车），并把「清原生环 + 解析
  * 新车桶」排进队列——两者都排在旧车在途 capture 之后、新车 capture 之前，靠代次守卫丢弃
  * 旧车迟到结果。
+ *
+ * 传 null（登出/登录失效）：**无条件**作废「无车缓冲」并关掉收行门，即使 `activeVin` 已是
+ * null 也不早退——否则启动首窗口攒下的行会在下一次绑定新车时回放进别人账号的桶。
  */
 export function setActiveVehicle(vin: string | null): void {
   try {
     const normalized = typeof vin === 'string' && vin.trim() ? vin.trim() : null;
+    if (normalized === null) {
+      // 登出/无车：无条件作废无车缓冲并关门——**不因「activeVin 已经是 null」早退**。
+      // 启动首窗口攒下的行与登出窗口到达的旧账号行都在这里丢弃，绝不复用到下一个账号。
+      acceptUnboundLines = false;
+      pendingUnbound.length = 0;
+      if (activeVin === null) return;
+    }
     if (normalized === activeVin) {
       if (normalized && !activeBucket) void runExclusive(() => resolveActiveBucketInner(normalized));
       return;
@@ -515,15 +537,14 @@ export function setActiveVehicle(vin: string | null): void {
     // 切车/登出：清掉原生 BLE 环与游标，旧车原生明细不得带入新车桶。
     void runExclusive(() => clearNativeRingInner(epoch));
     if (normalized) {
-      // 无车期间缓冲的诊断行随这辆新车一起回放：直接丢就等于永久丢行（见 `pendingUnbound`）。
+      // 已绑定：行直接归车桶，不再需要「无车缓冲」；启动首窗口攒下的行随这辆新车回放
+      // （直接丢就等于永久丢行，见 `pendingUnbound`）。
+      acceptUnboundLines = false;
       if (pendingUnbound.length > 0) {
         pendingActive.push(...pendingUnbound);
         pendingUnbound.length = 0;
       }
       void runExclusive(() => resolveActiveBucketInner(normalized));
-    } else {
-      // 登出/无车：缓冲行没有归属车，丢弃，绝不复用给下一个账号。
-      pendingUnbound.length = 0;
     }
   } catch {
     // 切车失败静默。
@@ -1060,6 +1081,7 @@ export function __resetHealthSnapshotStoreForTest(): void {
   dirtyVersionCounter = 0;
   pendingActive.length = 0;
   pendingUnbound.length = 0;
+  acceptUnboundLines = true;
   salt = null;
   indexCache = null;
   initScheduled = false;

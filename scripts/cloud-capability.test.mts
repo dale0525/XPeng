@@ -102,7 +102,6 @@ test('DM：随包表三项全隐；override 只开极速降温/升温，高温�
   assert.equal(caps.rearDeforest, false);
   assert.equal(caps.mqttTrunk, true);
   // 纠偏只发生在 OVERRIDES：官方 JSON 转录基线（`CLOUD_CAPABILITIES.DM`）一个字段都不改。
-  assert.deepEqual(CLOUD_CAPABILITY_OVERRIDES.DM, { quickCool: true, quickWarm: true });
   assert.equal(CLOUD_CAPABILITIES.DM.quickCool, false);
   assert.equal(CLOUD_CAPABILITIES.DM.quickWarm, false);
   assert.equal(CLOUD_CAPABILITIES.DM.highTemp, false);
@@ -304,8 +303,13 @@ test('Override 可显式纠偏 steeringHeat/mirrorHeat，且对 mqttTrunk 生效
   }
 });
 
-test('Override 只预置实测纠偏项（DM 极速降温/升温），其余车型为空', () => {
-  assert.deepEqual({ ...CLOUD_CAPABILITY_OVERRIDES }, { DM: { quickCool: true, quickWarm: true } });
+test('Override 只纠偏 DM 的极速降温/升温，其余 24 款无 override', () => {
+  // 只钉这一条精确值（不整表 deepEqual）：将来任何合法纠偏的增删都要在这里单独确认。
+  assert.deepEqual(CLOUD_CAPABILITY_OVERRIDES.DM, { quickCool: true, quickWarm: true });
+  for (const code of ALL_CODES) {
+    if (code === 'DM') continue;
+    assert.equal(CLOUD_CAPABILITY_OVERRIDES[code], undefined, `${code} 不应预置 override`);
+  }
 });
 
 test('cloudCapabilityLogLine：单行纯文本，含关键读数且无敏感值', () => {
