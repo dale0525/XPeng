@@ -189,6 +189,31 @@ test('方向盘加热与后视镜加热：只看 function 位，缺键为 false'
   assert.equal(off.source.mirrorHeat, 'function');
 });
 
+test('后视镜加热：服务端真实键 REAR_MIRROR_HEAT 生效，向后兼容 FRONT_MIRROR_HEAT', () => {
+  // G6(FA) 抽样：服务端真实键是 REAR_MIRROR_HEAT。
+  const rear = resolveCloudCapabilities({ vehicleTypeCode: 'FA', function: { REAR_MIRROR_HEAT: true } });
+  assert.equal(rear.mirrorHeat, true);
+  assert.equal(rear.source.mirrorHeat, 'function');
+
+  // 向后兼容旧键 FRONT_MIRROR_HEAT。
+  const front = resolveCloudCapabilities({ vehicleTypeCode: 'EA', function: { FRONT_MIRROR_HEAT: true } });
+  assert.equal(front.mirrorHeat, true);
+  assert.equal(front.source.mirrorHeat, 'function');
+
+  // 两键均缺：维持 false / default 回落。
+  const none = resolveCloudCapabilities({ vehicleTypeCode: 'FA', function: {} });
+  assert.equal(none.mirrorHeat, false);
+  assert.equal(none.source.mirrorHeat, 'default');
+
+  // 任一为 true 即 true（即使另一键显式 false）。
+  const mixed = resolveCloudCapabilities({
+    vehicleTypeCode: 'FA',
+    function: { REAR_MIRROR_HEAT: false, FRONT_MIRROR_HEAT: true },
+  });
+  assert.equal(mixed.mirrorHeat, true);
+  assert.equal(mixed.source.mirrorHeat, 'function');
+});
+
 test('未知车型：全部按 false 保守隐藏，source=default', () => {
   const caps = resolveCloudCapabilities({ vehicleTypeCode: 'ZZ' });
   assert.equal(caps.frontSeatHeat, false);

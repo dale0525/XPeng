@@ -24,7 +24,7 @@ const def = (id: string): CommandDef => ({ id } as CommandDef);
 interface CallLog { ble: number; send: number; order: string[] }
 
 function makeLinks(
-  bleBehavior: 'ok' | 'fail' | 'outOfRange' | 'unconfirmed' = 'ok',
+  bleBehavior: 'ok' | 'fail' | 'outOfRange' | 'unconfirmed' | 'rangingCollector' = 'ok',
   cloudOk = true,
 ) {
   const log: CallLog = { ble: 0, send: 0, order: [] };
@@ -45,6 +45,7 @@ function makeLinks(
         throw error;
       }
       if (bleBehavior === 'fail') throw new Error('BLE link is not connected');
+      if (bleBehavior === 'rangingCollector') throw new Error('ranging-collector: no command');
       if (bleBehavior === 'unconfirmed') return { code: 163 };
       return { code: 200 };
     },
@@ -164,6 +165,39 @@ test('尾门分支④：既不支持蓝牙也不支持云端（DB）→ 明确�
   assert.equal(log.send, 0);
   assert.equal(result.ok, false);
   assert.match(result.error ?? '', /当前车型不支持云端尾门/);
+});
+
+test('仅测距采集：BLE 抛采集哨兵且云端失败 → 提示改走云端且不泄漏内部串', async () => {
+  setBleKeyEnabledFlag(null);
+  const { log, links } = makeLinks('rangingCollector', false);
+  const result = await sendVehicleCommand({ vin: 'V', vehicleTypeCode: 'FA' }, def('light.flash'), links);
+  assert.equal(log.ble, 1);
+  assert.equal(log.send, 1);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /已开启仅测距采集/);
+  assert.ok(!(result.error ?? '').includes('ranging-collector: no command'));
+  assert.match(result.error ?? '', /云端发送失败：云端失败/);
+});
+
+test('仅测距采集：BLE 抛采集哨兵但云端成功 → 成功路径不受影响', async () => {
+  setBleKeyEnabledFlag(null);
+  const { log, links } = makeLinks('rangingCollector', true);
+  const result = await sendVehicleCommand({ vin: 'V', vehicleTypeCode: 'FA' }, def('light.flash'), links);
+  assert.equal(log.ble, 1);
+  assert.equal(log.send, 1);
+  assert.equal(result.ok, true);
+});
+
+test('仅测距采集：尾门分支双路失败同样不泄漏内部串', async () => {
+  setBleKeyEnabledFlag(null);
+  const { log, links } = makeLinks('rangingCollector', false);
+  const result = await sendVehicleCommand({ vin: 'V', vehicleTypeCode: 'EF' }, def('trunk.open'), links);
+  assert.equal(log.ble, 1);
+  assert.equal(log.send, 1);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /已开启仅测距采集/);
+  assert.ok(!(result.error ?? '').includes('ranging-collector: no command'));
+  assert.match(result.error ?? '', /云端发送失败：云端失败/);
 });
 
 test('普通车控在 DF：蓝牙失败后回退云端', async () => {

@@ -217,15 +217,16 @@ export function resolveCloudCapabilities(vehicle: {
     steeringHeatSource = steeringKeys.some((key) => hasOwn(fn, key)) ? 'function' : 'default';
   }
 
-  // ── 后视镜加热：Override > function.FRONT_MIRROR_HEAT ──
+  // ── 后视镜加热：Override > function.REAR_MIRROR_HEAT（服务端真实键）|| FRONT_MIRROR_HEAT（向后兼容）──
+  const mirrorKeys = ['REAR_MIRROR_HEAT', 'FRONT_MIRROR_HEAT'] as const;
   let mirrorHeat: boolean;
   let mirrorHeatSource: CloudCapabilitySource;
   if (ov.mirrorHeat !== undefined) {
     mirrorHeat = ov.mirrorHeat;
     mirrorHeatSource = 'override';
   } else {
-    mirrorHeat = fn.FRONT_MIRROR_HEAT === true;
-    mirrorHeatSource = hasOwn(fn, 'FRONT_MIRROR_HEAT') ? 'function' : 'default';
+    mirrorHeat = mirrorKeys.some((key) => fn[key] === true);
+    mirrorHeatSource = mirrorKeys.some((key) => hasOwn(fn, key)) ? 'function' : 'default';
   }
 
   return {

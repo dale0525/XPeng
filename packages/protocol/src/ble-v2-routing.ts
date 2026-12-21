@@ -36,6 +36,18 @@ export function bleV2CommandCode(id: string): number | undefined {
   return BLE_V2_COMMAND_CODES[id];
 }
 
+/** `ble.ts` 仅测距采集守卫抛出的哨兵串；须与 `ble.ts` 守卫字面保持一致。 */
+const RANGING_COLLECTOR_SKIP_ERROR = 'ranging-collector: no command';
+
+function mergeBothFailedError(ble: SendResult, cloud: SendResult): string {
+  if (ble.error === RANGING_COLLECTOR_SKIP_ERROR) {
+    return cloud.error
+      ? `已开启仅测距采集，本次已改走云端；云端发送失败：${cloud.error}`
+      : '已开启仅测距采集，本次已改走云端；云端发送失败';
+  }
+  return `${ble.error}；云端重试失败：${cloud.error ?? '未知原因'}`;
+}
+
 interface SendResult {
   ok: boolean;
   msgId: string;
@@ -96,7 +108,7 @@ export async function sendVehicleCommand(
       if (ble.ok || ble.unconfirmed) return ble;
       const cloud = await links.send(def);
       if (cloud.ok) return cloud;
-      return { ...cloud, error: `${ble.error}；云端重试失败：${cloud.error ?? '未知原因'}` };
+      return { ...cloud, error: mergeBothFailedError(ble, cloud) };
     }
     return links.send(def);
   }
@@ -119,7 +131,7 @@ export async function sendVehicleCommand(
   const cloud = await links.send(def);
   if (cloud.ok) return cloud;
   // 两条路都失败时，报告蓝牙失败原因——它更能说明「为什么本地点不了」，云端码只是叠加信息。
-  return { ...cloud, error: `${ble.error}；云端重试失败：${cloud.error ?? '未知原因'}` };
+  return { ...cloud, error: mergeBothFailedError(ble, cloud) };
 }
 
 async function sendOverBle(
