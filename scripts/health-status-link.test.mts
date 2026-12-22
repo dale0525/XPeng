@@ -473,11 +473,16 @@ test('G1 safeKeyNames：真实协议键名（≤32）不被误伤；敏感/纯�
   const raw = Object.keys({ uid: 1, vin: 'x', instant: {} }).join(',');
   assert.ok(raw.includes('uid'));
   assert.ok(!safeKeyNames({ uid: 1, vin: 'x', instant: {} }).includes('uid'));
-  // 32 字符键名仍保留、33 字符丢弃。
-  const k32 = 'a'.repeat(32);
-  const k33 = 'a'.repeat(33);
+  // 32 字符键名仍保留、33 字符丢弃（用非 hex 字母测试纯长度边界）。
+  const k32 = 'k'.repeat(32);
+  const k33 = 'k'.repeat(33);
   assert.equal(safeKeyNames({ [k32]: 1 }), k32);
   assert.equal(safeKeyNames({ [k33]: 1 }), '-');
+  // 明显不透明的键名（纯 12+ 位 hex、20+ 位 base64 形态）不列入。
+  assert.equal(
+    safeKeyNames({ deadbeefcafebabe: 1, QWxhZGRpbjpvcGVuIHNlc2FtZQ: 1, ok_key: 1 }),
+    'ok_key',
+  );
 });
 
 test('F1 normalizeSubackCodes：只留 0..255 整数，缺失/脏值→空表', () => {

@@ -26,6 +26,7 @@ import {
   parseHealthSnapshot,
   renderHealthReport,
   sanitizeStatusDropKeys,
+  trimSnapshot,
   type HealthSnapshot,
   type TraceLine,
 } from '../apps/mobile/src/core/health-snapshot.ts';
@@ -127,7 +128,7 @@ test('monaDownlinkLogLine：字段只出存在标记/安全数字/安全键名�
   assert.match(line, / topic=Mona\/Msg\/User\/\.\.\. /);
   assert.match(line, / action=1 /);
   assert.match(line, /serviceType=19 msgType=2/);
-  assert.match(line, /topkeys=action,service_type,msg_type,msg_content,note/);
+  assert.match(line, /topkeys=action,service_type,msg_type,msg_content,note,\+1 /);
   assert.match(line, /contentkeys=code,msg,door_open,free_text$/);
   assert.equal(line, REDACTOR.text(line), '整行应已过 redactor.text 兜底');
 
@@ -194,13 +195,90 @@ test('monaDownlinkLogLine：topkeys 过滤敏感/非法/超长键名且数量受
   const line = monaDownlinkLogLine(REDACTOR, { topic: 'Mona/Msg/User/1', msg: record });
   const match = /topkeys=(\S+)/.exec(line);
   assert.ok(match, line);
-  const keys = match![1].split(',');
+  const tokens = match![1].split(',');
+  const omitted = tokens.filter((token) => /^\+\d+$/.test(token));
+  const keys = tokens.filter((token) => !/^\+\d+$/.test(token));
   assert.ok(keys.length <= 5, `topkeys 数量应受控：${match![1]}`);
   assert.deepEqual(keys, ['ok_key_0', 'ok_key_1', 'ok_key_2', 'ok_key_3', 'ok_key_4']);
+  assert.deepEqual(omitted, ['+7'], '超限应按 +N 标记省略数量');
   for (const bad of ['A'.repeat(33), '1bad', 'bad$key', 'uid', 'token', 'vin']) {
     assert.ok(!keys.includes(bad), `应过滤键名：${bad}`);
   }
   assert.ok(!line.includes(FAKE_VIN) && !line.includes('raw-token') && !line.includes('raw-uid'));
+});
+
+test('monaDownlinkLogLine：海量/超长/不透明键名整行 ≤180 且 contentkeys 仍在、无值泄漏', () => {
+  const manyTop: Record<string, unknown> = {};
+  const manyContent: Record<string, unknown> = {};
+  const opaqueKeys = [
+    'deadbeef'.repeat(2),
+    Buffer.from('opaque-key-for-privacy-test!!').toString('base64'),
+    'AbCdEf0123456789AbCdEf',
+  ];
+  // 不透明/敏感键名放在最前：若过滤失效会直接被 topkeys/contentkeys 选中。
+  for (const key of opaqueKeys) {
+    manyTop[key] = FAKE_VIN;
+    manyContent[key] = FAKE_TOKEN;
+  }
+  manyTop.uid = FAKE_VIN;
+  manyTop.token = FAKE_TOKEN;
+  manyContent.vin = FAKE_VIN;
+  manyContent.accessToken = FAKE_TOKEN;
+  for (let i = 0; i < 30; i += 1) {
+    manyTop[`top_field_${String(i).padStart(2, '0')}_${'x'.repeat(10)}`] = CN_VALUE;
+    manyContent[`content_field_${String(i).padStart(2, '0')}_${'y'.repeat(8)}`] = EN_VALUE;
+  }
+  manyContent.door_open = CN_VALUE;
+  manyContent.window_open = EN_VALUE;
+
+  const line = monaDownlinkLogLine(REDACTOR, {
+    topic: 'Mona/Msg/User/25400867',
+    msg: {
+      ...manyTop,
+      action: EN_VALUE,
+      service_type: 19,
+      msg_type: 2,
+      msg_content: manyContent,
+    },
+  });
+  assert.ok(line.length <= 180, `monadownlink 行超 180：${line.length}`);
+  assert.match(line, /^monadownlink topic=Mona\/Msg\/User\/\.\.\. action=1 /);
+  const contentMatch = /contentkeys=(\S+)$/.exec(line);
+  assert.ok(contentMatch, line);
+  const contentTokens = contentMatch![1].split(',');
+  const contentKeys = contentTokens.filter((token) => !/^\+\d+$/.test(token));
+  assert.ok(contentKeys.length > 0 && contentKeys.length <= 5);
+  assert.ok(contentMatch![1].length > 0 && contentMatch![1] !== '-');
+  assert.ok(
+    contentKeys.some((key) => key.startsWith('content_field_00_')),
+    `不透明键名被误纳入或合法键名丢失：${contentMatch![1]}`,
+  );
+  for (const token of [...contentKeys, ...contentTokens.filter((t) => /^\+\d+$/.test(t))]) {
+    if (/^\+\d+$/.test(token)) continue;
+    assert.match(token, /^[A-Za-z][A-Za-z0-9_.-]{0,31}$/, `键名被截半个：${token}`);
+  }
+  const topMatch = /topkeys=(\S+)/.exec(line);
+  assert.ok(topMatch, line);
+  assert.ok(topMatch![1].length > 0 && topMatch![1] !== '-');
+  assert.match(topMatch![1], /^top_field_00_/, '不透明/敏感键名应被过滤，合法键名优先');
+  for (const opaque of opaqueKeys) {
+    assert.ok(!line.includes(opaque), `不透明键名泄漏：${opaque}`);
+  }
+  for (const secret of [FAKE_VIN, FAKE_TOKEN, CN_VALUE, EN_VALUE, '25400867']) {
+    assert.ok(!line.includes(secret), `monadownlink 行泄漏了「${secret}」：${line}`);
+  }
+
+  // 超长 service_type/msg_type 也保持短数字 token，整行仍 ≤180。
+  const longNums = monaDownlinkLogLine(REDACTOR, {
+    topic: `Mona/Msg/User/${'9'.repeat(30)}`,
+    msg: {
+      service_type: 12345678901234567890,
+      msg_type: '999999999999',
+      msg_content: manyContent,
+    },
+  });
+  assert.ok(longNums.length <= 180, `超长数字 monadownlink 行超 180：${longNums.length}`);
+  assert.match(longNums, /serviceType=123456789012 msgType=999999999999/);
 });
 
 // ── 3. monadownlink 进快照 / 优先级 ──
@@ -318,7 +396,42 @@ test('appendTraceLine：超上限优先淘汰最旧非优先行，保持时间�
     );
   }
   assert.equal(merged.length, 1);
-  assert.match(merged[0].line, /^monadownlink topic=Mona\/Msg\/User\/\.\.\. action=1 ×4$/);
+  assert.match(
+    merged[0].line,
+    /^monadownlink topic=Mona\/Msg\/User\/\.\.\. action=1 serviceType=- msgType=- topkeys=- contentkeys=- ×4$/,
+  );
+});
+
+test('谓词大小写不敏感：CloudCmd/MonaDownlink 优先，Downlink 仍非优先', () => {
+  for (const line of [
+    'CLOUDCMD cap=x cmd=y',
+    'CloudAck cap=x cmd=y',
+    'CloudReject cap=x cmd=y',
+    'CloudDiff cap=x cmd=y',
+    'MonaDownlink topic=Mona/Msg/User/... action=1',
+  ]) {
+    assert.equal(isCloudTracePriorityLine(line), true, line);
+  }
+  assert.equal(isCloudTracePriorityLine('Downlink topic=Xmart/Msg/User/...'), false);
+  assert.equal(isCloudTracePriorityLine('MONADOWNLINK topic=Mona/Msg/User/...'), true);
+
+  // appendTraceLine 用同一谓词：大写 CloudCmd 优先、大写 Downlink 先被淘汰。
+  const priority = isCloudTracePriorityLine;
+  let list: TraceLine[] = [];
+  for (const line of [
+    'CloudCmd cap=x cmd=y',
+    'Downlink topic=Xmart/Msg/User/... a',
+    'Downlink topic=Xmart/Msg/User/... b',
+    'Downlink topic=Xmart/Msg/User/... c',
+  ]) {
+    list = appendTraceLine(list, { at: NOW, line }, 3, 180, priority);
+  }
+  assert.equal(list.length, 3);
+  assert.equal(list[0].line, 'CloudCmd cap=x cmd=y');
+  assert.deepEqual(list.slice(1).map((item) => item.line), [
+    'Downlink topic=Xmart/Msg/User/... b',
+    'Downlink topic=Xmart/Msg/User/... c',
+  ]);
 });
 
 test('读路径 normalize：24 行新 downlink 末尾挤压时旧 cloudcmd 仍保留', () => {
@@ -329,6 +442,107 @@ test('读路径 normalize：24 行新 downlink 末尾挤压时旧 cloudcmd 仍�
   const parsed = parseHealthSnapshot(JSON.stringify(baseSnapshot({ cloudTrace: trace })));
   assert.equal(parsed?.cloudTrace.length, HEALTH_CLOUD_TRACE_MAX_LINES);
   assert.equal(parsed!.cloudTrace[0].line, 'cloudcmd cap=x cmd=y');
+});
+
+test('脏快照 monadownlink 重净化：只重建受控字段，手工塞入的敏感/超长/中文值不进报告', () => {
+  const opaqueHex = 'deadbeef'.repeat(2);
+  const opaqueB64 = Buffer.from('opaque-key-for-dirty-snapshot!!').toString('base64');
+  const dirtyLine =
+    'monadownlink topic=Mona/Msg/User/25400867 action=secret serviceType=abc msgType=2 ' +
+    `topkeys=code,uid,token,${opaqueHex},${opaqueB64},中文值,ok_key ` +
+    `contentkeys=code,token,vin,${opaqueHex},中文内容,ok_key ` +
+    `token=raw-token secret-value=${EN_VALUE} extra=${CN_VALUE} ` +
+    `pad=${'z'.repeat(200)}`;
+  const sanitized = compactDiagLineForSnapshot(dirtyLine, NOW)?.cloudTrace?.line;
+  assert.ok(sanitized, '脏 monadownlink 行应被重净化而非整体丢弃');
+  assert.ok(sanitized!.length <= 180, `重净化行超 180：${sanitized!.length}`);
+  assert.match(
+    sanitized!,
+    /^monadownlink topic=Mona\/Msg\/User\/\.\.\. action=0 serviceType=- msgType=2 /,
+  );
+  assert.match(sanitized!, /topkeys=code,ok_key contentkeys=code,ok_key$/);
+  for (const secret of ['25400867', 'raw-token', EN_VALUE, CN_VALUE, '中文值', '中文内容', opaqueHex, opaqueB64]) {
+    assert.ok(!sanitized!.includes(secret), `重净化行泄漏「${secret}」：${sanitized}`);
+  }
+
+  // 读路径（parse + 报告）走同一重净化：脏行原样落盘也不泄漏。
+  const parsed = parseHealthSnapshot(
+    JSON.stringify(baseSnapshot({ cloudTrace: [{ at: NOW, line: dirtyLine }] })),
+  );
+  assert.equal(parsed?.cloudTrace.length, 1);
+  assert.equal(parsed!.cloudTrace[0].line, sanitized);
+  const report = reportOf(
+    baseSnapshot({ cloudTrace: [{ at: NOW, line: dirtyLine }] }),
+  );
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
+  for (const secret of ['25400867', 'raw-token', EN_VALUE, CN_VALUE, '中文值', '中文内容', opaqueHex, opaqueB64]) {
+    assert.ok(!report.includes(secret), `报告泄漏脏快照内容「${secret}」`);
+  }
+  assert.match(report, /monadownlink topic=Mona\/Msg\/User\/\.\.\. action=0 serviceType=- msgType=2/);
+});
+
+test('trimSnapshot 8000 裁剪：优先保留 CloudCmd/monadownlink，先丢 Downlink；无向下行时才丢最旧优先行', () => {
+  const downlinkLine =
+    'Downlink topic=Xmart/Msg/User/... serviceType=19 msgType=2 hasVin=true' +
+    ` vin=9f8e7d6c current=1a2b3c4d matchedCurrent=true pad=${'x'.repeat(50)}`;
+  const baseTrace: TraceLine[] = [
+    { at: NOW, line: 'CloudCmd cap=hvac cmd=hvac.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=5d0c1a2b' },
+    {
+      at: NOW + 1,
+      line: 'monadownlink topic=Mona/Msg/User/... action=1 serviceType=19 msgType=2 topkeys=code,msg contentkeys=code',
+    },
+  ];
+  for (let i = 0; i < 8; i += 1) {
+    baseTrace.push({ at: NOW + 2 + i, line: `${downlinkLine} n=${i}` });
+  }
+  const snap = baseSnapshot({
+    cloud: { vehicleFunctions: { type: 'DF', total: 0, on: [], at: NOW } },
+    cloudTrace: baseTrace.map((item) => ({ ...item })),
+  });
+  const on = snap.cloud.vehicleFunctions!.on;
+  while (JSON.stringify(snap).length < 8000 + 90) {
+    on.push(`FUNCTION_KEY_${String(on.length).padStart(4, '0')}_${'p'.repeat(4)}`);
+  }
+  snap.cloud.vehicleFunctions!.total = on.length;
+  const trimmed = trimSnapshot(snap);
+  assert.ok(JSON.stringify(trimmed).length <= 8000, '裁剪后仍须 ≤8000');
+  assert.ok(
+    trimmed.cloudTrace.some((item) => item.line.startsWith('CloudCmd ')),
+    '大字段裁剪不得先丢 CloudCmd 优先行',
+  );
+  assert.ok(
+    trimmed.cloudTrace.some((item) => item.line.startsWith('monadownlink ')),
+    '大字段裁剪不得先丢 monadownlink 优先行',
+  );
+  const remainingDownlinks = trimmed.cloudTrace.filter((item) => /^Downlink /i.test(item.line));
+  assert.ok(remainingDownlinks.length < 8, '超长时应先淘汰非优先 Downlink 行');
+
+  // 全是优先行时：仍按最旧优先行淘汰（先丢 CloudCmd，保留更新的 monadownlink）。
+  const onlyPriority = baseSnapshot({
+    cloud: { vehicleFunctions: { type: 'DF', total: 0, on: [], at: NOW } },
+    cloudTrace: [
+      { at: NOW, line: `CloudCmd ${'cap=hvac cmd=hvac.on '.repeat(3)}${'q'.repeat(40)}` },
+      {
+        at: NOW + 1,
+        line: 'monadownlink topic=Mona/Msg/User/... action=1 serviceType=19 msgType=2 topkeys=code contentkeys=code',
+      },
+    ],
+  });
+  const on2 = onlyPriority.cloud.vehicleFunctions!.on;
+  while (JSON.stringify(onlyPriority).length < 8000 + 10) {
+    on2.push(`FUNCTION_KEY_${String(on2.length).padStart(4, '0')}_${'r'.repeat(4)}`);
+  }
+  onlyPriority.cloud.vehicleFunctions!.total = on2.length;
+  const trimmedPriority = trimSnapshot(onlyPriority);
+  assert.ok(JSON.stringify(trimmedPriority).length <= 8000);
+  assert.ok(
+    !trimmedPriority.cloudTrace.some((item) => item.line.startsWith('CloudCmd ')),
+    '无向下行时必须允许淘汰最旧优先行',
+  );
+  assert.ok(
+    trimmedPriority.cloudTrace.some((item) => item.line.startsWith('monadownlink ')),
+    '仅应淘汰最旧的优先行',
+  );
 });
 
 // ── 4. statusdrop keys ──
@@ -394,6 +608,23 @@ test('statusdrop keys=：逐项净化、数量受控，无有效项时不写 key
 
   assert.equal(sanitizeStatusDropKeys('uid,vin,<script>,' + 'a'.repeat(33)), undefined);
   assert.equal(sanitizeStatusDropKeys('code,code,msg'), 'code,msg');
+  assert.equal(sanitizeStatusDropKeys('deadbeef'.repeat(2) + ',ok_key'), 'ok_key');
+});
+
+test('sanitizeStatusDropKeys 幂等；仅 keys 有值（无 st/mt）时报告格式正确且受控', () => {
+  const once = sanitizeStatusDropKeys('code,uid,msg,code,' + 'deadbeef'.repeat(2) + ',ok_key');
+  assert.equal(once, 'code,msg,ok_key');
+  assert.equal(sanitizeStatusDropKeys(once), once, '重复净化不得再变化');
+
+  const report = reportOf(
+    baseSnapshot({
+      cloud: {
+        statusDrop: { at: NOW, reason: 'no-instant', keys: 'code,msg' },
+      },
+    }),
+  );
+  assert.match(report, /lastdrop=no-instant\(st=-,mt=-,keys=code,msg\)/);
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS);
 });
 
 test('statusdrop keys 读回再净化：脏快照里的敏感键名被丢弃', () => {

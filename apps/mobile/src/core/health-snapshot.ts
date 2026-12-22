@@ -19,7 +19,8 @@ import {
   createRedactor,
   fieldShape,
   fieldShapes,
-  isSensitiveKeyName,
+  formatMonaDownlinkLine,
+  isSafeKeyName,
   shortHash,
   MQTT_LINK_MAX_NAMES,
   topicChannelPrefix,
@@ -205,9 +206,8 @@ function sanitizeTraceLine(line: string): string | null {
   const trimmed = line.trim();
   // 大小写/连续空白/制表符都可能是手工改盘或其它写入方的形态；真实写入方是小写单空格，
   // 但「脏快照不输出原始敏感值」的宣称要对这些形态同样成立。
-  if (/^downlink\b/i.test(trimmed) || /^monadownlink\b/i.test(trimmed)) {
-    return compactTopicTraceLine(trimmed);
-  }
+  if (/^monadownlink\b/i.test(trimmed)) return sanitizeMonaDownlinkLine(trimmed);
+  if (/^downlink\b/i.test(trimmed)) return compactTopicTraceLine(trimmed);
   return line;
 }
 
@@ -280,12 +280,11 @@ function normalizeKeyMeta(value: unknown): KeyMetaSnapshot | undefined {
 
 /** `statusdrop keys=` 最多保留几个安全键名。 */
 export const STATUS_DROP_KEYS_MAX = 8;
-const STATUS_DROP_KEY_MAX_CHARS = 32;
-const STATUS_DROP_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
 
 /**
- * 净化 `statusdrop keys=`：逐项校验字母开头、≤32 字符、仅安全字符且非敏感键名，
- * 去重后最多保留 [STATUS_DROP_KEYS_MAX] 个；无有效项返回 undefined。
+ * 净化 `statusdrop keys=`：逐项校验安全键名（字母开头、≤32 字符、仅安全字符、
+ * 非敏感/不透明形态），去重后最多保留 [STATUS_DROP_KEYS_MAX] 个；无有效项返回 undefined。
+ * 幂等：对已净化结果再跑一次不变。
  */
 export function sanitizeStatusDropKeys(raw: string | null | undefined): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -294,9 +293,7 @@ export function sanitizeStatusDropKeys(raw: string | null | undefined): string |
   const out: string[] = [];
   for (const part of text.split(',')) {
     const key = part.trim();
-    if (!key || key.length > STATUS_DROP_KEY_MAX_CHARS) continue;
-    if (!STATUS_DROP_KEY_RE.test(key)) continue;
-    if (isSensitiveKeyName(key)) continue;
+    if (!isSafeKeyName(key)) continue;
     if (out.includes(key)) continue;
     out.push(key);
     if (out.length >= STATUS_DROP_KEYS_MAX) break;
@@ -681,7 +678,11 @@ export function trimSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
       continue;
     }
     if (snap.cloudTrace.length > 0) {
-      snap.cloudTrace.shift();
+      snap.cloudTrace = trimTraceLines(
+        snap.cloudTrace,
+        snap.cloudTrace.length - 1,
+        isCloudTracePriorityLine,
+      );
       continue;
     }
     const on = snap.cloud.vehicleFunctions?.on;
@@ -860,6 +861,29 @@ function compactTopicTraceLine(text: string): string | null {
 }
 
 /**
+ * `monadownlink` 行重净化：忽略全部未知字段，只按统一规则重建受控字段
+ * （topic 通道前缀、action 0/1、安全短数字 serviceType/msgType、受控键名清单），
+ * 脏快照里手工塞入的取值/超长/敏感键不得进入快照与报告。
+ */
+function sanitizeMonaDownlinkLine(text: string): string | null {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  const topicMatch = /(?:^| )topic=(\S*)/i.exec(collapsed);
+  if (!topicMatch) return null;
+  return formatMonaDownlinkLine(
+    REPORT_REDACTOR,
+    {
+      topic: topicMatch[1],
+      hasAction: fieldToken(collapsed, 'action') === '1',
+      serviceType: fieldToken(collapsed, 'serviceType'),
+      msgType: fieldToken(collapsed, 'msgType'),
+      topKeys: fieldToken(collapsed, 'topkeys') ?? '',
+      contentKeys: fieldToken(collapsed, 'contentkeys') ?? '',
+    },
+    HEALTH_TRACE_LINE_MAX_CHARS,
+  );
+}
+
+/**
  * 把一行已脱敏诊断日志压缩为快照补丁；不相关的前缀返回 `null`。
  *
  * - `vehiclefunctions` → 只留 `type/total/on(=1 的键)`；
@@ -985,10 +1009,10 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
   }
 
   if (/^monadownlink\b/i.test(text)) {
-    const compacted = compactTopicTraceLine(text);
-    if (compacted === null) return null;
+    const sanitized = sanitizeMonaDownlinkLine(text);
+    if (sanitized === null) return null;
     return {
-      cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
+      cloudTrace: { at: now, line: normalizeLineText(sanitized, HEALTH_TRACE_LINE_MAX_CHARS) },
     };
   }
 
@@ -1022,13 +1046,7 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
  */
 export function isCloudTracePriorityLine(line: string): boolean {
   if (typeof line !== 'string') return false;
-  return (
-    line.startsWith('cloudcmd ') ||
-    line.startsWith('cloudack ') ||
-    line.startsWith('cloudreject ') ||
-    line.startsWith('clouddiff ') ||
-    line.startsWith('monadownlink ')
-  );
+  return /^(?:cloudcmd|cloudack|cloudreject|clouddiff|monadownlink) /i.test(line);
 }
 
 /**
@@ -1468,7 +1486,7 @@ function renderKeyMeta(meta: KeyMetaSnapshot): string {
 /** `downlink` 行在链路环里只作辅助证据：裁剪时优先淘汰，绝不挤掉云控证据。
  * 注意只匹配 `downlink `：`monadownlink ` 是独立优先行，不能被当成普通下行。 */
 function isDownlinkTraceLine(line: string): boolean {
-  return typeof line === 'string' && line.startsWith('downlink ');
+  return typeof line === 'string' && /^downlink /i.test(line);
 }
 
 /**

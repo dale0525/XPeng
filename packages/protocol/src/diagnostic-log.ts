@@ -505,27 +505,30 @@ export function monaDownlinkLogLine(
   const hasAction =
     record !== null && Object.prototype.hasOwnProperty.call(record, 'action');
   const content = record?.msg_content;
-  const contentKeys =
-    content !== null && typeof content === 'object' && !Array.isArray(content)
-      ? safeKeyNames(content)
-      : '-';
-  const line = [
-    'monadownlink',
-    `topic=${topicChannelPrefix(redactor.topic(topic))}`,
-    `action=${hasAction ? '1' : '0'}`,
-    `serviceType=${shapeOf(record?.service_type)}`,
-    `msgType=${shapeOf(record?.msg_type)}`,
-    `topkeys=${safeKeyNames(record)}`,
-    `contentkeys=${contentKeys}`,
-  ].join(' ');
-  return redactor.text(line);
+  const contentIsObject =
+    content !== null && typeof content === 'object' && !Array.isArray(content);
+  return formatMonaDownlinkLine(redactor, {
+    topic,
+    hasAction,
+    serviceType: record?.service_type,
+    msgType: record?.msg_type,
+    topKeys: record ? Object.keys(record) : [],
+    contentKeys: contentIsObject ? Object.keys(content as Record<string, unknown>) : [],
+  });
 }
 
 function shapeOf(value: unknown): string {
-  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value));
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value)).slice(0, 12);
   if (typeof value === 'string' && /^\d{1,12}$/.test(value.trim())) return value.trim();
   return '-';
 }
+
+/** MONA 只读诊断行总长上限（与体检快照单行上限一致）。 */
+export const MONA_DOWNLINK_LINE_MAX_CHARS = 180;
+/** 主题通道前缀最大长度（正常 Mona/Msg/User/... 只需 17）。 */
+const MONA_TOPIC_MAX_CHARS = 48;
+/** 每个键名清单（topkeys / contentkeys）的输出总长预算，含 `+N` 省略标记。 */
+export const MONA_KEY_FIELD_MAX_CHARS = 44;
 
 /** 诊断行 `keys=` 最多列几个顶层键名。 */
 export const SAFE_KEY_NAMES_MAX = 5;
@@ -537,11 +540,89 @@ export const SAFE_KEY_NAMES_MAX = 5;
  * 被长度上限误伤等于把「下行到了但带了什么」的诊断信息丢掉（用 32 不影响隐私）。
  */
 const SAFE_KEY_NAME_MAX_CHARS = 32;
+const SAFE_KEY_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+/** 纯 12+ 位 hex、20+ 位 base64 形态键名明显是动态标识而非协议字段名。 */
+const OPAQUE_HEX_KEY_RE = /^[0-9A-Fa-f]{12,}$/;
+const OPAQUE_BASE64_KEY_RE = /^[A-Za-z0-9+/]{20,}={0,2}$/;
+
+function isOpaqueKeyName(key: string): boolean {
+  if (OPAQUE_HEX_KEY_RE.test(key)) return true;
+  if (!OPAQUE_BASE64_KEY_RE.test(key)) return false;
+  const hasLower = /[a-z]/.test(key);
+  const hasUpper = /[A-Z]/.test(key);
+  const hasDigit = /\d/.test(key);
+  const classes = Number(hasLower) + Number(hasUpper) + Number(hasDigit);
+  return classes >= 2;
+}
+
+/** 单个键名是否可安全列入诊断日志（长度/字符/敏感/不透明形态）。 */
+export function isSafeKeyName(key: string): boolean {
+  if (typeof key !== 'string' || !key || key.length > SAFE_KEY_NAME_MAX_CHARS) return false;
+  if (!SAFE_KEY_NAME_RE.test(key)) return false;
+  if (isSensitiveKeyName(key)) return false;
+  if (isOpaqueKeyName(key)) return false;
+  return true;
+}
+
+/**
+ * 安全键名清单 → 受控单行 token：最多 [maxKeys] 个、总长 ≤ [maxChars]
+ * （含 `+N` 省略标记）；按整项取舍，绝不截半个键名。
+ *
+ * 入参可以是键名数组，也可以是已拼好的逗号 token（脏快照重净化用）；后者的
+ * `+N` 标记会被保留并计入省略数。无有效项返回 `-`。
+ */
+export function formatSafeKeyList(
+  source: readonly string[] | string | undefined,
+  maxChars: number = MONA_KEY_FIELD_MAX_CHARS,
+  maxKeys: number = SAFE_KEY_NAMES_MAX,
+): string {
+  const rawItems = Array.isArray(source)
+    ? source
+    : typeof source === 'string'
+      ? source.split(',')
+      : [];
+  const valid: string[] = [];
+  let omittedBase = 0;
+  for (const raw of rawItems) {
+    const item = typeof raw === 'string' ? raw.trim() : '';
+    if (!item) continue;
+    if (/^\+\d{1,6}$/.test(item)) {
+      omittedBase = Math.max(omittedBase, Number(item.slice(1)));
+      continue;
+    }
+    if (!isSafeKeyName(item) || valid.includes(item)) continue;
+    valid.push(item);
+  }
+  const limit = Math.max(1, Math.trunc(maxChars));
+  const countLimit = Math.max(1, Math.trunc(maxKeys));
+  if (valid.length === 0) {
+    const marker = omittedBase > 0 ? `+${omittedBase}` : '-';
+    return marker.length <= limit ? marker : '-';
+  }
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = 0; i < valid.length; i += 1) {
+    if (kept.length >= countLimit) break;
+    const key = valid[i];
+    const sep = kept.length > 0 ? 1 : 0;
+    const omittedAfter = omittedBase + (valid.length - (kept.length + 1));
+    const suffixLen = omittedAfter > 0 ? 1 + `+${omittedAfter}`.length : 0;
+    if (used + sep + key.length + suffixLen > limit) break;
+    kept.push(key);
+    used += sep + key.length;
+  }
+  if (kept.length === 0) {
+    const marker = `+${omittedBase + valid.length}`;
+    return marker.length <= limit ? marker : '-';
+  }
+  const omitted = omittedBase + (valid.length - kept.length);
+  return omitted > 0 ? `${kept.join(',')},+${omitted}` : kept.join(',');
+}
 
 /**
  * `msg_content` 顶层键名摘要（**只出键名、不出取值**）。
  *
- * 白名单收紧（隐私纵深）：跳过命中 `isSensitiveKeyName` 的敏感键名（uid/vin/token/…）、
+ * 白名单收紧（隐私纵深）：跳过命中 `isSafeKeyName` 的敏感/不透明键名、
  * 拒绝纯数字键名与非法字符、键名长度收到协议实际字段长（≤32）；最多 [max] 个。
  * 逗号分隔的键名清单不会被 `redactor.text` 的 `key=value` 规则擦掉，所以这里必须自己挡住。
  */
@@ -550,14 +631,67 @@ export function safeKeyNames(content: unknown, max: number = SAFE_KEY_NAMES_MAX)
   const limit = Math.max(1, Math.trunc(max));
   const keys: string[] = [];
   for (const key of Object.keys(content as Record<string, unknown>)) {
-    if (key.length > SAFE_KEY_NAME_MAX_CHARS) continue;
-    // 必须字母开头（拒绝纯数字键名 / 以数字开头的脏键名）且只含安全字符。
-    if (!/^[A-Za-z][A-Za-z0-9_.-]*$/.test(key)) continue;
-    if (isSensitiveKeyName(key)) continue;
+    if (!isSafeKeyName(key)) continue;
     keys.push(key);
     if (keys.length >= limit) break;
   }
   return keys.length > 0 ? keys.join(',') : '-';
+}
+
+export interface MonaDownlinkLineFields {
+  topic?: string;
+  hasAction?: boolean;
+  serviceType?: unknown;
+  msgType?: unknown;
+  topKeys?: readonly string[] | string;
+  contentKeys?: readonly string[] | string;
+}
+
+/**
+ * 按统一规则拼装受控长度的 `monadownlink` 行（构造与脏快照重净化共用）。
+ *
+ * 只输出主题通道前缀、action 存在标记、安全短数字 serviceType/msgType 与两个
+ * 受控键名清单；整行硬上限 [maxChars]（默认 180），超长词条按整项丢弃 + `+N`。
+ */
+export function formatMonaDownlinkLine(
+  redactor: DiagnosticRedactor,
+  input: MonaDownlinkLineFields,
+  maxChars: number = MONA_DOWNLINK_LINE_MAX_CHARS,
+): string {
+  const lineLimit = Math.max(1, Math.trunc(maxChars));
+  const topicToken = topicChannelPrefix(
+    redactor.topic(typeof input?.topic === 'string' ? input.topic : ''),
+  ).slice(0, MONA_TOPIC_MAX_CHARS);
+  const head = [
+    'monadownlink',
+    `topic=${topicToken}`,
+    `action=${input?.hasAction ? '1' : '0'}`,
+    `serviceType=${shapeOf(input?.serviceType)}`,
+    `msgType=${shapeOf(input?.msgType)}`,
+  ].join(' ');
+  const suffixOverhead = ' topkeys='.length + ' contentkeys='.length;
+  const valueBudget = Math.max(2, lineLimit - head.length - suffixOverhead);
+  const desiredTop = formatSafeKeyList(input?.topKeys, valueBudget, SAFE_KEY_NAMES_MAX);
+  const desiredContent = formatSafeKeyList(
+    input?.contentKeys,
+    valueBudget,
+    SAFE_KEY_NAMES_MAX,
+  );
+  let topKeys = desiredTop;
+  let contentKeys = desiredContent;
+  if (desiredTop.length + desiredContent.length > valueBudget) {
+    const totalDesired = desiredTop.length + desiredContent.length;
+    const topBudget = Math.max(
+      1,
+      Math.min(valueBudget - 1, Math.floor((valueBudget * desiredTop.length) / totalDesired)),
+    );
+    const contentBudget = Math.max(1, valueBudget - topBudget);
+    topKeys = formatSafeKeyList(input?.topKeys, topBudget, SAFE_KEY_NAMES_MAX);
+    contentKeys = formatSafeKeyList(input?.contentKeys, contentBudget, SAFE_KEY_NAMES_MAX);
+  }
+  return redactor.text(
+    `${head} topkeys=${topKeys} contentkeys=${contentKeys}`,
+  );
 }
 
 /** `mqttlink` 行里最多列几个通道前缀。 */
