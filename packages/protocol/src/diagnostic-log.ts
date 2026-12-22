@@ -480,8 +480,51 @@ export function downlinkLogLine(
   return `downlink ${fields.join(' ')}`;
 }
 
+export interface MonaDownlinkDiagnosticInput {
+  topic?: string;
+  /** 已 JSON.parse 的 MONA 下行报文；只读取存在性与顶层键名，绝不复述任何取值。 */
+  msg?: unknown;
+}
+
+/**
+ * MONA/Msg 只读诊断行：主题只留通道前缀，字段只出存在标记/安全数字/脱敏键名。
+ *
+ * 绝不输出 action 值、service_type/msg_type 原文（非安全数字一律 `-`）、
+ * msg_content 取值、VIN/token/手机号/经纬度或 payload 里任何值字符串。
+ */
+export function monaDownlinkLogLine(
+  redactor: DiagnosticRedactor,
+  input: MonaDownlinkDiagnosticInput,
+): string {
+  const topic = typeof input?.topic === 'string' ? input.topic : '';
+  const msg = input?.msg;
+  const record =
+    msg !== null && typeof msg === 'object' && !Array.isArray(msg)
+      ? (msg as Record<string, unknown>)
+      : null;
+  const hasAction =
+    record !== null && Object.prototype.hasOwnProperty.call(record, 'action');
+  const content = record?.msg_content;
+  const contentKeys =
+    content !== null && typeof content === 'object' && !Array.isArray(content)
+      ? safeKeyNames(content)
+      : '-';
+  const line = [
+    'monadownlink',
+    `topic=${topicChannelPrefix(redactor.topic(topic))}`,
+    `action=${hasAction ? '1' : '0'}`,
+    `serviceType=${shapeOf(record?.service_type)}`,
+    `msgType=${shapeOf(record?.msg_type)}`,
+    `topkeys=${safeKeyNames(record)}`,
+    `contentkeys=${contentKeys}`,
+  ].join(' ');
+  return redactor.text(line);
+}
+
 function shapeOf(value: unknown): string {
-  return value === undefined || value === null ? '-' : String(value).slice(0, 12);
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value));
+  if (typeof value === 'string' && /^\d{1,12}$/.test(value.trim())) return value.trim();
+  return '-';
 }
 
 /** 诊断行 `keys=` 最多列几个顶层键名。 */

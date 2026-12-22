@@ -8,6 +8,7 @@
 import {
   buildCarMessage,
   downlinkTopics,
+  isMonaTopic,
   normalizeSubackCodes,
   uplinkTopic,
   type DownlinkMessage,
@@ -38,6 +39,7 @@ import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
 import {
   downlinkLogLine,
   downlinkReasonText,
+  monaDownlinkLogLine,
   mqttLinkLogLine,
   safeKeyNames,
 } from '@xpeng/protocol/src/diagnostic-log';
@@ -566,6 +568,14 @@ class CarLink {
     // broker 上任何东西都可能进来（例如别处发的 `null`）。非对象报文没有 vin 也没有
     // msg_content，后面每个 `.` 取值都是空指针——先挡掉，别让一条脏报文打断整条链路。
     if (!msg || typeof msg !== 'object') return;
+
+    // MONA（DiDi Davinci）通道只做只读诊断：记一条脱敏结构行后立刻返回，绝不进入
+    // Xmart 的 vin 判定 / 新鲜度守卫 / 状态合并 / pending 配对 / 回执逻辑。
+    if (isMonaTopic(topic)) {
+      diagLog(monaDownlinkLogLine(redactor, { topic, msg }));
+      return;
+    }
+
     const content = msg.msg_content as Record<string, any> | undefined;
 
     // 多车串车的第一道闸门：先看 vin，再决定要不要碰状态。

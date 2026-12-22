@@ -212,7 +212,14 @@ export function downlinkTopics(uid: string, deviceId: string): string[] {
     `Xmart/Msg/User/${uid}`,
     `Xmart/Msg/User/${uid}/#`,
     `Xp/Msg/Push/${deviceId}`,
+    `Mona/Msg/User/${uid}`,
+    `Mona/Msg/User/${uid}/#`,
   ];
+}
+
+/** 是否走 MONA（DiDi Davinci）下行主题；只读诊断分支用，绝不进入 Xmart 状态解析。 */
+export function isMonaTopic(topic: string): boolean {
+  return typeof topic === 'string' && topic.startsWith('Mona/');
 }
 
 export { randomBytes };

@@ -36,6 +36,7 @@ import { KEY_META_PATHS, probeKeyMeta } from '../apps/mobile/src/core/key-meta-p
 import { StorageKey, healthSnapshotKey } from '../apps/mobile/src/core/storage-keys.ts';
 import {
   HEALTH_BUCKET_MAX,
+  HEALTH_CLOUD_TRACE_MAX_LINES,
   parseHealthSnapshot,
 } from '../apps/mobile/src/core/health-snapshot.ts';
 import { shortHash } from '../packages/protocol/src/diagnostic-log.ts';
@@ -2123,4 +2124,35 @@ test('状态链路：statusadopt / statusdrop / statusother / mqttlink / downlin
   // 整份报告（含 trace 行）都不出现 uid / 明文 VIN。
   assert.ok(!report.includes('a1b2c3d4'), '报告泄漏 topic 里的 uid');
   assert.ok(!report.includes(VIN_A), '报告泄漏明文 VIN');
+});
+
+test('v0.21.3：30 条高频 downlink 不挤掉 cloudcmd 与 monadownlink 优先行', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  diagLog('cloudcmd cap=hvac cmd=hvac.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=5d0c1a2b');
+  diagLog('monadownlink topic=Mona/Msg/User/25400867 action=1 serviceType=19 msgType=2 topkeys=code,msg contentkeys=code');
+  for (let i = 0; i < 30; i += 1) {
+    diagLog(
+      `downlink topic=Xmart/Msg/User/a1b2c3d4 serviceType=19 msgType=2 hasVin=true` +
+        ` vin=9f8e7d6c current=1a2b3c4d matchedCurrent=true n=${i}`,
+    );
+  }
+  await flushHealthSnapshot();
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  const bucket = shortHash(salt, VIN_A.toLowerCase());
+  const snap = snapshotOf(storage, bucket);
+  assert.equal(snap?.cloudTrace.length, HEALTH_CLOUD_TRACE_MAX_LINES);
+  assert.ok(
+    snap!.cloudTrace.some((item) => item.line.startsWith('cloudcmd ')),
+    'cloudcmd 被高频 downlink 挤掉',
+  );
+  assert.ok(
+    snap!.cloudTrace.some((item) => item.line.startsWith('monadownlink topic=Mona/Msg/User/...')),
+    'monadownlink 首帧被高频 downlink 挤掉',
+  );
+  const downs = snap!.cloudTrace.filter((item) => item.line.startsWith('downlink '));
+  assert.equal(downs.length, HEALTH_CLOUD_TRACE_MAX_LINES - 2);
+  assert.match(downs[downs.length - 1].line, /n=29$/);
+  assert.ok(!JSON.stringify(snap).includes('25400867'), '快照 JSON 不得留下 Mona 主题里的 uid');
 });

@@ -19,6 +19,7 @@ import {
   createRedactor,
   fieldShape,
   fieldShapes,
+  isSensitiveKeyName,
   shortHash,
   MQTT_LINK_MAX_NAMES,
   topicChannelPrefix,
@@ -131,6 +132,8 @@ export interface HealthSnapshot {
       /** 该状态帧的 service_type / msg_type（数字，安全）；timeout/publish-failed 行没有。 */
       serviceType?: number;
       msgType?: number;
+      /** 状态帧 `msg_content` 的安全顶层键名摘要（已净化，最多 8 个）；无键名时省略。 */
+      keys?: string;
     };
     /** 最近一次建连的 MQTT 通道摘要（`mqttlink` 行）：返回码/条数/通道前缀/SUBACK 摘要。 */
     mqttLink?: { rc: number; topics: number; names: string; sub: string; at: number };
@@ -202,11 +205,17 @@ function sanitizeTraceLine(line: string): string | null {
   const trimmed = line.trim();
   // 大小写/连续空白/制表符都可能是手工改盘或其它写入方的形态；真实写入方是小写单空格，
   // 但「脏快照不输出原始敏感值」的宣称要对这些形态同样成立。
-  if (/^downlink\b/i.test(trimmed)) return compactDownlinkLine(trimmed);
+  if (/^downlink\b/i.test(trimmed) || /^monadownlink\b/i.test(trimmed)) {
+    return compactTopicTraceLine(trimmed);
+  }
   return line;
 }
 
-function normalizeTraceList(value: unknown, maxLines: number): TraceLine[] {
+function normalizeTraceList(
+  value: unknown,
+  maxLines: number,
+  isPriority?: (line: string) => boolean,
+): TraceLine[] {
   if (!Array.isArray(value)) return [];
   const out: TraceLine[] = [];
   for (const item of value) {
@@ -218,7 +227,7 @@ function normalizeTraceList(value: unknown, maxLines: number): TraceLine[] {
     if (safe === null) continue;
     out.push({ at, line: normalizeLineText(safe, HEALTH_TRACE_LINE_MAX_CHARS) });
   }
-  return out.slice(-maxLines);
+  return trimTraceLines(out, maxLines, isPriority);
 }
 
 function normalizeKeyMeta(value: unknown): KeyMetaSnapshot | undefined {
@@ -267,6 +276,32 @@ function normalizeKeyMeta(value: unknown): KeyMetaSnapshot | undefined {
     };
   }
   return out;
+}
+
+/** `statusdrop keys=` 最多保留几个安全键名。 */
+export const STATUS_DROP_KEYS_MAX = 8;
+const STATUS_DROP_KEY_MAX_CHARS = 32;
+const STATUS_DROP_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+
+/**
+ * 净化 `statusdrop keys=`：逐项校验字母开头、≤32 字符、仅安全字符且非敏感键名，
+ * 去重后最多保留 [STATUS_DROP_KEYS_MAX] 个；无有效项返回 undefined。
+ */
+export function sanitizeStatusDropKeys(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim();
+  if (!text || text === '-') return undefined;
+  const out: string[] = [];
+  for (const part of text.split(',')) {
+    const key = part.trim();
+    if (!key || key.length > STATUS_DROP_KEY_MAX_CHARS) continue;
+    if (!STATUS_DROP_KEY_RE.test(key)) continue;
+    if (isSensitiveKeyName(key)) continue;
+    if (out.includes(key)) continue;
+    out.push(key);
+    if (out.length >= STATUS_DROP_KEYS_MAX) break;
+  }
+  return out.length > 0 ? out.join(',') : undefined;
 }
 
 function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
@@ -345,6 +380,8 @@ function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
     if (serviceType !== null) drop.serviceType = clampStatusNumber(serviceType);
     const msgType = asFiniteNumber(sd.msgType);
     if (msgType !== null) drop.msgType = clampStatusNumber(msgType);
+    const keys = sanitizeStatusDropKeys(asString(sd.keys));
+    if (keys !== undefined) drop.keys = keys;
     out.statusDrop = drop;
   }
   if (isRecord(value.mqttLink)) {
@@ -592,7 +629,11 @@ export function parseHealthSnapshot(raw: string | null): HealthSnapshot | null {
     typeCode: (asString(parsed.typeCode) ?? '').slice(0, 16),
     cloud: normalizeCloud(parsed.cloud),
     ble: normalizeBle(parsed.ble),
-    cloudTrace: normalizeTraceList(parsed.cloudTrace, HEALTH_CLOUD_TRACE_MAX_LINES),
+    cloudTrace: normalizeTraceList(
+      parsed.cloudTrace,
+      HEALTH_CLOUD_TRACE_MAX_LINES,
+      isCloudTracePriorityLine,
+    ),
   };
 }
 
@@ -609,7 +650,11 @@ function cloneSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
     typeCode: (asString(snapshot?.typeCode) ?? '').slice(0, 16),
     cloud: normalizeCloud(snapshot?.cloud),
     ble: normalizeBle(snapshot?.ble),
-    cloudTrace: normalizeTraceList(snapshot?.cloudTrace, HEALTH_CLOUD_TRACE_MAX_LINES),
+    cloudTrace: normalizeTraceList(
+      snapshot?.cloudTrace,
+      HEALTH_CLOUD_TRACE_MAX_LINES,
+      isCloudTracePriorityLine,
+    ),
   };
 }
 
@@ -622,7 +667,11 @@ function cloneSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
 export function trimSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
   const snap = cloneSnapshot(snapshot);
   snap.ble.trace = snap.ble.trace.slice(-HEALTH_TRACE_MAX_LINES);
-  snap.cloudTrace = snap.cloudTrace.slice(-HEALTH_CLOUD_TRACE_MAX_LINES);
+  snap.cloudTrace = trimTraceLines(
+    snap.cloudTrace,
+    HEALTH_CLOUD_TRACE_MAX_LINES,
+    isCloudTracePriorityLine,
+  );
 
   const tooLong = (): boolean => JSON.stringify(snap).length > HEALTH_SNAPSHOT_MAX_CHARS;
 
@@ -791,19 +840,20 @@ function compactRemoteCapabilities(text: string, now: number): SnapshotPatch | n
 }
 
 /**
- * `downlink …` 行的快照压缩：`topic=` 只保留通道类别前缀（`Xmart/Msg/User/...`、
- * `Xp/Msg/Push/...`），其余段（uid / deviceId）整体丢弃。
+ * `downlink` / `monadownlink` 行的快照压缩：`topic=` 只保留通道类别前缀
+ * （`Xmart/Msg/User/...`、`Xp/Msg/Push/...`、`Mona/Msg/User/...`），其余段
+ * （uid / deviceId）整体丢弃。
  *
  * 先过 `redactor.topic()` 再过 `topicChannelPrefix()`：前者负责把非结构段变哈希，
  * 后者只留结构段并截断——两道都是“只减不增”，不可能把原文写进快照。其余字段
- * （serviceType / msgType / hasVin / vin / current / matchedCurrent / dropped）都是
- * 数字、布尔或 8 位哈希，可以原样进快照。
+ * （serviceType / msgType / hasVin / vin / current / matchedCurrent / dropped /
+ * action / topkeys / contentkeys）都是数字、短标记、存在性或安全键名，可以原样进快照。
  */
-function compactDownlinkLine(text: string): string | null {
+function compactTopicTraceLine(text: string): string | null {
   // 先把连续空白/制表符归一为单空格再解析：`downlink\ttopic=…` 也要能识别。
   const collapsed = text.replace(/\s+/g, ' ').trim();
   const match = /(?:^| )topic=(\S*)/i.exec(collapsed);
-  // fail-closed：认不出 `topic=` 的 downlink 行本身就是异常脏行，丢掉比赌它没带裸标识安全。
+  // fail-closed：认不出 `topic=` 的行本身就是异常脏行，丢掉比赌它没带裸标识安全。
   if (!match) return null;
   const prefix = topicChannelPrefix(REPORT_REDACTOR.topic(match[1]));
   return collapsed.replace(match[0], ` topic=${prefix}`);
@@ -880,6 +930,8 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
     if (serviceType !== null) drop.serviceType = clampStatusNumber(serviceType);
     const msgType = parseOptionalNumber(fieldToken(text, 'msgType'));
     if (msgType !== null) drop.msgType = clampStatusNumber(msgType);
+    const keys = sanitizeStatusDropKeys(fieldToken(text, 'keys'));
+    if (keys !== undefined) drop.keys = keys;
     return { cloud: { statusDrop: drop } };
   }
 
@@ -932,8 +984,16 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
     return { bleTrace: { at: now, line: normalizeLineText(text, HEALTH_TRACE_LINE_MAX_CHARS) } };
   }
 
+  if (/^monadownlink\b/i.test(text)) {
+    const compacted = compactTopicTraceLine(text);
+    if (compacted === null) return null;
+    return {
+      cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
+    };
+  }
+
   if (/^downlink\b/i.test(text)) {
-    const compacted = compactDownlinkLine(text);
+    const compacted = compactTopicTraceLine(text);
     if (compacted === null) return null;
     return {
       cloudTrace: { at: now, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) },
@@ -957,14 +1017,65 @@ export function compactDiagLineForSnapshot(line: string, now: number = Date.now(
 // ---- 链路环 --------------------------------------------------------------------------
 
 /**
+ * `cloudTrace` 环的优先行：云控证据（cloudcmd/cloudack/cloudreject/clouddiff）
+ * 与 MONA 只读首帧；普通 `downlink ` 是非优先行。
+ */
+export function isCloudTracePriorityLine(line: string): boolean {
+  if (typeof line !== 'string') return false;
+  return (
+    line.startsWith('cloudcmd ') ||
+    line.startsWith('cloudack ') ||
+    line.startsWith('cloudreject ') ||
+    line.startsWith('clouddiff ') ||
+    line.startsWith('monadownlink ')
+  );
+}
+
+/**
+ * 链路环上限裁剪：给了 `isPriority` 时先淘汰最旧的非优先行，仍超限（或全是优先行）
+ * 再淘汰最旧的优先行；保持时间顺序。未给谓词时与 `slice(-maxLines)` 完全一致。
+ */
+function trimTraceLines(
+  lines: readonly TraceLine[],
+  maxLines: number,
+  isPriority?: (line: string) => boolean,
+): TraceLine[] {
+  if (maxLines <= 0) return [];
+  if (lines.length <= maxLines) return lines.slice();
+  if (!isPriority) return lines.slice(-maxLines);
+  const excess = lines.length - maxLines;
+  const keep = new Array<boolean>(lines.length).fill(true);
+  let removed = 0;
+  for (let i = 0; i < lines.length && removed < excess; i += 1) {
+    if (!isPriority(lines[i].line)) {
+      keep[i] = false;
+      removed += 1;
+    }
+  }
+  for (let i = 0; i < lines.length && removed < excess; i += 1) {
+    if (keep[i]) {
+      keep[i] = false;
+      removed += 1;
+    }
+  }
+  const out: TraceLine[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (keep[i]) out.push(lines[i]);
+  }
+  return out;
+}
+
+/**
  * 追加一条链路记录：单行截断到 `maxChars`（默认 180）；连续重复行合并为 ` ×N`
- * （更新为最新时间戳）；超过 `maxLines` 丢最旧。返回新数组，不修改入参。
+ * （更新为最新时间戳）；超过 `maxLines` 时，给了 `isPriority` 则优先淘汰最旧的
+ * 非优先行，否则丢最旧。返回新数组，不修改入参。
  */
 export function appendTraceLine(
   list: readonly TraceLine[],
   entry: TraceLine,
   maxLines: number = HEALTH_TRACE_MAX_LINES,
   maxChars: number = HEALTH_TRACE_LINE_MAX_CHARS,
+  isPriority?: (line: string) => boolean,
 ): TraceLine[] {
   const cap = Math.max(1, maxChars);
   const out = list.map((item) => ({ at: item.at, line: item.line }));
@@ -972,7 +1083,7 @@ export function appendTraceLine(
   const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Date.now();
   const rawSource = typeof entry.line === 'string' ? normalizeLineText(entry.line, Number.MAX_SAFE_INTEGER) : '';
   const rawLine = rawSource ? (sanitizeTraceLine(rawSource) ?? '') : '';
-  if (!rawLine) return out.slice(-maxLines);
+  if (!rawLine) return trimTraceLines(out, maxLines, isPriority);
   const base = rawLine.slice(0, cap);
 
   if (out.length > 0) {
@@ -984,12 +1095,12 @@ export function appendTraceLine(
       const suffix = ` ×${count}`;
       const body = base.slice(0, Math.max(1, cap - suffix.length));
       out[out.length - 1] = { at, line: `${body}${suffix}` };
-      return out.slice(-maxLines);
+      return trimTraceLines(out, maxLines, isPriority);
     }
   }
 
   out.push({ at, line: base });
-  return out.slice(-maxLines);
+  return trimTraceLines(out, maxLines, isPriority);
 }
 
 // ---- keyMeta 节流与摘要 ---------------------------------------------------------------
@@ -1223,11 +1334,16 @@ function renderStatusLink(
   const frames = status ? status.frames : 0;
   let lastdrop = '-';
   if (drop && drop.reason && drop.reason !== '-') {
-    // 状态帧丢弃带上 st/mt，读报告的人能直接区分「st=19 确认帧」与其它类别。
-    const meta =
-      drop.serviceType !== undefined || drop.msgType !== undefined
-        ? `(st=${drop.serviceType ?? '-'},mt=${drop.msgType ?? '-'})`
-        : '';
+    // 状态帧丢弃带上 st/mt/keys，读报告的人能直接区分「st=19 确认帧」与其它类别；
+    // 无 keys 时保持旧格式 `(st=..,mt=..)` 不变。
+    const keys = sanitizeStatusDropKeys(drop.keys);
+    const hasMeta = drop.serviceType !== undefined || drop.msgType !== undefined;
+    let meta = '';
+    if (keys !== undefined) {
+      meta = `(st=${drop.serviceType ?? '-'},mt=${drop.msgType ?? '-'},keys=${keys})`;
+    } else if (hasMeta) {
+      meta = `(st=${drop.serviceType ?? '-'},mt=${drop.msgType ?? '-'})`;
+    }
     lastdrop = `${drop.reason}${meta}`;
   }
   return `status at=${at} frames=${frames} lastdrop=${lastdrop}`;
@@ -1349,7 +1465,8 @@ function renderKeyMeta(meta: KeyMetaSnapshot): string {
   return build(0, 0, 40, 20, 20, 10).slice(0, KEY_META_MAX_CHARS);
 }
 
-/** `downlink` 行在链路环里只作辅助证据：裁剪时优先淘汰，绝不挤掉云控证据。 */
+/** `downlink` 行在链路环里只作辅助证据：裁剪时优先淘汰，绝不挤掉云控证据。
+ * 注意只匹配 `downlink `：`monadownlink ` 是独立优先行，不能被当成普通下行。 */
 function isDownlinkTraceLine(line: string): boolean {
   return typeof line === 'string' && line.startsWith('downlink ');
 }

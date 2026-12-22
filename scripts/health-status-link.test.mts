@@ -207,7 +207,15 @@ test('compact statusdrop：留原因 token 与安全数字 st/mt（F2 报告渲�
     NOW,
   );
   assert.deepEqual(noInstant, {
-    cloud: { statusDrop: { at: NOW, reason: 'no-instant', serviceType: 19, msgType: 2 } },
+    cloud: {
+      statusDrop: {
+        at: NOW,
+        reason: 'no-instant',
+        serviceType: 19,
+        msgType: 2,
+        keys: 'msg,code,interval',
+      },
+    },
   });
   const timeout = compactDiagLineForSnapshot('statusdrop reason=timeout elapsedMs=15002', NOW);
   assert.deepEqual(timeout?.cloud?.statusDrop, { at: NOW, reason: 'timeout' });
@@ -392,9 +400,9 @@ test('F2 场景：st=12 无 instant 回执不改 lastdrop；st=19 无 instant �
   assert.equal(snap.cloud.statusDrop, undefined);
   assert.match(reportOf(snap), /status at=- frames=0 lastdrop=-/);
 
-  // 2) st=19 无 instant 确认帧：是状态帧 → no-instant(st=19,mt=2)
+  // 2) st=19 无 instant 确认帧：是状态帧 → no-instant(st=19,mt=2,keys=code,msg)
   snap = apply(snap, dropLine(19, 2));
-  assert.match(reportOf(snap), /lastdrop=no-instant\(st=19,mt=2\)/);
+  assert.match(reportOf(snap), /lastdrop=no-instant\(st=19,mt=2,keys=code,msg\)/);
 
   // 3) 随后采纳一帧：statusadopt 清掉 statusDrop → lastdrop 回到 -
   snap = apply(snap, 'statusadopt frames=1');

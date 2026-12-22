@@ -26,9 +26,11 @@ import {
   HEALTH_CLOUD_TRACE_MAX_LINES,
   HEALTH_REPORT_MAX_CHARS,
   HEALTH_SNAPSHOT_VERSION,
+  HEALTH_TRACE_LINE_MAX_CHARS,
   HEALTH_TRACE_MAX_LINES,
   appendTraceLine,
   compactDiagLineForSnapshot,
+  isCloudTracePriorityLine,
   normalizeRangingSummary,
   normalizeV3CloudKeySurvey,
   normalizeV3LinkSurvey,
@@ -403,7 +405,13 @@ function applyDiagLineToBucket(bucket: string, line: string): void {
     snap.ble.trace = appendTraceLine(snap.ble.trace, patch.bleTrace, HEALTH_TRACE_MAX_LINES);
   }
   if (patch.cloudTrace) {
-    snap.cloudTrace = appendTraceLine(snap.cloudTrace, patch.cloudTrace, HEALTH_CLOUD_TRACE_MAX_LINES);
+    snap.cloudTrace = appendTraceLine(
+      snap.cloudTrace,
+      patch.cloudTrace,
+      HEALTH_CLOUD_TRACE_MAX_LINES,
+      HEALTH_TRACE_LINE_MAX_CHARS,
+      isCloudTracePriorityLine,
+    );
   }
   snap.updatedAt = now();
   markBucketDirty(bucket);
