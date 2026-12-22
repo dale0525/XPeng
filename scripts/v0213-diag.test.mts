@@ -545,6 +545,75 @@ test('trimSnapshot 8000 裁剪：优先保留 CloudCmd/monadownlink，先丢 Dow
   );
 });
 
+test('monadownlink 行尾 ×N 在 compact/读回/append/报告保留；脏 × 形态被安全归一或丢弃', () => {
+  const baseMona = monaDownlinkLogLine(REDACTOR, {
+    topic: 'Mona/Msg/User/25400867',
+    msg: {
+      action: 1,
+      service_type: 19,
+      msg_type: 2,
+      msg_content: { code: 200, msg: 'ok' },
+    },
+  });
+  let list: TraceLine[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    list = appendTraceLine(
+      list,
+      { at: NOW + i, line: baseMona },
+      HEALTH_CLOUD_TRACE_MAX_LINES,
+      180,
+      isCloudTracePriorityLine,
+    );
+  }
+  assert.equal(list.length, 1);
+  const merged = list[0].line;
+  assert.match(merged, / ×4$/);
+  assert.ok(merged.length <= 180);
+
+  // compactDiagLineForSnapshot 保留合法后缀。
+  const patched = compactDiagLineForSnapshot(merged, NOW)?.cloudTrace?.line;
+  assert.equal(patched, merged);
+
+  // 读路径 sanitizeTraceLine（parse）保留合法后缀。
+  const parsed = parseHealthSnapshot(
+    JSON.stringify(baseSnapshot({ cloudTrace: [{ at: NOW, line: merged }] })),
+  );
+  assert.equal(parsed?.cloudTrace[0].line, merged);
+
+  // 继续追加从 ×4 收敛到 ×5，而不是重置成 ×2。
+  const nextList = appendTraceLine(
+    [{ at: NOW + 10, line: parsed!.cloudTrace[0].line }],
+    { at: NOW + 11, line: baseMona },
+    HEALTH_CLOUD_TRACE_MAX_LINES,
+    180,
+    isCloudTracePriorityLine,
+  );
+  assert.equal(nextList.length, 1);
+  assert.match(nextList[0].line, / ×5$/);
+
+  // 报告渲染保留后缀。
+  const report = reportOf(baseSnapshot({ cloudTrace: [{ at: NOW, line: merged }] }));
+  assert.match(report, /monadownlink .* ×4$/m);
+
+  // 脏 × 形态：非数字 / 0 / 负数 / 超长一律丢弃，空白归一化后合法 ×7 规范保留。
+  for (const dirty of [
+    `${baseMona} ×abc`,
+    `${baseMona} ×0`,
+    `${baseMona} ×-2`,
+    `${baseMona} ×999999999999999999999999`,
+  ]) {
+    assert.equal(compactDiagLineForSnapshot(dirty, NOW)?.cloudTrace?.line, baseMona, dirty);
+    const dirtyParsed = parseHealthSnapshot(
+      JSON.stringify(baseSnapshot({ cloudTrace: [{ at: NOW, line: dirty }] })),
+    );
+    assert.equal(dirtyParsed?.cloudTrace[0].line, baseMona, dirty);
+  }
+  assert.equal(
+    compactDiagLineForSnapshot(`${baseMona}  ×7`, NOW)?.cloudTrace?.line,
+    `${baseMona} ×7`,
+  );
+});
+
 // ── 4. statusdrop keys ──
 
 test('statusdrop keys=：逐项净化、数量受控，无有效项时不写 keys 字段', () => {

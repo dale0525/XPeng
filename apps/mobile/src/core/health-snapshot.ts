@@ -860,27 +860,44 @@ function compactTopicTraceLine(text: string): string | null {
   return collapsed.replace(match[0], ` topic=${prefix}`);
 }
 
+/** 行尾连续同文合并计数上限（` ×N`）；超限/非数字后缀一律丢弃不进快照。 */
+const MONA_REPEAT_SUFFIX_MAX = 1_000_000;
+
 /**
  * `monadownlink` 行重净化：忽略全部未知字段，只按统一规则重建受控字段
  * （topic 通道前缀、action 0/1、安全短数字 serviceType/msgType、受控键名清单），
  * 脏快照里手工塞入的取值/超长/敏感键不得进入快照与报告。
+ *
+ * 合法行尾 ` ×N`（正整数且有上限）会被规范化并重新接回，超长预算先把字段
+ * 收敛到 ≤180−后缀长度，保证整行仍 ≤180 且不截半个键名。
  */
 function sanitizeMonaDownlinkLine(text: string): string | null {
   const collapsed = text.replace(/\s+/g, ' ').trim();
-  const topicMatch = /(?:^| )topic=(\S*)/i.exec(collapsed);
+  const repeatMatch = / ×([1-9]\d*)$/.exec(collapsed);
+  let body = collapsed;
+  let repeatSuffix = '';
+  if (repeatMatch) {
+    body = collapsed.slice(0, repeatMatch.index);
+    const count = Number(repeatMatch[1]);
+    if (Number.isSafeInteger(count) && count >= 1 && count <= MONA_REPEAT_SUFFIX_MAX) {
+      repeatSuffix = ` ×${count}`;
+    }
+  }
+  const topicMatch = /(?:^| )topic=(\S*)/i.exec(body);
   if (!topicMatch) return null;
-  return formatMonaDownlinkLine(
+  const line = formatMonaDownlinkLine(
     REPORT_REDACTOR,
     {
       topic: topicMatch[1],
-      hasAction: fieldToken(collapsed, 'action') === '1',
-      serviceType: fieldToken(collapsed, 'serviceType'),
-      msgType: fieldToken(collapsed, 'msgType'),
-      topKeys: fieldToken(collapsed, 'topkeys') ?? '',
-      contentKeys: fieldToken(collapsed, 'contentkeys') ?? '',
+      hasAction: fieldToken(body, 'action') === '1',
+      serviceType: fieldToken(body, 'serviceType'),
+      msgType: fieldToken(body, 'msgType'),
+      topKeys: fieldToken(body, 'topkeys') ?? '',
+      contentKeys: fieldToken(body, 'contentkeys') ?? '',
     },
-    HEALTH_TRACE_LINE_MAX_CHARS,
+    HEALTH_TRACE_LINE_MAX_CHARS - repeatSuffix.length,
   );
+  return `${line}${repeatSuffix}`;
 }
 
 /**
