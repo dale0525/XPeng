@@ -148,6 +148,8 @@ test('bleV2Supported：6 款 true，其它 false', () => {
 
 test('isLegacyMonaUnsupported：仅 DM 为 true，其余车型/空值一律 false', () => {
   assert.equal(isLegacyMonaUnsupported('DM'), true);
+  assert.equal(isLegacyMonaUnsupported(' DM '), true);
+  assert.equal(isLegacyMonaUnsupported('D01'), false);
   for (const code of ['DP', 'D01A', 'P5', 'P7', 'G6', 'G9', 'X9', 'DF', 'DB', '']) {
     assert.equal(isLegacyMonaUnsupported(code), false, `${code} 不应命中老款 M03 止损提示`);
   }

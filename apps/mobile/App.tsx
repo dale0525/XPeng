@@ -160,7 +160,7 @@ const HEALTH_HINT_TEXT: Record<HealthHintState, string> = {
 
 /** 2024 款老款 MONA M03（DM）体检提示：避免老款车主被“已采集”四态文案误导反复提交报告。 */
 const LEGACY_MONA_HEALTH_HINT =
-  '2024 款 MONA M03 采用独立通信协议，当前暂不支持实时状态与云端控车，无需重复提交体检报告。';
+  '2024 款 MONA M03 暂不支持云端状态与车控，无需重复提交体检报告。';
 
 /** 空态保护（PM 硬要求）：无任何有效云端或蓝牙快照时绝不写剪贴板、不弹分享。 */
 const EMPTY_HEALTH_REPORT_NOTICE = '尚未采集到数据，请先回主车控页等待车辆状态刷新后再试';
@@ -750,7 +750,7 @@ function Shell() {
       return;
     }
     const code = codeOverride ?? capabilityVehicle?.vehicleTypeCode ?? current.vehicleTypeCode ?? '';
-    if (isLegacyMonaUnsupported(code)) {
+    if (isLegacyMonaUnsupported(toKeyTypeCode(code))) {
       setReportHint(LEGACY_MONA_HEALTH_HINT);
       return;
     }
