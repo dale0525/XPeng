@@ -217,6 +217,21 @@ export function bleV2Supported(typeCode: string): boolean {
   return bleTier(typeCode) !== 'unsupported';
 }
 
+/**
+ * 2024 款老款 MONA M03（配置键 `DM`）是否「暂不支持云端状态与车控」的展示层判据。
+ *
+ * 仅当 `typeCode === 'DM'`（trim 后）返回 true；`DP`（新款 M03 / carTypeCode `D01A`）、
+ * 主线车型、`undefined`/`''`/`null` 一律 false。真实能力裁决仍由 `bleTier`/`unsupportedReason`
+ * 统一给出（DM → `unsupported` / `legacy-hardware`），本函数只作为纯前端止损提示的接缝，
+ * 不改动任何协议/能力判定。
+ *
+ * 注意：真实 `vehicle.vehicleTypeCode` 可能是车端 `carTypeCode`（老款 M03 为 `D01`），
+ * 调用方应先经 `toKeyTypeCode` 归一后再传入（`D01 → DM`、`D01A → DP`）。
+ */
+export function isLegacyMonaUnsupported(typeCode: string | undefined | null): boolean {
+  return normalizeCode(typeCode) === 'DM';
+}
+
 /** 近场自动解闭锁开放车型（DF/DG）：与 isSupportPollingV1 同族群。安全门禁，白名单明文列出。 */
 export const PROXIMITY_TYPE_CODES: readonly string[] = ['DF', 'DG'];
 

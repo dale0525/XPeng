@@ -2,7 +2,7 @@ import type * as React from 'react';
 import { useEffect, useState } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { bleTrunkSupported, straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleTrunkSupported, straightSummonSupported, toKeyTypeCode, isLegacyMonaUnsupported } from '@xpeng/protocol/src/vehicle-capability';
 import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { effectiveQuickCommands, type CustomCommandId } from '../../core/quick-commands';
 import { usePalette, useScheme } from '../../core/theme';
@@ -146,6 +146,9 @@ export function ControlScreen(props: {
   const tailgateOpen = (d?.trunk_ajar_st ?? 0) > 0;
   // 能力判定用 judgeCode：调试接缝可覆盖车型代号；真实下发仍用上面的 vehicle。
   const judgeCode = capabilityTypeCodeOverride ?? vehicle.vehicleTypeCode;
+  // 2024 款老款 MONA M03（carTypeCode D01 → 配置键 DM）止损提示：与设置页能力判定同源，
+  // 先经 toKeyTypeCode 归一（D01→DM、D01A→DP），只用纯函数判定，不在此处硬编码车型码。
+  const legacyMonaUnsupported = isLegacyMonaUnsupported(toKeyTypeCode(judgeCode));
   // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
   const caps =
     capsProp ??
@@ -308,6 +311,21 @@ export function ControlScreen(props: {
   return (
     <View className="flex-1">
       <ScreenScroll bottomInset={bottomInset + feedbackCount * FEEDBACK_BAR_SLOT}>
+
+      {/* 2024 款老款 MONA M03 止损提示：温和非遮挡，只在 DM 命中时出现，切车即消失。 */}
+      {legacyMonaUnsupported ? (
+        <View
+          testID="legacy-mona-hint"
+          className="mt-1 rounded-box border border-outline-variant bg-surface-container-highest px-4 py-3"
+          accessibilityRole="text">
+          <Text className="text-[13px] font-body font-bold text-on-surface leading-snug">
+            暂不支持 2024 款 MONA M03 云端状态与车控
+          </Text>
+          <Text className="mt-1 text-[12px] font-body text-on-surface-variant leading-relaxed">
+            该年款采用独立通信协议，实时状态、云端控车与蓝牙钥匙暂不可用（新款 M03 不受影响）。
+          </Text>
+        </View>
+      ) : null}
 
       {/* 车图展台 */}
       <View className="w-full">

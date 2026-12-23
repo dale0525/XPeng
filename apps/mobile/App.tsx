@@ -83,7 +83,7 @@ import {
   setHealthSnapshotResetListener,
   type HealthHintState,
 } from './src/core/health-snapshot-store';
-import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported, experimentalRangingVisible, experimentalV3Visible, toKeyTypeCode } from '@xpeng/protocol/src/vehicle-capability';
+import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported, experimentalRangingVisible, experimentalV3Visible, toKeyTypeCode, isLegacyMonaUnsupported } from '@xpeng/protocol/src/vehicle-capability';
 import {
   switchVehicleLogLine,
   vehicleListLogLine,
@@ -157,6 +157,10 @@ const HEALTH_HINT_TEXT: Record<HealthHintState, string> = {
   unsupported: '已自动采集云端与蓝牙概况',
   none: '尚未采集到数据，进入车控页等待状态刷新后会自动采集',
 };
+
+/** 2024 款老款 MONA M03（DM）体检提示：避免老款车主被“已采集”四态文案误导反复提交报告。 */
+const LEGACY_MONA_HEALTH_HINT =
+  '2024 款 MONA M03 采用独立通信协议，当前暂不支持实时状态与云端控车，无需重复提交体检报告。';
 
 /** 空态保护（PM 硬要求）：无任何有效云端或蓝牙快照时绝不写剪贴板、不弹分享。 */
 const EMPTY_HEALTH_REPORT_NOTICE = '尚未采集到数据，请先回主车控页等待车辆状态刷新后再试';
@@ -746,6 +750,10 @@ function Shell() {
       return;
     }
     const code = codeOverride ?? capabilityVehicle?.vehicleTypeCode ?? current.vehicleTypeCode ?? '';
+    if (isLegacyMonaUnsupported(code)) {
+      setReportHint(LEGACY_MONA_HEALTH_HINT);
+      return;
+    }
     const state = await getHealthHintState(current.vin, code);
     setReportHint(HEALTH_HINT_TEXT[state]);
   }, [capabilityVehicle?.vehicleTypeCode]);
