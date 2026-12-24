@@ -2156,3 +2156,64 @@ test('v0.21.3：30 条高频 downlink 不挤掉 cloudcmd 与 monadownlink 优先
   assert.match(downs[downs.length - 1].line, /n=29$/);
   assert.ok(!JSON.stringify(snap).includes('25400867'), '快照 JSON 不得留下 Mona 主题里的 uid');
 });
+
+test('实时刷新：充电口开/关状态变化后无需清日志/重启，体检报告 chargePort 自动更新', async () => {
+  const storage = setup();
+  initHealthSnapshotCapture();
+  setActiveVehicle(VIN_A);
+  capDf();
+
+  // 关闭态：先推一帧（fast/slow=2，gun/conn=0），写入快照。
+  diagStatusSchema({
+    vin: VIN_A,
+    status: {
+      instant: {
+        seat: { driver_seat_heat: 1 },
+        charge: {
+          fast_charge_port_status: 2,
+          slow_charge_port_status: 2,
+          charge_gun_status: 0,
+          charge_connector_status: 0,
+        },
+      },
+    },
+  });
+  await flushHealthSnapshot();
+  const before = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.21.5',
+  });
+  assert.ok(before.includes('chargePort=fast:2,slow:2,gun:0,conn:0'), before);
+
+  // 开盖后收到新状态 → App 的 statusSchemaSignature 因充电口值变化而改变，再写一次
+  // statusschema（同一进程、同一桶，不重启、不清日志）。store 把新行覆盖进快照。
+  diagStatusSchema({
+    vin: VIN_A,
+    status: {
+      instant: {
+        seat: { driver_seat_heat: 1 },
+        charge: {
+          fast_charge_port_status: 0,
+          slow_charge_port_status: 1,
+          charge_gun_status: 1,
+          charge_connector_status: 1,
+        },
+      },
+    },
+  });
+  await flushHealthSnapshot();
+  const after = await buildHealthReport({
+    vin: VIN_A,
+    typeCode: 'DF',
+    modelName: 'P5',
+    appVersion: '0.21.5',
+  });
+  assert.ok(after.includes('chargePort=fast:0,slow:1,gun:1,conn:1'), after);
+  // 仍是同一桶（未清空、未换盐），且报告不含明文 VIN。
+  const salt = storage.map.get(StorageKey.healthSnapshotSalt)!;
+  assert.equal(bucketKeys(storage).length, 1, '实时刷新不应新建桶');
+  assert.ok(storage.map.has(healthSnapshotKey(shortHash(salt, VIN_A.toLowerCase()))));
+  assert.ok(!after.includes(VIN_A));
+});

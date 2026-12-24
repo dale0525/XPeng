@@ -185,10 +185,22 @@ function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
 const DEBUG_DOWNLOAD_TOTAL = Math.round(28.6 * 1024 * 1024);
 
 /**
- * 状态字段目录的轻量签名（路径 + 类型），用于「schema 变化才重写 statusschema 行」。
+ * 状态字段目录的轻量签名，用于「schema 变化才重写 statusschema 行」。
+ *
+ * 默认按「路径 + 类型」签名（值抖动不重写）。但充电口 4 个枚举（开/关）必须把**原始数值**
+ * 纳入签名：它们只在事件（插拔/合盖）时变化、低频，值一变签名就变、重写一次 statusschema，
+ * 体检报告的 `chargePort` 随之刷新——用户无需清日志/重启即可采到开/关两组对照，也不会因
+ * 普通状态抖动刷屏。
  *
  * 只在 W4 的订阅回调里做去重；真正落盘内容的字段白名单/脱敏在 `statusSchemaLogLine`。
  */
+const STATUS_SCHEMA_SIGNATURE_VALUE_PATHS = new Set([
+  'instant.charge.fast_charge_port_status',
+  'instant.charge.slow_charge_port_status',
+  'instant.charge.charge_gun_status',
+  'instant.charge.charge_connector_status',
+]);
+
 function statusSchemaSignature(status: unknown): string {
   const parts: string[] = [];
   const walk = (value: unknown, path: string): void => {
@@ -205,7 +217,13 @@ function statusSchemaSignature(status: unknown): string {
       for (const key of keys) walk((value as Record<string, unknown>)[key], path ? `${path}.${key}` : key);
       return;
     }
-    parts.push(`${path}=${value === null || value === undefined ? 'null' : typeof value}`);
+    const type = value === null || value === undefined ? 'null' : typeof value;
+    // 仅这 4 个充电口枚举把原始数值纳入签名（其余仍只按类型），值变化才触发重写。
+    const leaf =
+      STATUS_SCHEMA_SIGNATURE_VALUE_PATHS.has(path) && typeof value === 'number'
+        ? `v:${value}`
+        : type;
+    parts.push(`${path}=${leaf}`);
   };
   if (status !== null && typeof status === 'object' && !Array.isArray(status)) {
     for (const key of Object.keys(status as Record<string, unknown>).sort()) {

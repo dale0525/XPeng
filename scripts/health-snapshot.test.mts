@@ -220,6 +220,118 @@ test('compact statusschema：fields/domains/sig 摘要确定且不含原始值',
   assert.ok(!JSON.stringify(patch).includes('driver_seat_heat'));
 });
 
+test('compact statusschema：保留充电口 4 个原始整数枚举，且不影响 sig', () => {
+  const line =
+    'statusschema vin=3f9a1c02 fields=8 ::' +
+    'instant.charge.fast_charge_port_status=2 instant.charge.slow_charge_port_status=2 ' +
+    'instant.charge.charge_gun_status=0 instant.charge.charge_connector_status=1 ' +
+    'instant.seat.driver_seat_heat=1 instant.vin=string';
+  const patch = compactDiagLineForSnapshot(line, NOW);
+  const ss = patch?.cloud?.statusSchema;
+  assert.deepEqual(ss?.chargePort, { fast: 2, slow: 2, gun: 0, conn: 1 });
+  // sig 仍按 path=type 计算：4 个 charge 路径只贡献 `=number`，原始值不进 canonical。
+  const canonical = [
+    'instant.charge.charge_connector_status=number',
+    'instant.charge.charge_gun_status=number',
+    'instant.charge.fast_charge_port_status=number',
+    'instant.charge.slow_charge_port_status=number',
+    'instant.seat.driver_seat_heat=number',
+    'instant.vin=string',
+  ].join('\n');
+  assert.equal(ss?.sig, shortHash('schema', canonical));
+  // 只改 charge 值 → sig 不变，但 chargePort 反映最新值（实时刷新的数据基础）。
+  const line2 = line.replace('fast_charge_port_status=2', 'fast_charge_port_status=0');
+  const ss2 = compactDiagLineForSnapshot(line2, NOW)?.cloud?.statusSchema;
+  assert.equal(ss2?.sig, ss?.sig);
+  assert.equal(ss2?.chargePort?.fast, 0);
+});
+
+test('compact statusschema：充电口仅收非负安全整数，缺失/非整数/负数/越界一律记 -', () => {
+  const line =
+    'statusschema vin=3f9a1c02 fields=8 ::' +
+    'instant.charge.fast_charge_port_status=2.5 ' + // 非整数
+    'instant.charge.slow_charge_port_status=-1 ' + // 负整数
+    'instant.charge.charge_gun_status=99999999999999999999 ' + // 越界（非安全整数）
+    // conn 缺失
+    'instant.seat.driver_seat_heat=1 instant.vin=string instant.hvac.hvac_on=true';
+  const cp = compactDiagLineForSnapshot(line, NOW)?.cloud?.statusSchema?.chargePort;
+  // 4 个字段均无效/缺失：chargePort 为空对象，渲染时全部记 `-`。
+  assert.deepEqual(cp, {});
+
+  // 部分有效：只保留合法字段。
+  const partial = compactDiagLineForSnapshot(
+    'statusschema vin=3f9a1c02 fields=2 ::' +
+      'instant.charge.fast_charge_port_status=0 instant.vin=string',
+    NOW,
+  )?.cloud?.statusSchema?.chargePort;
+  assert.deepEqual(partial, { fast: 0 });
+
+  // 行内完全没有充电口字段：不带 chargePort 键（旧车/旧快照输出不变）。
+  const none = compactDiagLineForSnapshot(
+    'statusschema vin=3f9a1c02 fields=1 ::instant.vin=string',
+    NOW,
+  )?.cloud?.statusSchema;
+  assert.equal(none?.chargePort, undefined);
+});
+
+test('chargePort 归一化：旧快照无该字段不报错；新快照读回/序列化往返保留并校验', () => {
+  const base = {
+    v: 1,
+    bucket: '3f9a1c02',
+    updatedAt: NOW,
+    typeCode: 'DF',
+    ble: { trace: [] },
+    cloudTrace: [],
+  };
+  // 旧快照（无 chargePort）：解析不报错，字段为 undefined。
+  const oldSnap = parseHealthSnapshot(
+    JSON.stringify({
+      ...base,
+      cloud: { statusSchema: { fields: 312, domains: 'instant(8/188)', sig: '9c1e77a0', at: NOW } },
+    }),
+  );
+  assert.ok(oldSnap);
+  assert.equal(oldSnap?.cloud.statusSchema?.chargePort, undefined);
+
+  // 新快照：normalizeCloud 保留合法 chargePort。
+  const newSnap = parseHealthSnapshot(
+    JSON.stringify({
+      ...base,
+      cloud: {
+        statusSchema: {
+          fields: 312,
+          domains: 'instant(8/188)',
+          sig: '9c1e77a0',
+          at: NOW,
+          chargePort: { fast: 2, slow: 2, gun: 0, conn: 1 },
+        },
+      },
+    }),
+  );
+  assert.deepEqual(newSnap?.cloud.statusSchema?.chargePort, { fast: 2, slow: 2, gun: 0, conn: 1 });
+
+  // 脏字段（非整数/负数/字符串）逐个丢弃，只留合法项。
+  const dirty = parseHealthSnapshot(
+    JSON.stringify({
+      ...base,
+      cloud: {
+        statusSchema: {
+          fields: 1,
+          domains: 'instant(1/1)',
+          sig: 'aaaaaaaa',
+          at: NOW,
+          chargePort: { fast: 2.5, slow: -1, gun: 3, conn: 'x' },
+        },
+      },
+    }),
+  );
+  assert.deepEqual(dirty?.cloud.statusSchema?.chargePort, { gun: 3 });
+
+  // 序列化 → 解析往返仍保留。
+  const roundtrip = parseHealthSnapshot(serializeHealthSnapshot(newSnap!));
+  assert.deepEqual(roundtrip?.cloud.statusSchema?.chargePort, { fast: 2, slow: 2, gun: 0, conn: 1 });
+});
+
 test('compact remotecap / cloudcap / cap / 链路行 / 未知前缀', () => {
   const ok = compactDiagLineForSnapshot(
     'remotecap vin=3f9a1c02 result=ok count=2 keys=WHEEL_HEAT,AUTO_PARK',
@@ -603,6 +715,76 @@ test('renderHealthReport：含全部段落、cloudcap 与 19 个能力键，确�
   assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS, `报告长度 ${report.length}`);
   // 确定性：同输入两次输出完全一致。
   assert.equal(renderHealthReport(input), report);
+});
+
+test('renderStatusSchema：行尾追加脱敏 chargePort（缺失记 -），无 chargePort 时保持旧格式', () => {
+  const withPort = baseSnapshot({
+    cloud: {
+      statusSchema: {
+        fields: 312,
+        domains: 'instant(8/188)',
+        sig: '9c1e77a0',
+        at: NOW,
+        chargePort: { fast: 2, slow: 2, gun: 0, conn: 1 },
+      },
+    },
+  });
+  const report = renderHealthReport({
+    appVersion: '0.21.5',
+    appVersionCode: 1,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+    snapshot: withPort,
+  });
+  assert.ok(
+    report.includes(
+      'statusschema fields=312 domains=instant(8/188) sig=9c1e77a0 chargePort=fast:2,slow:2,gun:0,conn:1',
+    ),
+    report,
+  );
+
+  // 部分缺失：缺失字段渲染 `-`（只给 fast:0）。
+  const partial = baseSnapshot({
+    cloud: {
+      statusSchema: { fields: 1, domains: 'instant(1/1)', sig: 'aaaaaaaa', at: NOW, chargePort: { fast: 0 } },
+    },
+  });
+  const partialReport = renderHealthReport({
+    appVersion: '0.21.5',
+    appVersionCode: 1,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+    snapshot: partial,
+  });
+  assert.ok(partialReport.includes('chargePort=fast:0,slow:-,gun:-,conn:-'), partialReport);
+});
+
+test('renderHealthReport：带 chargePort 的满载报告仍 ≤4000，chargePort 不被 trace 裁剪丢掉', () => {
+  const trace = Array.from({ length: 220 }, (_, i) => ({
+    at: NOW - i * 1000,
+    line: `cloudcmd cap=hvacDefrost cmd=hvac.defrostFront.on st=3 ct=16 cv=1 mode=- zone=- src=cloud ref=${i.toString(16)}`,
+  }));
+  const snap = fullSnapshot();
+  snap.cloud.statusSchema = {
+    fields: 312,
+    domains: 'digital_vehicle(4/23),instant(8/188),interval(2/41)',
+    sig: '9c1e77a0',
+    at: NOW,
+    chargePort: { fast: 2, slow: 2, gun: 0, conn: 1 },
+  };
+  snap.cloudTrace = trace;
+  const report = renderHealthReport({
+    appVersion: '0.21.5',
+    appVersionCode: 1,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+    snapshot: snap,
+  });
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS, `报告长度 ${report.length}`);
+  assert.ok(report.includes('chargePort=fast:2,slow:2,gun:0,conn:1'), 'chargePort 被误裁');
 });
 
 test('renderHealthReport：unsupported 车型输出 cloudkey 摘要段（无原始值）', () => {

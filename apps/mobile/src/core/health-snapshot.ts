@@ -114,7 +114,18 @@ export interface HealthSnapshot {
   cloud: {
     cloudCap?: string; // 脱敏后的 `cloudcap …` 行（≤400）
     vehicleFunctions?: { type: string; total: number; on: string[]; at: number };
-    statusSchema?: { fields: number; domains: string; sig: string; at: number };
+    statusSchema?: {
+      fields: number;
+      domains: string;
+      sig: string;
+      at: number;
+      /**
+       * 充电口/插枪原始整数枚举（脱敏采集，仅 `/^-?\d+$/` 的非负安全整数）。
+       * 用于后续精准定位老款 P7(ED)/P5 的「开/关」映射；缺失字段为 undefined，
+       * 渲染时记 `-`。向后兼容：旧快照无此字段时为 undefined。
+       */
+      chargePort?: { fast?: number; slow?: number; gun?: number; conn?: number };
+    };
     remoteCapabilities?: {
       result: 'ok' | 'error';
       count?: number;
@@ -301,6 +312,47 @@ export function sanitizeStatusDropKeys(raw: string | null | undefined): string |
   return out.length > 0 ? out.join(',') : undefined;
 }
 
+/**
+ * 充电口/插枪原始整数枚举的字段映射：诊断行里的叶子路径 → chargePort 里的短键。
+ *
+ * 只取这 4 个「开/关」枚举，用于让车主一键复制带出对照；`instant.charge.` 前缀
+ * 本就在 `statusSchemaLogLine` 的值观测白名单里，因此行内已带原始整数 token。
+ */
+const CHARGE_PORT_FIELDS: ReadonlyArray<
+  readonly [path: string, key: 'fast' | 'slow' | 'gun' | 'conn']
+> = [
+  ['instant.charge.fast_charge_port_status', 'fast'],
+  ['instant.charge.slow_charge_port_status', 'slow'],
+  ['instant.charge.charge_gun_status', 'gun'],
+  ['instant.charge.charge_connector_status', 'conn'],
+];
+
+/**
+ * 解析单个充电口原始枚举 token：仅接受纯整数，且必须是非负安全整数，其余一律丢弃。
+ *
+ * 充电口状态语义上是 0/1/2… 的小枚举，负值与越界值没有意义（也挡住脏数据），
+ * 所以除 `/^-?\d+$/` 的纯整数形态外再要求 `>= 0` 与 `Number.isSafeInteger`。
+ */
+function parseChargePortValue(raw: string): number | undefined {
+  if (!/^-?\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) return undefined;
+  return n;
+}
+
+/** 读取已落盘 `statusSchema.chargePort`：逐个字段校验，全无效时返回 undefined。 */
+function normalizeChargePort(
+  value: unknown,
+): { fast?: number; slow?: number; gun?: number; conn?: number } | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: { fast?: number; slow?: number; gun?: number; conn?: number } = {};
+  for (const key of ['fast', 'slow', 'gun', 'conn'] as const) {
+    const raw = value[key];
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) out[key] = raw;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
   if (!isRecord(value)) return {};
   const out: HealthSnapshot['cloud'] = {};
@@ -323,12 +375,15 @@ function normalizeCloud(value: unknown): HealthSnapshot['cloud'] {
   }
   if (isRecord(value.statusSchema)) {
     const ss = value.statusSchema;
-    out.statusSchema = {
+    const entry: NonNullable<HealthSnapshot['cloud']['statusSchema']> = {
       fields: asFiniteNumber(ss.fields) ?? 0,
       domains: (asString(ss.domains) ?? '-').slice(0, 400),
       sig: (asString(ss.sig) ?? '-').slice(0, 32),
       at: asFiniteNumber(ss.at) ?? 0,
     };
+    const chargePort = normalizeChargePort(ss.chargePort);
+    if (chargePort) entry.chargePort = chargePort;
+    out.statusSchema = entry;
   }
   if (isRecord(value.remoteCapabilities)) {
     const rc = value.remoteCapabilities;
@@ -761,6 +816,10 @@ function compactStatusSchema(text: string, now: number): SnapshotPatch {
   const sep = text.indexOf(' ::');
   const tail = sep >= 0 ? text.slice(sep + 3).trim() : '';
   const entries = new Map<string, string>();
+  // 充电口 4 字段的原始 token：只在这一小撮白名单路径上保留原始整数，其余仍旧只存类型，
+  // 因此 `sig` / canonical 完全不变（charge 值变化不影响 sig）。
+  const chargeKeyByPath = new Map(CHARGE_PORT_FIELDS.map(([path, key]) => [path, key] as const));
+  const chargeRaw = new Map<'fast' | 'slow' | 'gun' | 'conn', string>();
   if (tail) {
     for (const token of tail.split(/\s+/)) {
       const eq = token.lastIndexOf('=');
@@ -768,6 +827,8 @@ function compactStatusSchema(text: string, now: number): SnapshotPatch {
       const path = token.slice(0, eq);
       if (!/^[A-Za-z0-9_.-]+$/.test(path)) continue;
       entries.set(path, statusValueType(token.slice(eq + 1)));
+      const chargeKey = chargeKeyByPath.get(path);
+      if (chargeKey) chargeRaw.set(chargeKey, token.slice(eq + 1));
     }
   }
   const paths = Array.from(entries.keys()).sort();
@@ -795,6 +856,11 @@ function compactStatusSchema(text: string, now: number): SnapshotPatch {
   const canonical = paths.map((path) => `${path}=${entries.get(path)}`).join('\n');
   const sig = shortHash('schema', canonical);
   const fields = fieldsMatch ? Number(fieldsMatch[1]) : entries.size;
+  const chargePort: { fast?: number; slow?: number; gun?: number; conn?: number } = {};
+  for (const [key, raw] of chargeRaw) {
+    const value = parseChargePortValue(raw);
+    if (value !== undefined) chargePort[key] = value;
+  }
   return {
     cloud: {
       statusSchema: {
@@ -802,6 +868,9 @@ function compactStatusSchema(text: string, now: number): SnapshotPatch {
         domains: domainsText.slice(0, 400),
         sig,
         at: now,
+        // 只要行里出现过任一充电口字段就带 chargePort（个别无效值渲染时记 `-`），
+        // 完全没有充电口字段则不带该键，保证旧车/旧快照输出不变。
+        ...(chargeRaw.size > 0 ? { chargePort } : {}),
       },
     },
   };
@@ -1352,7 +1421,14 @@ function renderVehicleFunctions(vf: NonNullable<HealthSnapshot['cloud']['vehicle
 }
 
 function renderStatusSchema(ss: NonNullable<HealthSnapshot['cloud']['statusSchema']>): string {
-  return `statusschema fields=${ss.fields} domains=${ss.domains || '-'} sig=${ss.sig || '-'}`;
+  let line = `statusschema fields=${ss.fields} domains=${ss.domains || '-'} sig=${ss.sig || '-'}`;
+  if (ss.chargePort) {
+    const fmt = (v: number | undefined): string =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? String(v) : '-';
+    const cp = ss.chargePort;
+    line += ` chargePort=fast:${fmt(cp.fast)},slow:${fmt(cp.slow)},gun:${fmt(cp.gun)},conn:${fmt(cp.conn)}`;
+  }
+  return line;
 }
 
 /**

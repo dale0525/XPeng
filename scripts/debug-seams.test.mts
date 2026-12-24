@@ -239,3 +239,26 @@ test('P3-7 / P3-9 / P3-10 / P2-4 App 壳修正', () => {
   // P2-4：StatusScreen 收到 capabilityTypeCodeOverride。
   assert.match(app, /<StatusScreen[\s\S]{0,120}?capabilityTypeCodeOverride=\{typeOverride\}/);
 });
+
+test('体检快照实时刷新：statusSchemaSignature 把充电口 4 个枚举的原始值纳入签名', () => {
+  const app = readFileSync(APP, 'utf8');
+  const setStart = app.indexOf('const STATUS_SCHEMA_SIGNATURE_VALUE_PATHS = new Set([');
+  assert.ok(setStart > 0, '缺少充电口值签名白名单 STATUS_SCHEMA_SIGNATURE_VALUE_PATHS');
+  const setEnd = app.indexOf(']);', setStart);
+  assert.ok(setEnd > setStart, '白名单 Set 未闭合');
+  const setBlock = app.slice(setStart, setEnd);
+  for (const path of [
+    'instant.charge.fast_charge_port_status',
+    'instant.charge.slow_charge_port_status',
+    'instant.charge.charge_gun_status',
+    'instant.charge.charge_connector_status',
+  ]) {
+    assert.ok(setBlock.includes(path), `签名白名单缺 ${path}`);
+  }
+  // 签名叶子只有这 4 个路径把原始数值（v:${value}）计入，其余仍按类型——值变化才重写、不刷屏。
+  assert.ok(
+    app.includes("STATUS_SCHEMA_SIGNATURE_VALUE_PATHS.has(path) && typeof value === 'number'"),
+    '签名未按充电口值分叉',
+  );
+  assert.ok(app.includes('`v:${value}`'), '签名未把充电口原始值纳入');
+});
