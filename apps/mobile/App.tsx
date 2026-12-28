@@ -114,6 +114,7 @@ import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
 import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
+import { AdbPushSheet } from './src/ui/screens/AdbPushSheet';
 import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
@@ -233,15 +234,34 @@ function statusSchemaSignature(status: unknown): string {
   return parts.join('|');
 }
 
+function AppContent() {
+  /** 全局「车机应用安装（ADB）」面板：设置入口 + 外部分享冷/热启动都开它。
+   *  稳定挂在 Shell 之外（登录态 loading/logged_out/logged_in 之上），登录态切换不卸载/重挂载；
+   *  分享消费/去重/ackShare 全部由这个稳定 Sheet 实例负责，它通过 onRequestOpen 请求打开。 */
+  const [adbPushVisible, setAdbPushVisible] = useState(false);
+  const insets = useSafeAreaInsets();
+  return (
+    <>
+      <Shell onOpenAdbPush={() => setAdbPushVisible(true)} />
+      <AdbPushSheet
+        visible={adbPushVisible}
+        onClose={() => setAdbPushVisible(false)}
+        onRequestOpen={() => setAdbPushVisible(true)}
+        bottomInset={insets.bottom}
+      />
+    </>
+  );
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
-      <Shell />
+      <AppContent />
     </SafeAreaProvider>
   );
 }
 
-function Shell() {
+function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const insets = useSafeAreaInsets();
   const [session, setSession] = useState<SessionState>({ kind: 'loading' });
   const [tab, setTab] = useState<TabKey>('control');
@@ -1941,6 +1961,7 @@ function Shell() {
         ) : (
           <SettingsScreen
             bottomInset={52 + insets.bottom + 12}
+            onOpenAdbPush={onOpenAdbPush}
             session={session.session}
             vehicle={vehicle}
             capabilityVehicle={capabilityVehicle ?? vehicle}

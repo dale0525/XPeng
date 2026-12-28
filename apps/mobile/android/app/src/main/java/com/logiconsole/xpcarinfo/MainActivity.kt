@@ -1,9 +1,12 @@
 package com.logiconsole.xpcarinfo
 
+import android.content.Intent
+import android.os.Bundle
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.logiconsole.xpcarinfo.bridge.AdbShareInbox
 
 class MainActivity : ReactActivity() {
 
@@ -19,4 +22,24 @@ class MainActivity : ReactActivity() {
    */
   override fun createReactActivityDelegate(): ReactActivityDelegate =
       DefaultReactActivityDelegate(this, mainComponentName, fabricEnabled)
+
+  /**
+   * 冷启动：用户从文件管理器/其它 App「分享」APK 打开本 App 时，先于 RN 运行时把 Intent
+   * 交给 `AdbShareInbox` 立即在后台拷贝（未登录态也要能直接推装）。已登录态由 App.tsx 的
+   * 全局 `<AdbPushSheet />` 消费同一份状态。
+   */
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    AdbShareInbox.handleIntent(this, intent)
+  }
+
+  /**
+   * 热启动（`singleTask`）：App 已在运行时再分享一个 APK，系统走 `onNewIntent`。先
+   * `setIntent` 让 `getIntent()` 反映最新 Intent，再交收件箱处理。
+   */
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    AdbShareInbox.handleIntent(this, intent)
+  }
 }

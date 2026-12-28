@@ -159,6 +159,8 @@ export function SettingsScreen(props: {
   watchGatewayAvailable: boolean;
   watchGatewayConnection: { running: boolean; connected: boolean; error: string | null };
   onWatchGatewayChange: (enabled: boolean) => void;
+  /** 打开「车机应用安装（ADB）」全流程界面（全车型可见）。 */
+  onOpenAdbPush: () => void;
 }): React.JSX.Element {
   const {
     bottomInset,
@@ -228,6 +230,7 @@ export function SettingsScreen(props: {
     watchGatewayAvailable,
     watchGatewayConnection,
     onWatchGatewayChange,
+    onOpenAdbPush,
   } = props;
   const palette = usePalette();
   // 版本行连续点击计数：3 秒内 5 次才切换调试接缝，避免误触（不改变该行显示内容）。
@@ -915,6 +918,26 @@ export function SettingsScreen(props: {
               />
             </View>
           )}
+        </Card>
+      </Section>
+
+      {/* 车机应用安装（ADB）：全车型可见，未登录态也可通过外部分享直达。 */}
+      <Section title="09 // 车机应用安装（ADB）">
+        <Card>
+          <Pressable
+            testID="settings-open-adb-push"
+            onPress={onOpenAdbPush}
+            accessibilityRole="button"
+            accessibilityLabel="车机应用安装（ADB）"
+            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">车机应用安装（ADB）</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                通过无线 ADB 把手机上的应用推送到车机并安装
+              </Text>
+            </View>
+            <Text className="text-[11px] font-label text-on-surface">去安装 &gt;</Text>
+          </Pressable>
         </Card>
       </Section>
 

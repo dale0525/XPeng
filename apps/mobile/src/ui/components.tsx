@@ -596,6 +596,7 @@ export function SheetShell({
   footer,
   height = '88%',
   avoidKeyboard,
+  largeCloseTarget = false,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -606,6 +607,8 @@ export function SheetShell({
   footer?: ReactNode;
   height?: ViewStyle['height'];
   avoidKeyboard?: boolean;
+  /** 需要满足 48dp 触控热区的页面开启；默认 false 保持其余弹窗 44dp 不变。 */
+  largeCloseTarget?: boolean;
 }) {
   const scheme = useScheme();
   const insets = useSafeAreaInsets();
@@ -632,6 +635,7 @@ export function SheetShell({
             onPress={onClose}
             accessibilityLabel="关闭"
             className="w-11 h-11 items-center justify-center bg-surface-container-low"
+            style={{ width: largeCloseTarget ? 48 : 44, height: largeCloseTarget ? 48 : 44 }}
             radius={0}>
             <Text className="text-[18px] font-icon text-on-surface">{Icon.close}</Text>
           </Keycap>
