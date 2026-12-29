@@ -804,9 +804,16 @@ function FeatureCell({
       style={{
         borderRightWidth: rightBorder ? 1 : 0,
         borderRightColor: palette['outline-variant'],
+        // 不可用态：与相邻格同底色（不填背景），仅画四边虚线圆角框 + 降对比文字。
+        // Android RN 的 borderStyle:'dashed' 只有在 borderWidth + borderRadius 同时存在时
+        // 才真正渲染虚线（否则退化为实线）；此处对齐快捷控制「电动尾门」虚线键帽的写法，
+        // 并用高对比 outline 色让虚线清晰可辨。
         borderWidth: inactive ? 1 : 0,
         borderStyle: inactive ? 'dashed' : undefined,
-        borderColor: inactive ? palette['tertiary-fixed-dim'] : undefined,
+        borderColor: inactive ? palette.outline : undefined,
+        borderRadius: inactive ? 8 : 0,
+        // 纵向内缩，让上下两条虚线不被区块的 border-t/border-b 盖住，四面虚线均可见。
+        marginVertical: inactive ? 4 : 0,
       }}>
       <Text className="text-[18px] font-icon" style={{ color: textColor }}>
         {Icon[icon]}
