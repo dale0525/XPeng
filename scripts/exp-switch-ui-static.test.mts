@@ -64,9 +64,9 @@ function dynamicClassNameExpressions(source: string): string[] {
 
 test('03.6 区块位于 03.5 与 04 之间，按两个纯函数各自独立显隐', () => {
   const src = read(SETTINGS);
-  const s035 = src.indexOf('本车蓝牙数字钥匙');
-  const s036 = src.indexOf('多车型适配实验室');
-  const s04 = src.indexOf('靠近自动解闭锁');
+  const s035 = src.indexOf('>本车蓝牙数字钥匙<');
+  const s036 = src.indexOf('>多车型适配实验室<');
+  const s04 = src.indexOf('>靠近自动解闭锁<');
   assert.ok(s035 > 0 && s036 > s035 && s04 > s036, '多车型适配实验室必须落在蓝牙数字钥匙之后、靠近自动解闭锁之前');
   assert.match(src, /experimentalRangingVisible\(typeCode\)/, '二代测距显隐未走纯函数');
   assert.match(src, /experimentalV3Visible\(typeCode\)/, '三代实验显隐未走纯函数');

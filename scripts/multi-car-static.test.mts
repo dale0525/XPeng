@@ -75,7 +75,7 @@ test('top bar entry only appears for multi-vehicle accounts', () => {
 
 test('settings page has a switch entry and the diagnostic log block', () => {
   const settings = read('src/ui/screens/Settings.tsx');
-  assert.match(settings, /车辆档案/);
+  assert.match(settings, />车辆档案</);
   assert.match(settings, /vehicles\.length > 1/);
   assert.match(settings, /去切换/);
   // 切车行只在左侧写「当前共 N 辆车」，右侧不再重复车数。

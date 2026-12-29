@@ -656,7 +656,7 @@ export function SheetShell({
           <Keycap
             onPress={onClose}
             accessibilityLabel="关闭"
-            className="w-11 h-11 items-center justify-center bg-surface-container-low"
+            className="w-11 h-11 items-center justify-center rounded-[6px] bg-surface-container-low"
             style={{ width: largeCloseTarget ? 48 : 44, height: largeCloseTarget ? 48 : 44 }}
             radius={6}>
             <Text className="text-[18px] font-icon text-on-surface">{Icon.close}</Text>
