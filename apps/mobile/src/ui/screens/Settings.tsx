@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
+import type { AiConfigSummary } from '@xpeng/protocol/src/ai-contracts';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { DIAGNOSTIC_PRIVACY_NOTE } from '@xpeng/protocol/src/diagnostic-log';
 import {
@@ -161,6 +162,10 @@ export function SettingsScreen(props: {
   onWatchGatewayChange: (enabled: boolean) => void;
   /** 打开「车机应用安装（ADB）」全流程界面（全车型可见）。 */
   onOpenAdbPush: () => void;
+  /** AI 车控助手模型配置摘要（Issue #37）：展示模型名与思考强度。 */
+  aiConfigSummary: AiConfigSummary;
+  /** 打开 AI 模型配置弹窗。 */
+  onOpenAiConfig: () => void;
 }): React.JSX.Element {
   const {
     bottomInset,
@@ -231,6 +236,8 @@ export function SettingsScreen(props: {
     watchGatewayConnection,
     onWatchGatewayChange,
     onOpenAdbPush,
+    aiConfigSummary,
+    onOpenAiConfig,
   } = props;
   const palette = usePalette();
   // 车辆档案 / 账号详情默认收起（低频字段不占首屏），可展开查看完整信息。
@@ -640,6 +647,29 @@ export function SettingsScreen(props: {
               </Text>
             </View>
             <Text className="text-[11px] font-label text-on-surface">去安装 &gt;</Text>
+          </Pressable>
+        </Card>
+
+        <Card>
+          <Pressable
+            testID="settings-open-ai-assistant"
+            onPress={onOpenAiConfig}
+            accessibilityRole="button"
+            accessibilityLabel="AI 车控助手模型配置"
+            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">AI 车控助手</Text>
+              <Text
+                numberOfLines={1}
+                className="text-[11px] font-label text-on-surface-variant mt-0.5 tabular-nums">
+                {aiConfigSummary.configured
+                  ? `${aiConfigSummary.model || '—'} · ${aiConfigSummary.reasoningEffort}`
+                  : '未配置 · 点击配置模型密钥'}
+              </Text>
+            </View>
+            <Text className="text-[11px] font-label text-on-surface">
+              {aiConfigSummary.configured ? '管理 >' : '去配置 >'}
+            </Text>
           </Pressable>
         </Card>
       </Group>

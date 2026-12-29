@@ -116,6 +116,11 @@ import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibration
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
 import { AdbPushSheet } from './src/ui/screens/AdbPushSheet';
 import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
+import { AssistantScreen } from './src/ui/screens/Assistant';
+import { AiConfigSheet } from './src/ui/AiConfigSheet';
+import { createAiController } from './src/core/ai';
+import { aiConfigStore } from './src/core/ai-config-store';
+import type { AiConfigSummary, AiControllerState } from '@xpeng/protocol/src/ai-contracts';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
@@ -173,6 +178,17 @@ const EMPTY_HEALTH_REPORT_NOTICE = '尚未采集到数据，请先回主车控�
  */
 const demo: typeof import('./src/core/demo/demo-bootstrap') | null =
   __DEV__ ? require('./src/core/demo/demo-bootstrap') : null;
+
+/**
+ * AI 车控助手控制器：模块级单例（与 `carLink`/`sessionStore` 同模式）。
+ *
+ * 不能用 `useMemo` + 独立 `dispose()`：React StrictMode / Offscreen 重挂载会先执行
+ * cleanup 触发 `dispose()`（清空监听器且不可逆），useMemo 却不重建，重挂载后便订阅到
+ * 已销毁实例。提升为单例后只做 subscribe/unsubscribe，永远不 dispose。
+ */
+const aiController = createAiController({
+  getConfigSummary: () => aiConfigStore.getConfigSummary(),
+});
 
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
 function deriveChangelogPhase(state: UpdateState): ChangelogPhase {
@@ -265,6 +281,15 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const insets = useSafeAreaInsets();
   const [session, setSession] = useState<SessionState>({ kind: 'loading' });
   const [tab, setTab] = useState<TabKey>('control');
+  // ── AI 车控助手（Issue #37）：快照订阅 / 配置摘要 / 配置 Sheet 可见性 ──
+  // `aiController` 为模块级单例（同 carLink/sessionStore），此处只订阅快照、不负责创建/销毁。
+  const [aiState, setAiState] = useState<AiControllerState>(() => aiController.getState());
+  const [aiConfigSummary, setAiConfigSummary] = useState<AiConfigSummary>(
+    () => aiController.getState().configSummary,
+  );
+  const [aiConfigSheetVisible, setAiConfigSheetVisible] = useState(false);
+  /** 当前是否有可用网络（AI 助手离线降级提示用，复用原生 onNetworkChange）。 */
+  const [networkAvailable, setNetworkAvailable] = useState(true);
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
   /**
    * 账号下全部车辆。多车切车入口、设置页「共 N 辆」与诊断日志的车辆数都读它。
@@ -495,6 +520,50 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   }, []);
 
   useEffect(() => subscribeWatchGatewayConnection(setWatchGatewayConnection), []);
+
+  // AI 控制器：只做订阅/退订（单例永不 dispose），避免 StrictMode 销毁竞态。
+  useEffect(() => aiController.subscribe(setAiState), []);
+  const refreshAiSeqRef = useRef(0);
+  const refreshAiConfig = useCallback(async (): Promise<void> => {
+    // 仅在原生模块可用时覆写摘要：无原生模块降级路径下，切 Tab 会读回 UNSET 覆盖刚保存的摘要。
+    if (!aiConfigStore.isAvailable()) return;
+    const seq = refreshAiSeqRef.current + 1;
+    refreshAiSeqRef.current = seq;
+    try {
+      const next = await aiConfigStore.getConfigSummary();
+      if (seq !== refreshAiSeqRef.current) return;
+      setAiConfigSummary(next);
+    } catch {
+      // 原生模块读取失败一律安全降级，不阻断界面。
+    }
+  }, []);
+  useEffect(() => {
+    void refreshAiConfig();
+  }, [refreshAiConfig]);
+  // 进入助手/设置页时补读一次配置摘要，保证保存/清除后摘要及时刷新。
+  useEffect(() => {
+    if (tab === 'assistant' || tab === 'settings') void refreshAiConfig();
+  }, [tab, refreshAiConfig]);
+  // 网络状态：以原生事件为准；初始探测仅在没有更晚的事件到达时生效，卸载后丢弃回包。
+  useEffect(() => {
+    let cancelled = false;
+    let eventReceived = false;
+    const unsub = onNetworkChange((e) => {
+      eventReceived = true;
+      setNetworkAvailable(e.available);
+    });
+    void aiConfigStore
+      .isNetworkAvailable()
+      .then((available) => {
+        if (cancelled || eventReceived) return;
+        setNetworkAvailable(available);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
 
   // 03.6 多车型适配实验室：切车或切换 debug 活跃 VIN 时按新 vin 读回两个开关桶值（默认关）。
   useEffect(() => {
@@ -831,6 +900,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       setVehicle(next);
       vehicleRef.current = next;
       vehicleOwnerUid.current = uid;
+      aiController.onVehicleChanged(next.vin);
       setVehiclePickerVisible(false);
       setStatus(demo.getStatus());
       setActiveVehicle(next.vin);
@@ -865,6 +935,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     setVehicle(next);
     vehicleRef.current = next;
     vehicleOwnerUid.current = uid;
+    // 切车即隔离 AI 会话：清空上一辆车的对话/步骤/挂起确认（同 VIN 早退分支已在上面 return）。
+    aiController.onVehicleChanged(next.vin);
     // 体检快照：切车即把后续诊断行（cap/cloudcap/状态刷新/车控）归到新车的哈希桶；
     // unsupported 车型异步补一次云端钥匙元数据概况（只读白名单、节流、静默不阻断）。
     setActiveVehicle(next.vin);
@@ -938,7 +1010,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
     // 旁路只读采集官方远程能力键（不碰 MQTT/不作门禁），成功/失败都只写一行体检日志。
     if (epoch === epochRef.current) void probeAndLogRemoteCapabilities(next.vin);
-  }, [persistSelectedVin, probeAndLogRemoteCapabilities]);
+  }, [persistSelectedVin, probeAndLogRemoteCapabilities, aiController]);
 
   const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
     if (demo?.isDemoActive()) return;
@@ -1019,6 +1091,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       setVehicle(null);
       setVehicles([]);
       setVehiclePickerVisible(false);
+      // 登出/登录失效：完整隔离 AI 会话（清空对话、挂起确认与步骤，等同 clear('logout') 语义）。
+      aiController.reset();
+      // 登出/失效同时关闭 AI 配置弹窗，避免重登/换号后弹窗仍浮在屏幕之上。
+      setAiConfigSheetVisible(false);
       // 登出：把内存里的远程启动窗口/模拟覆盖清掉（按车持久化保留，重登后由 hydrate 恢复）。
       hydratedVinRef.current = null;
       void remoteStartStore.hydrate(null).catch(() => {});
@@ -1048,6 +1124,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       vehicleOwnerUid.current = uid;
       // 单车 Demo 也要设活跃车：否则诊断观察者不建桶，体检快照/cloudcap 永远采不到。
       setActiveVehicle(selected?.vin ?? null);
+      // Demo 首次注入车辆：同步隔离 AI 会话（与真实切车同口径）。
+      aiController.onVehicleChanged(selected?.vin ?? null);
       setProfile(demo.getProfile());
       setStatus(demo.getStatus());
       setLink('online');
@@ -1062,6 +1140,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       vehiclesRef.current = [];
       setVehicle(null);
       setVehicles([]);
+      // 同进程直接切号：完整隔离 AI 会话（账号切换不得带到下一账号）。
+      aiController.reset();
     }
     let alive = true;
     (async () => {
@@ -1958,12 +2038,36 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             status={status}
             bottomInset={52 + insets.bottom + 12}
           />
-        ) : (
+        ) : tab === 'assistant' ? (
+          <AssistantScreen
+            bottomInset={52 + insets.bottom + 12}
+            bottomOverlayInset={52 + insets.bottom}
+            vehicle={vehicle}
+            summary={aiConfigSummary}
+            state={aiState}
+            caps={caps}
+            trunkSupported={trunkSupported}
+            networkAvailable={networkAvailable}
+            legacyUnsupported={isLegacyMonaUnsupported(capabilityVehicle?.vehicleTypeCode)}
+            onSend={(text) => {
+              void aiController.sendMessage(text);
+            }}
+            onStop={() => aiController.stop()}
+            onClear={() => aiController.clearConversation()}
+            onConfirm={(approve) => {
+              void aiController.confirmPending(approve);
+            }}
+            onOpenConfig={() => setAiConfigSheetVisible(true)}
+            onGoControl={() => setTab('control')}
+          />
+        ) : tab === 'settings' ? (
           <SettingsScreen
             bottomInset={52 + insets.bottom + 12}
             onOpenAdbPush={onOpenAdbPush}
             session={session.session}
             vehicle={vehicle}
+            aiConfigSummary={aiConfigSummary}
+            onOpenAiConfig={() => setAiConfigSheetVisible(true)}
             capabilityVehicle={capabilityVehicle ?? vehicle}
             profile={profile}
             linkState={link}
@@ -2037,7 +2141,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             onOpenChangelog={() => setChangelogVisible(true)}
             onDebugUpdateFixture={debugInjectUpdate}
           />
-        )}
+        ) : null}
       </View>
 
       <VehiclePickerSheet
@@ -2141,6 +2245,16 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         busyLabel="启动中…"
         cancelLabel="取消"
         onConfirm={confirmRemoteStart}
+      />
+      <AiConfigSheet
+        visible={aiConfigSheetVisible}
+        onClose={() => setAiConfigSheetVisible(false)}
+        summary={aiConfigSummary}
+        onSaved={(next) => setAiConfigSummary(next)}
+        onCleared={() => {
+          aiController.clearConversation();
+          void refreshAiConfig();
+        }}
       />
       <UpdateChangelogModal
         visible={changelogVisible}

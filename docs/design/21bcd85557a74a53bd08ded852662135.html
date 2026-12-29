@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>小鹏友 · AI 车控助手</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-variant": "#e5e2db",
+            "on-tertiary-fixed-variant": "#414b14",
+            "on-background": "#1c1c18",
+            "on-tertiary": "#ffffff",
+            "primary": "#000000",
+            "surface-bright": "#fcf9f2",
+            "error-container": "#ffdad6",
+            "on-tertiary-fixed": "#181e00",
+            "surface-container-low": "#f7f3ec",
+            "inverse-surface": "#31312c",
+            "secondary-fixed-dim": "#ffb59f",
+            "on-primary": "#ffffff",
+            "on-secondary-fixed-variant": "#862300",
+            "surface-container-high": "#ebe8e1",
+            "surface-dim": "#dddad3",
+            "tertiary-container": "#181e00",
+            "background": "#fcf9f2",
+            "on-primary-container": "#858383",
+            "secondary": "#ab2f00",
+            "tertiary": "#000000",
+            "inverse-primary": "#c8c6c5",
+            "surface": "#fcf9f2",
+            "surface-container-highest": "#e5e2db",
+            "tertiary-fixed-dim": "#c1cd88",
+            "primary-container": "#1c1b1b",
+            "on-secondary-container": "#fffbff",
+            "error": "#ba1a1a",
+            "surface-tint": "#5f5e5e",
+            "on-surface": "#1c1c18",
+            "secondary-fixed": "#ffdbd1",
+            "surface-container": "#f1eee6",
+            "on-error-container": "#93000a",
+            "secondary-container": "#d63d00",
+            "primary-fixed": "#e5e2e1",
+            "surface-container-lowest": "#ffffff",
+            "tertiary-fixed": "#dde9a2",
+            "on-primary-fixed-variant": "#474746",
+            "on-secondary": "#ffffff",
+            "on-secondary-fixed": "#3a0a00",
+            "outline-variant": "#c4c7c7",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-error": "#ffffff",
+            "outline": "#747878",
+            "on-surface-variant": "#444748",
+            "on-tertiary-container": "#7e894c",
+            "inverse-on-surface": "#f4f0e9",
+            "on-primary-fixed": "#1c1b1b"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-md": "1rem",
+            "space-lg": "1.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-lg-mobile": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "headline-lg": ["Space Grotesk"],
+            "body-sm": ["Inter"],
+            "headline-sm": ["Space Grotesk"],
+            "label-lg": ["JetBrains Mono"],
+            "title-lg": ["Inter"],
+            "body-lg": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "headline-md": ["Space Grotesk"]
+          },
+          "fontSize": {
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "title-md": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-lg-mobile": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "headline-lg": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["20px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "title-lg": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "headline-md": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-dim text-on-surface antialiased selection:bg-primary-container selection:text-on-primary">
+<!-- 390px Mobile Portrait Instrument Chassis -->
+<div class="max-w-[390px] mx-auto min-h-screen bg-surface-container-high flex flex-col border-x border-outline-variant relative">
+<!-- TopAppBar (Shared Component) -->
+<header class="sticky top-0 z-40 bg-surface flex justify-between items-center w-full px-4 h-14 shadow-none">
+<button class="flex items-center gap-2 text-on-surface active:translate-y-[2px] transition-all duration-100 min-h-[44px]" type="button">
+<span class="material-symbols-outlined text-[20px] text-primary" data-icon="directions_car">directions_car</span>
+<span class="font-title-md text-title-md font-bold tracking-tight text-on-surface">P5 · 粤B·D0001</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="keyboard_arrow_down">keyboard_arrow_down</span>
+</button>
+<div class="flex items-center gap-1">
+<button class="w-11 h-11 flex items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low text-on-surface hover:bg-surface-container active:translate-y-[2px] transition-all duration-100" title="清空对话" type="button">
+<span class="material-symbols-outlined text-[20px]" data-icon="delete_sweep">delete_sweep</span>
+</button>
+<button class="w-11 h-11 flex items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low text-on-surface hover:bg-surface-container active:translate-y-[2px] transition-all duration-100" title="未配置模型" type="button">
+<span class="material-symbols-outlined text-[20px]" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- ④ 异常/断网提示条 -->
+<!-- Main Conversation Stream -->
+<main class="flex-1 px-4 py-4 space-y-6 pb-40">
+<!-- 第一组对话 -->
+<section class="space-y-3">
+<!-- 用户消息 -->
+<div class="flex justify-end">
+<div class="max-w-[85%] bg-primary-container text-on-primary rounded-lg px-3.5 py-2.5 font-body-md text-body-md">
+            帮我查下车况，顺便开空调 24°C、方向盘加热和座椅通风
+          </div>
+</div>
+<!-- 助手内联 ① 多步执行进度卡 -->
+<div class="space-y-1.5">
+<div class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            ASSISTANT // 10:14
+          </div>
+<div class="bg-surface-container-low border border-outline-variant rounded-lg divide-y divide-outline-variant">
+<!-- Step 1 -->
+<div class="p-3 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-on-tertiary-fixed-variant shrink-0 mt-0.5" data-icon="check_circle">check_circle</span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="font-body-md text-body-md font-medium text-on-surface">已读取车况（已脱敏）</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">电量 68% · 412 km · 已锁止 · 窗全关</div>
+</div>
+</div>
+<!-- Step 2 -->
+<div class="p-3 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] shrink-0 mt-0.5 animate-spin text-[#AE3000]" data-icon="progress_activity">progress_activity</span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="font-body-md text-body-md font-medium text-on-surface">开启空调 24°C</div>
+<div class="font-label-md text-label-md tabular-nums text-[#AE3000] text-[12px]">已下发 · 等待车端确认（18s）</div>
+</div>
+</div>
+<!-- Step 3 -->
+<div class="p-3 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-on-tertiary-fixed-variant shrink-0 mt-0.5" data-icon="check_circle">check_circle</span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="font-body-md text-body-md font-medium text-on-surface">开启方向盘加热</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">车端已确认</div>
+</div>
+</div>
+<!-- Step 4 -->
+<div class="p-3 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-error shrink-0 mt-0.5" data-icon="cancel">cancel</span>
+<div class="flex-1 min-w-0 space-y-1.5">
+<div class="font-body-md text-body-md font-medium text-on-surface">开启座椅通风</div>
+<div class="inline-block bg-error-container text-on-error-container px-2 py-1 rounded-lg font-label-md text-label-md">
+                  执行失败：当前车型未配备前排座椅通风
+                </div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 第二组对话 -->
+<section class="space-y-3">
+<!-- 用户消息 -->
+<div class="flex justify-end">
+<div class="max-w-[85%] bg-primary-container text-on-primary rounded-lg px-3.5 py-2.5 font-body-md text-body-md">
+            再帮我解锁车门
+          </div>
+</div>
+<!-- 助手内联 ② 安全敏感操作确认卡 -->
+<div class="space-y-2">
+<div class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            ASSISTANT // 10:15
+          </div>
+<div class="border rounded-lg p-3.5 space-y-3 bg-[#FEF3C7] border-[#B45309]">
+<!-- Top status bar -->
+<div class="flex items-center justify-between gap-2 pb-2 border-b border-secondary/30">
+<div class="flex items-center gap-1.5 text-[#78350F]">
+<span class="material-symbols-outlined text-[16px]" data-icon="warning">warning</span>
+<span class="font-label-sm text-label-sm font-semibold">安全确认 // 敏感车控</span>
+</div>
+<span class="px-2 py-0.5 rounded-lg font-label-sm text-label-sm tabular-nums bg-[#B45309] text-[#FFFFFF]" id="countdown-badge">
+                54s 内有效
+              </span>
+</div>
+<!-- Title & Risk description -->
+<div class="space-y-1">
+<h3 class="font-title-md text-title-md text-on-secondary-fixed">需要确认：解锁车门</h3>
+<p class="font-body-sm text-body-sm text-[#78350F]">将解除全车中控锁，请确认车辆周边安全</p>
+</div>
+<!-- Embedded 1-line vehicle status bar -->
+<div class="bg-surface-container-low/80 border border-secondary/40 rounded-lg px-2.5 py-1.5 font-label-md text-label-md text-on-secondary-fixed tabular-nums">
+              当前：已锁止 · 车辆静止 · 窗全关
+            </div>
+<!-- Dual Action Buttons -->
+<div class="grid grid-cols-2 gap-2.5 pt-1">
+<button class="h-11 rounded-lg bg-surface-container-low border border-primary text-primary font-label-lg text-label-lg active:translate-y-[2px] transition-all duration-100" type="button">
+                取消
+              </button>
+<button class="h-11 rounded-lg bg-primary-container text-on-primary font-label-lg text-label-lg active:translate-y-[2px] transition-all duration-100" type="button">
+                确认执行
+              </button>
+</div>
+</div>
+<!-- 已回落状态示例条 -->
+<div class="bg-surface-dim border border-dashed border-outline-variant rounded-lg px-3 py-2 font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            历史确认：远程打开电动尾门 · 已过期（超时未操作，不可重复点击）
+          </div>
+</div>
+</section>
+<!-- 第三组对话 -->
+<section class="space-y-3">
+<!-- 用户消息 -->
+<div class="flex justify-end">
+<div class="max-w-[85%] bg-primary-container text-on-primary rounded-lg px-3.5 py-2.5 font-body-md text-body-md">
+            帮我直线召唤出来
+          </div>
+</div>
+<!-- 助手内联 ③ 严禁 AI 触碰动作提示卡 -->
+<div class="space-y-1.5">
+<div class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            ASSISTANT // 10:16
+          </div>
+<div class="bg-surface-container-low border border-dashed border-primary rounded-lg p-3.5 space-y-3">
+<div class="flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[20px] text-primary shrink-0 mt-0.5" data-icon="block">block</span>
+<p class="font-body-md text-body-md text-on-surface">
+                直线召唤涉及实体挪车安全，系统已禁止 AI 自动执行
+              </p>
+</div>
+<button class="w-full h-10 rounded-lg border border-primary bg-surface-container text-primary font-label-md text-label-md flex items-center justify-center active:translate-y-[2px] transition-all duration-100 min-h-[44px]" type="button">
+              前往车控页手动操作 →
+            </button>
+</div>
+</div>
+</section>
+<div class="pt-2 space-y-2.5"><div class="border-t border-dashed border-[#C4C0B8] pt-3 font-label-sm text-label-sm text-on-surface-variant tabular-nums">OFFLINE BANNER // 无网降级态示例</div><div class="bg-surface-dim border border-outline-variant rounded-lg px-4 py-2.5 flex items-center justify-between gap-2"><div class="flex items-center gap-2 min-w-0"><span class="material-symbols-outlined text-[18px] text-on-surface-variant shrink-0" data-icon="wifi_off">wifi_off</span><span class="font-body-sm text-body-sm text-on-surface truncate">当前无网络连接，AI 助手需要联网使用</span></div><button class="shrink-0 min-h-[44px] px-2.5 py-1.5 rounded-lg border border-primary bg-surface-container-low font-label-sm text-label-sm text-primary active:translate-y-[2px] transition-all duration-100" type="button">切回蓝牙车控</button></div></div></main>
+<!-- 底部固定纯文字输入栏 (位于底部导航栏上方) -->
+<div class="fixed bottom-16 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-40 bg-surface-container border-t border-outline-variant px-4 py-2.5 flex items-center gap-2.5">
+<div class="flex-1 h-11 bg-surface-dim border border-outline-variant rounded-lg px-3 flex items-center">
+<span class="font-body-md text-body-md text-on-surface-variant truncate">正在执行车端指令…</span>
+</div>
+<button class="h-11 px-4 rounded-lg bg-error text-on-error flex items-center justify-center gap-1.5 shrink-0 font-label-lg text-label-lg active:translate-y-[2px] transition-all duration-100" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="stop" data-weight="fill" style="font-variation-settings: 'FILL' 1;">stop</span>
+<span>停止</span>
+</button>
+</div>
+<!-- BottomNavBar (Shared Component) -->
+<nav class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-50 bg-surface-container grid grid-cols-4 items-center shadow-none rounded-none">
+<a class="flex flex-col items-center justify-center text-on-surface-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="tune">tune</span>
+<span class="font-label-sm text-label-sm mt-0.5">车控</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="monitoring">monitoring</span>
+<span class="font-label-sm text-label-sm mt-0.5">状态</span>
+</a>
+<a class="flex flex-col items-center justify-center bg-primary text-on-primary rounded-none py-2 px-3 active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="terminal">terminal</span>
+<span class="font-label-sm text-label-sm mt-0.5">助手</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[20px]" data-icon="settings">settings</span>
+<span class="font-label-sm text-label-sm mt-0.5">设置</span>
+</a>
+</nav>
+</div>
+<script>
+    (function () {
+      let seconds = 54;
+      const badge = document.getElementById('countdown-badge');
+      if (!badge) return;
+      const timer = setInterval(() => {
+        seconds -= 1;
+        if (seconds <= 0) {
+          clearInterval(timer);
+          badge.textContent = '已过期';
+          return;
+        }
+        badge.textContent = seconds + 's 内有效';
+      }, 1000);
+    })();
+  </script>
+</body></html>

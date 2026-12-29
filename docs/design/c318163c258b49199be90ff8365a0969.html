@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>AI 模型配置 - 小鹏友</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-fixed-dim": "#9ecaff",
+            "on-primary-fixed": "#3a0a00",
+            "inverse-primary": "#af3000",
+            "surface-container": "#20201e",
+            "on-tertiary-fixed": "#001d36",
+            "on-tertiary-container": "#002b4d",
+            "surface-variant": "#353532",
+            "tertiary-container": "#5694d5",
+            "on-surface": "#e5e2de",
+            "on-secondary-fixed": "#181e00",
+            "primary-fixed-dim": "#ffb59f",
+            "primary-fixed": "#ffdbd1",
+            "surface-dim": "#131311",
+            "on-error-container": "#ffdad6",
+            "surface-bright": "#3a3937",
+            "secondary-fixed-dim": "#c0ce7f",
+            "on-primary": "#5f1600",
+            "primary": "#ffb59f",
+            "on-tertiary": "#003258",
+            "on-secondary-container": "#aebc6f",
+            "outline-variant": "#5d4038",
+            "surface-tint": "#ffb59f",
+            "inverse-on-surface": "#31302e",
+            "outline": "#ad887e",
+            "on-secondary-fixed-variant": "#414c0a",
+            "tertiary-fixed": "#d1e4ff",
+            "secondary-container": "#414c0a",
+            "on-secondary": "#2b3400",
+            "on-error": "#690005",
+            "tertiary": "#9ecaff",
+            "on-primary-container": "#531200",
+            "error": "#ffb4ab",
+            "on-background": "#e5e2de",
+            "on-primary-fixed-variant": "#862300",
+            "error-container": "#93000a",
+            "on-surface-variant": "#e6bdb2",
+            "surface-container-low": "#1c1c1a",
+            "on-tertiary-fixed-variant": "#00497c",
+            "surface-container-highest": "#353532",
+            "inverse-surface": "#e5e2de",
+            "surface-container-lowest": "#0e0e0c",
+            "secondary": "#c0ce7f",
+            "primary-container": "#ff571f",
+            "surface-container-high": "#2a2a28",
+            "surface": "#131311",
+            "secondary-fixed": "#dcea98",
+            "background": "#131311"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-lg": "1.5rem",
+            "space-xl": "2rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-md": "1rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "title-md": ["Inter"],
+            "headline-md": ["Space Grotesk"],
+            "body-md": ["Inter"],
+            "headline-lg": ["Space Grotesk"],
+            "body-lg": ["Inter"],
+            "label-lg": ["JetBrains Mono"],
+            "display-lg": ["Space Grotesk"],
+            "display-lg-mobile": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "label-sm": ["JetBrains Mono"],
+            "headline-sm": ["Space Grotesk"],
+            "body-sm": ["Inter"]
+          },
+          "fontSize": {
+            "title-md": ["16px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "headline-md": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-lg": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "label-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "display-lg": ["40px", { "lineHeight": "48px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "label-sm": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "500" }],
+            "headline-sm": ["20px", { "lineHeight": "28px", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    body {
+      background-color: #131311;
+      color: #e5e2de;
+      -webkit-tap-highlight-color: transparent;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface min-h-screen flex justify-center">
+<div class="w-full max-w-[390px] min-h-screen bg-surface flex flex-col">
+<!-- TopAppBar -->
+<header class="sticky top-0 z-20 docked full-width top h-14 border-b border-outline-variant dark:border-outline-variant bg-surface dark:bg-surface flex justify-between items-center w-full px-margin">
+<button aria-label="返回" class="w-11 h-11 -ml-2 flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75" type="button">
+<span class="material-symbols-outlined text-[22px]" data-icon="arrow_back">arrow_back</span>
+</button>
+<h1 class="text-title-md font-title-md text-on-surface dark:text-on-surface font-semibold tracking-tight">AI 模型配置</h1>
+<div class="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-error-container border border-error">
+<span class="w-1.5 h-1.5 rounded-full bg-error shrink-0"></span>
+<span class="font-label-sm text-label-sm text-on-error-container">测试失败</span>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 px-margin py-space-lg flex flex-col gap-space-lg">
+<!-- Section 01: 服务商预设 -->
+<section class="flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<h2 class="font-label-md text-label-md text-on-surface-variant">01 // 服务商预设</h2>
+</div>
+<div class="grid grid-cols-3 gap-space-sm" id="preset-grid">
+<button class="preset-btn rounded-lg bg-on-surface text-surface font-body-md text-body-md font-semibold flex items-center justify-center active:translate-y-[2px] transition-transform duration-75 min-h-[44px]" data-model="deepseek-chat" data-preset="deepseek" data-url="https://api.deepseek.com/v1" type="button">
+            DeepSeek
+          </button>
+<button class="preset-btn rounded-lg bg-surface-container border border-outline-variant text-on-surface font-body-md text-body-md hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" data-model="qwen-plus" data-preset="qwen" data-url="https://dashscope.aliyuncs.com/compatible-mode/v1" type="button">
+            通义千问
+          </button>
+<button class="preset-btn rounded-lg bg-surface-container border border-outline-variant text-on-surface font-body-md text-body-md hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" data-model="doubao-pro-32k" data-preset="doubao" data-url="https://ark.cn-beijing.volces.com/api/v3" type="button">
+            豆包
+          </button>
+<button class="preset-btn rounded-lg bg-surface-container border border-outline-variant text-on-surface font-body-md text-body-md hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" data-model="glm-4-plus" data-preset="zhipu" data-url="https://open.bigmodel.cn/api/paas/v4" type="button">
+            智谱
+          </button>
+<button class="preset-btn rounded-lg bg-surface-container border border-outline-variant text-on-surface font-body-md text-body-md hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" data-model="gpt-4o-mini" data-preset="openai" data-url="https://api.openai.com/v1" type="button">
+            OpenAI
+          </button>
+<button class="preset-btn rounded-lg bg-surface-container border border-outline-variant text-on-surface font-body-md text-body-md hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" data-model="" data-preset="custom" data-url="" type="button">
+            自定义
+          </button>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">选择预设将自动填充接口地址与推荐模型名，随时可手动覆盖</p>
+</section>
+<!-- Section 02: 连接参数 -->
+<section class="flex flex-col gap-space-sm">
+<h2 class="font-label-md text-label-md text-on-surface-variant">02 // 连接参数</h2>
+<div class="bg-surface-container border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-md">
+<!-- Base URL -->
+<div class="flex flex-col gap-1.5">
+<label class="font-body-sm text-body-sm text-on-surface-variant" for="base-url-input">接口地址 (Base URL)</label>
+<div class="flex items-center bg-surface-container-low border border-outline-variant rounded-lg px-3 h-[42px] gap-2">
+<input class="w-full bg-transparent border-0 p-0 font-label-md text-label-md text-on-surface focus:ring-0 focus:outline-none truncate" id="base-url-input" readonly="" type="text" value="https://api.deepseek.com/v1"/>
+<button class="shrink-0 font-body-sm text-body-sm text-primary hover:text-on-surface active:translate-y-[1px] transition-transform duration-75 min-w-[44px] min-h-[44px] flex items-center justify-center" id="edit-url-btn" type="button">
+                修改
+              </button>
+</div>
+</div>
+<!-- Model ID -->
+<div class="flex flex-col gap-1.5">
+<label class="font-body-sm text-body-sm text-on-surface-variant" for="model-id-input">模型名称 (Model ID)</label>
+<div class="flex items-center bg-surface-container-low border border-outline rounded-lg px-3 h-[42px]">
+<input class="w-full bg-transparent border-0 p-0 font-label-md text-label-md text-on-surface focus:ring-0 focus:outline-none" id="model-id-input" type="text" value="deepseek-chat"/>
+</div>
+</div>
+<!-- API Key -->
+<div class="flex flex-col gap-1.5">
+<label class="font-body-sm text-body-sm text-on-surface-variant" for="api-key-input">API Key</label>
+<div class="flex items-center bg-surface-container-low border border-outline-variant rounded-lg px-3 h-[42px] gap-2">
+<input class="w-full bg-transparent border-0 p-0 font-label-md text-label-md text-on-surface focus:ring-0 focus:outline-none" id="api-key-input" readonly="" type="text" value="sk-••••••••••••••••••••8f2a"/>
+<button aria-label="切换密钥显示" class="shrink-0 text-on-surface-variant hover:text-on-surface flex items-center justify-center active:translate-y-[1px] transition-transform duration-75 w-11 h-11" id="toggle-key-btn" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="visibility" id="toggle-key-icon">visibility</span>
+</button>
+</div>
+<div class="flex items-center gap-1.5 mt-0.5">
+<span class="material-symbols-outlined text-[14px] text-on-surface-variant" data-icon="lock">lock</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">仅通过 Android Keystore 加密保存于本机</span>
+</div>
+</div>
+</div>
+<!-- Connection Test Failure Feedback Bar -->
+<div class="bg-error-container border border-error rounded-lg px-3 py-2.5 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-error shrink-0 mt-0.5" data-icon="cancel">cancel</span>
+<p class="font-body-sm text-body-sm text-on-error-container leading-relaxed">
+            鉴权失败 (HTTP 401)：请检查 API Key 是否完整或账户余额不足
+          </p>
+</div>
+<!-- Action Buttons -->
+<div class="flex flex-col gap-space-sm mt-1">
+<div class="grid grid-cols-2 gap-space-sm">
+<button class="h-[46px] rounded-lg bg-surface-container border border-outline text-on-surface font-body-md text-body-md font-medium hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center" type="button">
+              测试连接
+            </button>
+<button class="h-[46px] rounded-lg bg-on-surface text-surface font-body-md text-body-md font-semibold active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center" type="button">
+              保存配置
+            </button>
+</div>
+<button class="w-full rounded-lg border border-dashed border-error text-error font-body-md text-body-md hover:bg-error-container active:translate-y-[2px] transition-transform duration-75 flex items-center justify-center min-h-[44px]" type="button">
+            清除已保存配置
+          </button>
+</div>
+</section>
+<!-- Section 03: 安全与隐私说明 -->
+<section class="flex flex-col gap-space-sm pb-space-lg">
+<h2 class="font-label-md text-label-md text-on-surface-variant">03 // 安全与隐私说明</h2>
+<div class="bg-surface-container border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-sm">
+<div class="font-body-md text-body-md text-on-surface font-semibold">4 级控车安全边界</div>
+<div class="flex flex-col divide-y divide-outline-variant">
+<div class="py-2.5 flex items-start gap-3">
+<span class="font-label-sm text-label-sm text-secondary bg-secondary-container px-1.5 py-0.5 rounded-lg shrink-0 mt-0.5">L0 只读</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">查电量、续航、门窗锁态等脱敏车况，直接返回</p>
+</div>
+<div class="py-2.5 flex items-start gap-3">
+<span class="font-label-sm text-label-sm text-on-surface bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded-lg shrink-0 mt-0.5">L1 舒适</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">空调、方向盘/座椅加热、闪灯等舒适指令，可直接执行</p>
+</div>
+<div class="py-2.5 flex items-start gap-3">
+<span class="font-label-sm text-label-sm text-primary bg-surface-container-low border border-outline-variant px-1.5 py-0.5 rounded-lg shrink-0 mt-0.5">L2 敏感</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">解锁车门、电动尾门、降窗通风、远程启动、远程查看，必须人工确认</p>
+</div>
+<div class="py-2.5 flex items-start gap-3">
+<span class="font-label-sm text-label-sm text-error bg-error-container px-1.5 py-0.5 rounded-lg shrink-0 mt-0.5">L3 禁触</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">直线召唤等实体挪车与高危底盘动作，严禁 AI 触碰</p>
+</div>
+</div>
+<!-- Bottom Recessed Privacy Bar -->
+<div class="bg-surface-container-low rounded-lg px-3 py-2.5 mt-1">
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              永不发送给大模型：车架号 (VIN) · 车牌号 · 精确 GPS 坐标 · 登录凭据
+            </p>
+</div>
+</div>
+</section>
+</main>
+</div>
+<script>
+    const presetButtons = document.querySelectorAll('.preset-btn');
+    const baseUrlInput = document.getElementById('base-url-input');
+    const modelIdInput = document.getElementById('model-id-input');
+    const editUrlBtn = document.getElementById('edit-url-btn');
+    const apiKeyInput = document.getElementById('api-key-input');
+    const toggleKeyBtn = document.getElementById('toggle-key-btn');
+    const toggleKeyIcon = document.getElementById('toggle-key-icon');
+
+    const maskedKey = 'sk-••••••••••••••••••••8f2a';
+    const plainKey = 'sk-7a9c4e1b2d8f0a3c5e6b9d1a8f2a';
+    let isKeyVisible = false;
+
+    presetButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        presetButtons.forEach((item) => {
+          item.classList.remove('bg-on-surface', 'text-surface', 'font-semibold');
+          item.classList.add('bg-surface-container', 'border', 'border-outline-variant', 'text-on-surface');
+        });
+        btn.classList.remove('bg-surface-container', 'border', 'border-outline-variant', 'text-on-surface');
+        btn.classList.add('bg-on-surface', 'text-surface', 'font-semibold');
+
+        const url = btn.getAttribute('data-url');
+        const model = btn.getAttribute('data-model');
+        if (url !== null) baseUrlInput.value = url;
+        if (model !== null) modelIdInput.value = model;
+      });
+    });
+
+    editUrlBtn.addEventListener('click', () => {
+      baseUrlInput.removeAttribute('readonly');
+      baseUrlInput.focus();
+      editUrlBtn.textContent = '完成';
+    });
+
+    toggleKeyBtn.addEventListener('click', () => {
+      isKeyVisible = !isKeyVisible;
+      apiKeyInput.value = isKeyVisible ? plainKey : maskedKey;
+      toggleKeyIcon.textContent = isKeyVisible ? 'visibility_off' : 'visibility';
+    });
+  </script>
+</body></html>

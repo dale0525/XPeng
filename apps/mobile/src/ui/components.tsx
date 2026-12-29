@@ -33,7 +33,7 @@ import {
   type StatusView,
 } from './vehicle-summary';
 
-export type TabKey = 'control' | 'status' | 'settings';
+export type TabKey = 'control' | 'status' | 'assistant' | 'settings';
 
 /**
  * 物理键帽的按压/禁用透明度。
@@ -205,6 +205,7 @@ export function OfflineBanner({ onRetry }: { onRetry: () => void }) {
 const TABS: Array<{ key: TabKey; label: string; icon: IconName }> = [
   { key: 'control', label: '车控', icon: 'tune' },
   { key: 'status', label: '状态', icon: 'analytics' },
+  { key: 'assistant', label: '助手', icon: 'hub' },
   { key: 'settings', label: '设置', icon: 'settings' },
 ];
 

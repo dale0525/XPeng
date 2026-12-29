@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>小鹏友 · AI 车控助手</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-container": "#1c1b1b",
+            "on-error-container": "#93000a",
+            "inverse-surface": "#31312c",
+            "on-primary-fixed": "#1c1b1b",
+            "tertiary-container": "#181e00",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary": "#ffffff",
+            "tertiary": "#000000",
+            "tertiary-fixed-dim": "#c1cd88",
+            "surface": "#fcf9f2",
+            "on-secondary-fixed-variant": "#862300",
+            "tertiary-fixed": "#dde9a2",
+            "surface-container-highest": "#e5e2db",
+            "on-tertiary-fixed": "#181e00",
+            "on-secondary-container": "#fffbff",
+            "on-primary-container": "#858383",
+            "error-container": "#ffdad6",
+            "on-surface-variant": "#444748",
+            "on-error": "#ffffff",
+            "secondary-fixed": "#ffdbd1",
+            "surface-variant": "#e5e2db",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed": "#3a0a00",
+            "surface-container-high": "#ebe8e1",
+            "surface-container": "#f1eee6",
+            "outline-variant": "#c4c7c7",
+            "on-primary": "#ffffff",
+            "outline": "#747878",
+            "on-background": "#1c1c18",
+            "primary": "#000000",
+            "on-tertiary-container": "#7e894c",
+            "secondary-container": "#d63d00",
+            "error": "#ba1a1a",
+            "primary-fixed": "#e5e2e1",
+            "inverse-primary": "#c8c6c5",
+            "surface-container-low": "#f7f3ec",
+            "on-primary-fixed-variant": "#474746",
+            "surface-dim": "#dddad3",
+            "inverse-on-surface": "#f4f0e9",
+            "on-surface": "#1c1c18",
+            "background": "#fcf9f2",
+            "surface-tint": "#5f5e5e",
+            "secondary": "#ab2f00",
+            "on-tertiary-fixed-variant": "#414b14",
+            "secondary-fixed-dim": "#ffb59f",
+            "surface-bright": "#fcf9f2"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-lg": "1.5rem",
+            "space-md": "1rem",
+            "space-xl": "2rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-lg": ["Space Grotesk"],
+            "body-lg": ["Inter"],
+            "headline-md": ["Space Grotesk"],
+            "headline-sm": ["Space Grotesk"],
+            "title-lg": ["Inter"],
+            "title-md": ["Inter"],
+            "label-lg": ["JetBrains Mono"],
+            "label-sm": ["JetBrains Mono"],
+            "label-md": ["JetBrains Mono"],
+            "headline-lg-mobile": ["Space Grotesk"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-lg": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "headline-md": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["20px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "title-lg": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "title-md": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "headline-lg-mobile": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-highest text-on-surface antialiased selection:bg-primary selection:text-on-primary min-h-screen flex flex-col">
+<!-- TopAppBar -->
+<header class="sticky top-0 z-40 w-full bg-surface dark:bg-inverse-surface border-b border-outline-variant dark:border-outline shadow-none">
+<div class="flex justify-between items-center w-full px-4 h-14">
+<!-- Leading Vehicle Selector -->
+<button class="flex items-center gap-2 text-on-surface dark:text-inverse-on-surface hover:bg-surface-container px-2 py-1.5 rounded-lg active:translate-y-[2px] transition-all duration-100 min-h-[44px]" type="button">
+<span class="material-symbols-outlined text-[20px] text-primary dark:text-inverse-primary" data-icon="directions_car">directions_car</span>
+<span class="font-title-md text-title-md font-bold tracking-tight">P5 · 粤B·D0001</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="expand_more">expand_more</span>
+</button>
+<!-- Trailing Status & Model Tag -->
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-on-tertiary-fixed-variant text-on-tertiary-fixed-variant font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed-variant"></span>
+          在线
+        </span>
+<span class="inline-flex items-center px-2 py-1 rounded-lg border border-dashed border-on-surface-variant text-on-surface-variant font-label-sm text-label-sm">
+          未配置模型
+        </span>
+</div>
+</div>
+</header>
+<!-- Main Content Canvas -->
+<main class="flex-1 flex flex-col px-4 pb-20 max-w-md mx-auto w-full pt-12">
+<section class="bg-surface-container border border-outline-variant rounded-lg p-5 flex flex-col gap-5 shadow-none">
+<!-- Header Block -->
+<div class="flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant tracking-wider">AI TERMINAL // 未连接</span>
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+</div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface">接入大模型，用一句话控车</h1>
+<p class="font-body-md text-body-md text-on-surface-variant">
+          接入你自己的大模型密钥，用自然语言查车况、下达多步舒适车控指令。
+        </p>
+</div>
+<!-- Recessed Privacy Boundary Block -->
+<div class="bg-surface-dim border border-outline-variant rounded-lg p-4 flex flex-col gap-3">
+<div class="flex items-center gap-2 pb-2 border-b border-outline-variant">
+<span class="material-symbols-outlined text-[18px] text-on-surface" data-icon="shield">shield</span>
+<h2 class="font-label-lg text-label-lg text-on-surface font-semibold">本地隐私边界</h2>
+</div>
+<ul class="flex flex-col gap-2.5">
+<li class="flex items-start gap-2.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant mt-0.5 shrink-0">01</span>
+<span class="font-body-sm text-body-sm text-on-surface">车架号（VIN）与车牌号等车辆识别信息绝不发送给第三方大模型</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant mt-0.5 shrink-0">02</span>
+<span class="font-body-sm text-body-sm text-on-surface">精确 GPS 坐标与实时位置轨迹绝不发送给第三方大模型</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant mt-0.5 shrink-0">03</span>
+<span class="font-body-sm text-body-sm text-on-surface">账号登录凭据与本地会话令牌绝不发送给第三方大模型</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant mt-0.5 shrink-0">04</span>
+<span class="font-body-sm text-body-sm text-on-surface">所有敏感控车动作必须经过人工二次确认方可执行</span>
+</li>
+</ul>
+</div>
+<!-- Primary Action & Helper -->
+<div class="flex flex-col gap-3 pt-1">
+<button class="w-full h-12 bg-primary text-on-primary rounded-lg font-label-lg text-label-lg flex items-center justify-center gap-2 active:translate-y-[2px] transition-all duration-100" type="button">
+<span>配置大模型密钥</span>
+</button>
+<p class="font-body-sm text-body-sm text-on-surface-variant text-center">
+          支持 DeepSeek、通义千问、豆包、智谱、OpenAI 及兼容接口 · 密钥仅加密保存于本机
+        </p>
+</div>
+</section>
+</main>
+<!-- BottomNavBar -->
+<nav class="fixed bottom-0 left-0 w-full z-50 grid grid-cols-4 items-center h-16 bg-surface-container dark:bg-primary-container border-t border-outline-variant dark:border-outline shadow-none rounded-none">
+<a class="flex flex-col items-center justify-center h-full text-on-surface-variant dark:text-outline-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[22px]" data-icon="tune">tune</span>
+<span class="font-label-sm text-label-sm mt-1">车控</span>
+</a>
+<a class="flex flex-col items-center justify-center h-full text-on-surface-variant dark:text-outline-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[22px]" data-icon="monitoring">monitoring</span>
+<span class="font-label-sm text-label-sm mt-1">状态</span>
+</a>
+<a class="flex flex-col items-center justify-center h-full bg-primary dark:bg-inverse-primary text-on-primary dark:text-on-primary-fixed rounded-none py-2 px-3 active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[22px]" data-icon="terminal">terminal</span>
+<span class="font-label-sm text-label-sm mt-1">助手</span>
+</a>
+<a class="flex flex-col items-center justify-center h-full text-on-surface-variant dark:text-outline-variant py-2 px-3 hover:bg-surface-container-high hover:text-on-surface active:translate-y-[2px] transition-all duration-100" href="#">
+<span class="material-symbols-outlined text-[22px]" data-icon="settings">settings</span>
+<span class="font-label-sm text-label-sm mt-1">设置</span>
+</a>
+</nav>
+</body></html>
