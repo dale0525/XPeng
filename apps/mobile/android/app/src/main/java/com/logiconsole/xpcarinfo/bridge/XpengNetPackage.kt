@@ -15,6 +15,7 @@ class XpengNetPackage : ReactPackage {
             XpengWatchModule(ctx),
             XpengAdbPushModule(ctx),
             AiConfigModule(ctx),
+            AiStreamModule(ctx),
         )
 
     override fun createViewManagers(ctx: ReactApplicationContext): List<ViewManager<*, *>> =

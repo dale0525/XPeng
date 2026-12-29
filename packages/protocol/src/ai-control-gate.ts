@@ -172,6 +172,8 @@ export interface IssueConfirmationTicketInput {
   commandId: string;
   args?: Record<string, unknown>;
   now?: number;
+  /** 可选上限：派生票不得晚于父确认记录的可信过期时刻。 */
+  expiresAtCap?: number;
 }
 
 /**
@@ -186,6 +188,10 @@ export function issueConfirmationTicket(input: IssueConfirmationTicketInput): Co
   const argsHash = canonicalArgsHash(input.args ?? {});
   ticketSeq += 1;
   const ticketId = `tk_${fnv1a(`${uid}|${vin}|${commandId}|${argsHash}|${now}|${ticketSeq}`).toString(16).padStart(8, '0')}${ticketSeq.toString(16)}`;
+  const expiresAt =
+    typeof input.expiresAtCap === 'number' && Number.isFinite(input.expiresAtCap)
+      ? Math.min(now + CONFIRMATION_TICKET_TTL_MS, input.expiresAtCap)
+      : now + CONFIRMATION_TICKET_TTL_MS;
   const ticket: ConfirmationTicket = {
     ticketId,
     uid,
@@ -193,7 +199,7 @@ export function issueConfirmationTicket(input: IssueConfirmationTicketInput): Co
     commandId,
     argsHash,
     issuedAt: now,
-    expiresAt: now + CONFIRMATION_TICKET_TTL_MS,
+    expiresAt,
   };
   activeTickets.set(ticketId, { ...ticket, consumed: false });
   return ticket;
@@ -269,6 +275,85 @@ export function assertControlAllowed(
   record.consumed = true;
   activeTickets.delete(ticket.ticketId);
 }
+
+/**
+ * 消费校验的一次性授权并返回协议表内**可信记录**的 `expiresAt`。
+ *
+ * 与 `assertControlAllowed` 的校验/消费语义完全一致，但额外返回记录过期时刻；
+ * 调用方必须使用该值（而不是票面上的 `ticket.expiresAt`）作为派生票的硬上限。
+ */
+export function consumeControlAuth(
+  auth: ControlAuthContext | null | undefined,
+  commandId: string,
+  vin: string | null | undefined,
+  now: number = Date.now(),
+  context: { uid?: string | number; args?: Record<string, unknown> } = {},
+): { expiresAt: number } {
+  const origin: ControlOrigin = auth?.origin ?? 'human';
+  if (origin === 'human') return { expiresAt: now + CONFIRMATION_TICKET_TTL_MS };
+
+  const risk = classifyCommandRisk(commandId);
+  if (risk === 'forbidden') {
+    throw new ControlGateError('forbidden', `禁止动作：${commandId}（AI 永不执行）`);
+  }
+  if (risk === 'readonly' || risk === 'low') {
+    return { expiresAt: now + CONFIRMATION_TICKET_TTL_MS };
+  }
+
+  const agentAuth = auth as AgentControlAuth;
+  if (agentAuth.uid != null && context.uid != null && String(agentAuth.uid) !== String(context.uid)) {
+    throw new ControlGateError('confirmation_required', `发起者 UID 与目标账号不匹配：${commandId}`);
+  }
+  if (agentAuth.vin != null && vin != null && String(agentAuth.vin) !== String(vin)) {
+    throw new ControlGateError('confirmation_required', `发起者 VIN 与目标车辆不匹配：${commandId}`);
+  }
+  const ticket = agentAuth.ticket ?? null;
+  if (!ticket) {
+    throw new ControlGateError('confirmation_required', `敏感动作需要一次性确认：${commandId}`);
+  }
+  if (ticket.commandId !== commandId) {
+    throw new ControlGateError('confirmation_required', '确认凭证与动作不匹配');
+  }
+  if (context.uid != null && String(ticket.uid) !== String(context.uid)) {
+    throw new ControlGateError('confirmation_required', '确认凭证与账号不匹配');
+  }
+  if (vin != null && ticket.vin !== String(vin)) {
+    throw new ControlGateError('confirmation_required', '确认凭证与车辆不匹配');
+  }
+  const expectedHash = canonicalArgsHash(context.args ?? {});
+  if (ticket.argsHash !== expectedHash) {
+    throw new ControlGateError('confirmation_required', '确认凭证与参数不匹配');
+  }
+  const record = activeTickets.get(ticket.ticketId);
+  if (
+    !record ||
+    record.consumed ||
+    record.uid !== ticket.uid ||
+    record.vin !== ticket.vin ||
+    record.commandId !== ticket.commandId ||
+    record.argsHash !== ticket.argsHash
+  ) {
+    throw new ControlGateError('confirmation_required', '确认凭证不存在或已被使用');
+  }
+  if (now >= record.expiresAt) {
+    throw new ControlGateError('confirmation_expired', '确认凭证已过期（超过 60 秒）');
+  }
+  record.consumed = true;
+  activeTickets.delete(ticket.ticketId);
+  return { expiresAt: record.expiresAt };
+}
+
+/**
+ * 撤销一张尚未消费的确认票（幂等）。派生票在进入物理通道前失败时用于零残留清理；
+ * 已消费/不存在的票调用本函数同样安全返回 false。
+ */
+export function revokeConfirmationTicket(ticketId: string): boolean {
+  if (!ticketId) return false;
+  return activeTickets.delete(ticketId);
+}
+
+/** 向后兼容别名：与 `consumeControlAuth` 完全等价。 */
+export const consumeConfirmationTicket = consumeControlAuth;
 
 /** 签发一个短期 BLE 写帧一次性允许标记。 */
 export function issueBleWriteNonce(now: number = Date.now()): string {

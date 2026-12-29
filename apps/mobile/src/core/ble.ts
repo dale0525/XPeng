@@ -17,7 +17,7 @@ import { sessionStore } from './session';
 import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } from './ble-connect';
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
-import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
+import { ControlGateError, beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
 import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
@@ -153,6 +153,8 @@ export interface BleV2CommandOptions {
   commandId?: string;
   /** 命令参数（agent 时参与 canonicalArgsHash 绑定）。 */
   args?: Record<string, unknown>;
+  /** 回合级取消谓词：准备阶段每个 await 返回后、任何写帧发出前求值，true 则写前取消。 */
+  shouldAbort?: () => boolean;
 }
 
 /**
@@ -537,9 +539,14 @@ async function executeV2(options: BleV2CommandOptions) {
   const account = activeAccount();
   if (operationActive) throw new Error('BLE operation already running');
   validateV2Command(options.commandCode, options.messageId);
+  const checkShouldAbort = (): void => {
+    if (options.shouldAbort?.()) throw new Error('BLE operation cancelled before send');
+  };
+  // 进入操作级授权前已取消：绝不消费派生票，也绝不开始任何通道准备。
+  checkShouldAbort();
   // 操作级 BLE 授权：agent 在启动前一次性核验（forbidden 硬拒 / 敏感动作消费凭证）；
   // human 返回无状态直通句柄。失败在这里抛出，此时尚未建链/发帧。
-  const grant = beginBleOperation({
+  const rawGrant = beginBleOperation({
     channel: 'ble-v2',
     auth: options.auth,
     commandId: options.commandId,
@@ -547,11 +554,27 @@ async function executeV2(options: BleV2CommandOptions) {
     args: options.args,
     maxFrames: BLE_V2_MAX_FRAMES_PER_OPERATION,
   });
+  const controller = new AbortController();
+  // P0：建连/握手期间 stop() 也必须拦截后续帧。把回合取消前移到帧级授权出口，
+  // 首个后续帧进入 nextFrameAllowance 即撤权并中止操作，绝不触达原生 bridge 写帧。
+  const grant: BleOperationGrant =
+    rawGrant.isAgent && options.shouldAbort
+      ? {
+          ...rawGrant,
+          nextFrameAllowance(at?: number): string | null {
+            if (options.shouldAbort?.()) {
+              rawGrant.revoke();
+              controller.abort();
+              throw new ControlGateError('cancelled', 'BLE operation cancelled before send');
+            }
+            return rawGrant.nextFrameAllowance(at);
+          },
+        }
+      : rawGrant;
   operationError = undefined;
   operationStage = undefined;
   operationActive = true;
   transport.setGrant(grant);
-  const controller = new AbortController();
   operationAbort = controller;
   const generation = accountGeneration;
   const startedAt = Date.now();
@@ -560,11 +583,14 @@ async function executeV2(options: BleV2CommandOptions) {
   let writesBefore: number | undefined;
   try {
     material = await materials.take(account, options.vin);
+    // P0-2：材料返回后、任何握手/命令写帧前检查回合是否已取消；取消时 finally 会归还材料。
+    checkShouldAbort();
     if (generation !== accountGeneration) throw new Error('BLE V2 account changed during request');
     const appN = randomBytes(4);
     let verifyRandom: number;
     do { verifyRandom = readBe(randomBytes(4), 0, 4); } while (verifyRandom === 0xffffffff);
     writesBefore = transport.writesSent;
+    checkShouldAbort();
     const ack = await link.execute({
       mac: options.mac,
       keyMac: options.keyMac,
@@ -596,7 +622,7 @@ async function executeV2(options: BleV2CommandOptions) {
     throw error;
   } finally {
     transport.setGrant(undefined);
-    grant.finish();
+    rawGrant.finish();
     operationAbort = undefined;
     operationActive = false;
     // 体检快照：动作收尾（成功/失败都算）拉一次原生 BLE 明细环（gatt/auth/msgid）。
@@ -929,9 +955,12 @@ async function vehicleInBleRange(mac: string): Promise<boolean> {
  * 只对**临时建连**的场景做这个判断：常驻连接已连着时（`link.connected`）说明
  * 车就在旁边，没必要多扫一轮。
  */
-async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true, auth?: ControlAuthContext, commandId?: string) {
+async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true, auth?: ControlAuthContext, commandId?: string, args?: Record<string, unknown>, shouldAbort?: () => boolean) {
   if (rangingCollectorOnly) throw new Error('ranging-collector: no command');
   const startedAt = Date.now();
+  const checkShouldAbort = (): void => {
+    if (shouldAbort?.()) throw new Error('BLE operation cancelled before send');
+  };
   const context = contexts.get(activeAccount(), vin);
   if (!context) throw new Error('BLE V2 vehicle context is not prepared');
   // 门为 false（总开关关闭）：不允许走蓝牙。落一条 disabled 回退诊断后抛错，路由随之走云端。
@@ -943,14 +972,25 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
   // 前台点击车控时在这里补申请一次；后台/无界面（appForeground=false）不弹窗，保持静默回退。
   if (appForeground) {
     const granted = await bridge.permissionStatus().then((status) => status.granted).catch(() => false);
-    if (!granted) await bridge.requestPermissions().catch(() => {});
+    checkShouldAbort();
+    if (!granted) {
+      await bridge.requestPermissions().catch(() => {});
+      checkShouldAbort();
+    }
   }
   // 车根本不在广播：蓝牙这条路当前走不通，直接回退云端（终点落一条 outOfRange 诊断）。
-  if (!link.connected && !(await vehicleInBleRange(context.mac))) {
-    diagBleFallback({ reason: 'outOfRange', elapsedMs: Date.now() - startedAt });
-    throw new BleOutOfRangeError('车辆不在蓝牙范围内');
+  if (!link.connected) {
+    const inRange = await vehicleInBleRange(context.mac);
+    // P0-2：扫描返回后先认回合取消，再判 outOfRange；取消绝不能被当成可回退云端的范围错误。
+    checkShouldAbort();
+    if (!inRange) {
+      diagBleFallback({ reason: 'outOfRange', elapsedMs: Date.now() - startedAt });
+      throw new BleOutOfRangeError('车辆不在蓝牙范围内');
+    }
   }
-  const ack = await executeV2({ ...context, commandCode, expectCommandAck, auth, commandId });
+  // 进入 executeV2（beginBleOperation 会消费派生票）前最后一次写前取消检查。
+  checkShouldAbort();
+  const ack = await executeV2({ ...context, commandCode, expectCommandAck, auth, commandId, args, shouldAbort });
   // 车端回了非 200 且非 163（163 = 已动作但语义未定）：落一条 ack 回退诊断。
   if (ack.code !== 200 && ack.code !== 163) {
     diagBleFallback({ reason: 'ack', elapsedMs: Date.now() - startedAt });
