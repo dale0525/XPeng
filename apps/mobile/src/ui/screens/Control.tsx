@@ -802,18 +802,10 @@ function FeatureCell({
       onPress={onPress}
       className="flex-1 items-center justify-center gap-1 py-2.5 min-h-[44px]"
       style={{
-        borderRightWidth: rightBorder ? 1 : 0,
+        // 分隔竖线：仅「可用」且需要右分隔时画单边实线；不可用态完全不带任何单边边框，
+        // 否则 borderRightColor≠borderColor 会让 Android 的 DashPathEffect 整框失效退化为实线。
+        borderRightWidth: rightBorder && !inactive ? 1 : 0,
         borderRightColor: palette['outline-variant'],
-        // 不可用态：与相邻格同底色（不填背景），仅画四边虚线圆角框 + 降对比文字。
-        // Android RN 的 borderStyle:'dashed' 只有在 borderWidth + borderRadius 同时存在时
-        // 才真正渲染虚线（否则退化为实线）；此处对齐快捷控制「电动尾门」虚线键帽的写法，
-        // 并用高对比 outline 色让虚线清晰可辨。
-        borderWidth: inactive ? 1 : 0,
-        borderStyle: inactive ? 'dashed' : undefined,
-        borderColor: inactive ? palette.outline : undefined,
-        borderRadius: inactive ? 8 : 0,
-        // 纵向内缩，让上下两条虚线不被区块的 border-t/border-b 盖住，四面虚线均可见。
-        marginVertical: inactive ? 4 : 0,
       }}>
       <Text className="text-[18px] font-icon" style={{ color: textColor }}>
         {Icon[icon]}
@@ -828,6 +820,15 @@ function FeatureCell({
           numberOfLines={1}>
           {note}
         </Text>
+      ) : null}
+      {inactive ? (
+        // 虚线圆角框用独立绝对定位图层 + 静态 className 绘制（同 Keycap 已验证写法）：
+        // 四边同宽同色，Android 才能真实渲染虚线；inset 4px 与相邻分隔线留出呼吸感。
+        <View
+          pointerEvents="none"
+          className="absolute border border-dashed border-outline"
+          style={{ top: 4, right: 4, bottom: 4, left: 4, borderRadius: 8 }}
+        />
       ) : null}
     </Pressable>
   );
