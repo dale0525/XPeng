@@ -182,7 +182,7 @@ const demo: typeof import('./src/core/demo/demo-bootstrap') | null =
 /**
  * #36 AI 引擎运行时上下文（模块级 holder）。
  *
- * `createAiController` 是模块级单例，无法闭包组件 state；由 `AppContent` 在车辆/读数/
+ * `createAiController` 是模块级单例，无法闭包组件 state；由 `Shell` 在车辆/读数/
  * 账号/车主身份变化时同步到这份 holder，供引擎每次发消息与工具调用读取当前车况。
  */
 const aiRuntimeContext: {
@@ -191,6 +191,17 @@ const aiRuntimeContext: {
   uid: number | null;
   isOwner: boolean;
 } = { vehicle: null, status: null, uid: null, isOwner: false };
+
+/** 未配置空摘要（清除配置/无原生模块降级时用于同步复位 UI 摘要）。 */
+const EMPTY_AI_CONFIG_SUMMARY: AiConfigSummary = {
+  configured: false,
+  providerId: 'custom',
+  baseUrl: '',
+  model: '',
+  reasoningEffort: 'none',
+  hasApiKey: false,
+  maskedKey: '',
+};
 
 /**
  * AI 车控助手控制器：模块级单例（与 `carLink`/`sessionStore` 同模式）。
@@ -216,6 +227,7 @@ const aiController = createAiController({
     };
   },
   getVehicleStatus: () => aiRuntimeContext.status,
+  subscribeVehicleStatus: (listener) => carLink.subscribeStatus(listener),
 });
 
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
@@ -552,10 +564,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   // AI 控制器：只做订阅/退订（单例永不 dispose），避免 StrictMode 销毁竞态。
   useEffect(() => aiController.subscribe(setAiState), []);
   // #36 引擎运行时上下文同步：当前车 / 最新读数 / 登录账号 uid / 车主身份。
+  // 仅在会话 active 且当前车辆归属 uid 与登录 uid 一致时写入，避免切号当帧跨号混写
+  // 与非车主 isOwner 权限残留（注销/直切分支会同步复位本 holder）。
   useEffect(() => {
+    if (session.kind !== 'active' || vehicleOwnerUid.current !== session.session.uid) return;
     aiRuntimeContext.vehicle = vehicle;
     aiRuntimeContext.status = status;
-    aiRuntimeContext.uid = session.kind === 'active' ? session.session.uid : null;
+    aiRuntimeContext.uid = session.session.uid;
     aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
   }, [vehicle, status, session, profile]);
   const refreshAiSeqRef = useRef(0);
@@ -935,6 +950,12 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       setVehicle(next);
       vehicleRef.current = next;
       vehicleOwnerUid.current = uid;
+      // 同帧写入 AI 上下文（与 vehicleRef 同位）：避免 onVehicleChanged 后、React commit 前
+      // 引擎仍读到旧车/旧读数。
+      aiRuntimeContext.vehicle = next;
+      aiRuntimeContext.status = demo.getStatus();
+      aiRuntimeContext.uid = uid;
+      aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
       aiController.onVehicleChanged(next.vin);
       setVehiclePickerVisible(false);
       setStatus(demo.getStatus());
@@ -970,6 +991,11 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     setVehicle(next);
     vehicleRef.current = next;
     vehicleOwnerUid.current = uid;
+    // 同帧写入 AI 上下文（status 刚被清空为 null），避免 onVehicleChanged 后、commit 前读到旧车。
+    aiRuntimeContext.vehicle = next;
+    aiRuntimeContext.status = null;
+    aiRuntimeContext.uid = uid;
+    aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
     // 切车即隔离 AI 会话：清空上一辆车的对话/步骤/挂起确认（同 VIN 早退分支已在上面 return）。
     aiController.onVehicleChanged(next.vin);
     // 体检快照：切车即把后续诊断行（cap/cloudcap/状态刷新/车控）归到新车的哈希桶；
@@ -1045,7 +1071,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
     // 旁路只读采集官方远程能力键（不碰 MQTT/不作门禁），成功/失败都只写一行体检日志。
     if (epoch === epochRef.current) void probeAndLogRemoteCapabilities(next.vin);
-  }, [persistSelectedVin, probeAndLogRemoteCapabilities, aiController]);
+  }, [persistSelectedVin, probeAndLogRemoteCapabilities]);
 
   const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
     if (demo?.isDemoActive()) return;
@@ -1126,6 +1152,14 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       setVehicle(null);
       setVehicles([]);
       setVehiclePickerVisible(false);
+      // 登出/登录失效（含退出演示触发的 logout）：清空账号资料与遥测，并同步复位
+      // AI 运行时上下文，避免上一账号（含 Demo 车主）的 isOwner/status 残留到下一账号。
+      setProfile(null);
+      setStatus(null);
+      aiRuntimeContext.vehicle = null;
+      aiRuntimeContext.status = null;
+      aiRuntimeContext.uid = null;
+      aiRuntimeContext.isOwner = false;
       // 登出/登录失效：完整隔离 AI 会话（清空对话、挂起确认与步骤，等同 clear('logout') 语义）。
       aiController.reset();
       // 登出/失效同时关闭 AI 配置弹窗，避免重登/换号后弹窗仍浮在屏幕之上。
@@ -1154,15 +1188,22 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       vehiclesRef.current = list;
       setVehicles(list);
       const selected = selectVehicle(list, null) ?? list[0] ?? null;
+      // 单车 Demo 也要设活跃车：否则诊断观察者不建桶，体检快照/cloudcap 永远采不到。
+      setActiveVehicle(selected?.vin ?? null);
+      const demoProfile = demo.getProfile();
+      const demoStatus = demo.getStatus();
       setVehicle(selected);
       vehicleRef.current = selected;
       vehicleOwnerUid.current = uid;
-      // 单车 Demo 也要设活跃车：否则诊断观察者不建桶，体检快照/cloudcap 永远采不到。
-      setActiveVehicle(selected?.vin ?? null);
+      // 同帧写入 AI 上下文，确保首次 onVehicleChanged 时 vehicle/status/uid/isOwner 零滞后。
+      aiRuntimeContext.vehicle = selected ?? null;
+      aiRuntimeContext.status = demoStatus;
+      aiRuntimeContext.uid = uid;
+      aiRuntimeContext.isOwner = demoProfile.type === 1;
       // Demo 首次注入车辆：同步隔离 AI 会话（与真实切车同口径）。
       aiController.onVehicleChanged(selected?.vin ?? null);
-      setProfile(demo.getProfile());
-      setStatus(demo.getStatus());
+      setProfile(demoProfile);
+      setStatus(demoStatus);
       setLink('online');
       setLatency(42);
       void demo.writeDemoWidgetSnapshot();
@@ -1175,7 +1216,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       vehiclesRef.current = [];
       setVehicle(null);
       setVehicles([]);
-      // 同进程直接切号：完整隔离 AI 会话（账号切换不得带到下一账号）。
+      // 同进程直接切号：清空账号资料/遥测并同步复位 AI 上下文，再隔离 AI 会话。
+      setProfile(null);
+      setStatus(null);
+      aiRuntimeContext.vehicle = null;
+      aiRuntimeContext.status = null;
+      aiRuntimeContext.uid = null;
+      aiRuntimeContext.isOwner = false;
       aiController.reset();
     }
     let alive = true;
@@ -2288,6 +2335,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         onSaved={(next) => setAiConfigSummary(next)}
         onCleared={() => {
           aiController.clearConversation();
+          // 无原生模块降级模式下 refreshAiConfig 会早退，这里显式复位未配置空摘要。
+          setAiConfigSummary(EMPTY_AI_CONFIG_SUMMARY);
           void refreshAiConfig();
         }}
         onTestConnection={(draft) => testAiConnection(draft)}

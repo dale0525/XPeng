@@ -133,6 +133,32 @@ function stepStatusIcon(step: AiStepStatus, palette: Record<string, string>): Re
   );
 }
 
+/**
+ * 步骤结果轻量格式化：`#36` 将工具结果以 `JSON.stringify` 写入 `step.result`；
+ * 仅对 `{` 开头的字符串尝试 `JSON.parse`，优先提取可读 `message` / `reason` 字段，
+ * 都不存在时回退短文案（避免把原始 JSON 直接展给用户），非 JSON 则保留原文。
+ */
+function formatStepResult(raw: string | undefined | null, fallback: string): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) return fallback;
+  if (text.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        for (const key of ['message', 'reason'] as const) {
+          const value = record[key];
+          if (typeof value === 'string' && value.trim()) return value.trim();
+        }
+        return fallback;
+      }
+    } catch {
+      // 非合法 JSON：按原文本展示。
+    }
+  }
+  return text;
+}
+
 /** 多步执行进度卡：动作名作主标题、结果作副标题，含 7s 起车端慢回报读秒与红色中文拒因。 */
 function StepProgressCard({ steps, nowTick }: { steps: AiStepStatus[]; nowTick: number }): React.JSX.Element {
   const palette = usePalette();
@@ -162,12 +188,12 @@ function StepProgressCard({ steps, nowTick }: { steps: AiStepStatus[]; nowTick: 
                 </Text>
               ) : step.status === 'done' ? (
                 <Text className="text-[11px] font-label text-on-surface-variant">
-                  {step.result && step.result.trim() ? step.result : '车端已确认'}
+                  {formatStepResult(step.result, '车端已确认')}
                 </Text>
               ) : step.status === 'error' ? (
                 <View className="rounded border border-error bg-error-container px-2 py-1 mt-0.5">
                   <Text className="text-[11px] font-label" style={{ color: palette['on-error-container'] }}>
-                    {step.result && step.result.trim() ? step.result : '执行失败（服务端未返回原因）'}
+                    {formatStepResult(step.result, '执行失败（服务端未返回原因）')}
                   </Text>
                 </View>
               ) : (

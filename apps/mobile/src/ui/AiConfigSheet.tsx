@@ -138,12 +138,15 @@ export function AiConfigSheet({
   const [confirmClear, setConfirmClear] = useState(false);
 
   const requestSeqRef = useRef(0);
+  /** 同步互斥锁：防止同帧双击 / 跨按钮连点重入（state 异步更新前会穿透退栏）。 */
+  const busyRef = useRef(false);
   /** 用户是否已手动编辑过表单：编辑期间不被外部摘要刷新覆盖。 */
   const dirtyRef = useRef(false);
 
-  /** 作废在途测试请求的回包（关闭 / 卸载 / 发起新请求时）——#36 负责真实超时与取消。 */
+  /** 作废在途操作的回包并释放同步锁（关闭 / 卸载 / 发起新请求时）——#36 负责真实超时与取消。 */
   const invalidateInflight = useCallback((): void => {
     requestSeqRef.current += 1;
+    busyRef.current = false;
   }, []);
 
   // 打开时或外部摘要在未编辑状态下变化时回填（已配置回填除密钥外的字段；未配置回填默认预设）。
@@ -151,6 +154,9 @@ export function AiConfigSheet({
     if (!visible) {
       invalidateInflight();
       dirtyRef.current = false;
+      // 关窗即清掉尚未保存的明文 Key 与显隐状态，不留在组件内存里等下次重开。
+      setApiKeyInput('');
+      setShowKey(false);
       return;
     }
     if (dirtyRef.current) return;
@@ -209,6 +215,7 @@ export function AiConfigSheet({
     const parsed = parseHttpsBaseUrl(baseUrl);
     if (!parsed.ok) return parsed.error;
     if (!model.trim()) return '模型名称 (Model ID) 不能为空';
+    if (/[\u0000-\u001f\u007f]/.test(model)) return '模型名称 (Model ID) 不能包含控制字符';
     if (!effortSupported) {
       return `当前服务商预设不支持思考强度「${reasoningEffort}」，请改选受支持的档位`;
     }
@@ -226,14 +233,17 @@ export function AiConfigSheet({
   };
 
   const runTestConnection = async (): Promise<void> => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     const invalid = validateInputs();
     if (invalid) {
+      busyRef.current = false;
       setTest({ kind: 'failed', text: invalid });
       return;
     }
     const parsed = parseHttpsBaseUrl(baseUrl);
     if (!parsed.ok) {
+      busyRef.current = false;
       setTest({ kind: 'failed', text: parsed.error });
       return;
     }
@@ -253,7 +263,7 @@ export function AiConfigSheet({
         reasoningEffort,
         ...(key ? { apiKey: key } : {}),
       });
-      if (seq !== requestSeqRef.current || !visible) return;
+      if (seq !== requestSeqRef.current) return;
       if (result.ok) {
         setTest({
           kind: 'success',
@@ -263,27 +273,35 @@ export function AiConfigSheet({
         setTest({ kind: 'failed', text: TEST_ERROR_TEXT[result.errorCode ?? 'unknown'] });
       }
     } catch {
-      if (seq === requestSeqRef.current && visible) {
+      if (seq === requestSeqRef.current) {
         setTest({ kind: 'failed', text: TEST_ERROR_TEXT.unknown });
       }
     } finally {
-      if (seq === requestSeqRef.current) setTesting(false);
+      if (seq === requestSeqRef.current) {
+        setTesting(false);
+        busyRef.current = false;
+      }
     }
   };
 
   const saveConfig = async (): Promise<void> => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     const invalid = validateInputs();
     if (invalid) {
+      busyRef.current = false;
       setTest({ kind: 'failed', text: invalid });
       return;
     }
     const parsed = parseHttpsBaseUrl(baseUrl);
     if (!parsed.ok) {
+      busyRef.current = false;
       setTest({ kind: 'failed', text: parsed.error });
       return;
     }
     const key = apiKeyInput.trim();
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
     setSaving(true);
     try {
       if (aiConfigStore.isAvailable()) {
@@ -294,9 +312,11 @@ export function AiConfigSheet({
           reasoningEffort,
           apiKey: key ? key : undefined,
         });
+        if (seq !== requestSeqRef.current) return;
         onSaved(result);
       } else {
         // 无原生模块时用本地摘要回填，保证 UI 可联动演示（真正加密落盘在原生侧）。
+        if (seq !== requestSeqRef.current) return;
         onSaved({
           configured: true,
           providerId,
@@ -309,30 +329,41 @@ export function AiConfigSheet({
       }
       onClose();
     } catch {
-      setTest({ kind: 'failed', text: '保存失败，请稍后重试' });
+      if (seq === requestSeqRef.current) setTest({ kind: 'failed', text: '保存失败，请稍后重试' });
     } finally {
-      setSaving(false);
+      if (seq === requestSeqRef.current) {
+        setSaving(false);
+        busyRef.current = false;
+      }
     }
   };
 
   const clearConfig = async (): Promise<void> => {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     if (!confirmClear) {
       setConfirmClear(true);
+      busyRef.current = false;
       return;
     }
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
     setClearing(true);
     try {
       if (aiConfigStore.isAvailable()) await aiConfigStore.clearConfig();
+      if (seq !== requestSeqRef.current) return;
       onCleared();
       setConfirmClear(false);
       setTest({ kind: 'idle', text: '' });
       onClose();
     } catch {
       // 清除失败：保持弹窗开启并给出红色失败提示，绝不吞错关窗造成「已清除」假象。
-      setTest({ kind: 'failed', text: '清除失败，请稍后重试' });
+      if (seq === requestSeqRef.current) setTest({ kind: 'failed', text: '清除失败，请稍后重试' });
     } finally {
-      setClearing(false);
+      if (seq === requestSeqRef.current) {
+        setClearing(false);
+        busyRef.current = false;
+      }
     }
   };
 
@@ -582,14 +613,14 @@ export function AiConfigSheet({
                 onPress={() => {
                   void runTestConnection();
                 }}
-                disabled={busy || urlInvalid}
+                disabled={busy || urlInvalid || originChangedBlocked}
                 accessibilityRole="button"
                 accessibilityLabel="测试连接"
                 className="flex-1 h-11 rounded items-center justify-center border active:translate-y-[1px]"
                 style={{
                   backgroundColor: palette['surface-container-low'],
                   borderColor: palette['outline-variant'],
-                  opacity: busy || urlInvalid ? 0.45 : 1,
+                  opacity: busy || urlInvalid || originChangedBlocked ? 0.45 : 1,
                 }}>
                 <Text className="text-[13px] font-label text-on-surface">测试连接</Text>
               </Pressable>
@@ -598,13 +629,13 @@ export function AiConfigSheet({
                 onPress={() => {
                   void saveConfig();
                 }}
-                disabled={busy || urlInvalid}
+                disabled={busy || urlInvalid || originChangedBlocked}
                 accessibilityRole="button"
                 accessibilityLabel="保存配置"
                 className="flex-1 h-11 rounded items-center justify-center active:translate-y-[1px]"
                 style={{
                   backgroundColor: palette.primary,
-                  opacity: busy || urlInvalid ? 0.45 : 1,
+                  opacity: busy || urlInvalid || originChangedBlocked ? 0.45 : 1,
                 }}>
                 <Text className="text-[13px] font-label font-bold text-on-primary">
                   {saving ? '保存中…' : '保存配置'}

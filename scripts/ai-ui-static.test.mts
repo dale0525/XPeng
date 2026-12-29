@@ -270,10 +270,36 @@ test('AI 模型配置页三项边界收口（跨源护栏 / 全控制字符 / bu
   // API Key 全 ASCII 控制字符拦截。
   assert.ok(src.includes('[\\u0000-\\u001f\\u007f]'), '缺少全 ASCII 控制字符校验');
   assert.ok(!/\[\\r\\n\]/.test(src), '仍残留旧 CRLF 校验');
-  // 三按钮共享 busy 互斥禁用。
+  // 三按钮共享 busy 互斥禁用；测试/保存还须同时按跨源护栏禁用。
   assert.match(src, /const busy = testing \|\| saving \|\| clearing/, '未定义三态共享 busy');
-  assert.match(src, /disabled=\{busy \|\| urlInvalid\}/, '测试/保存未按 busy 禁用');
+  const crossDisabled = src.match(/disabled=\{busy \|\| urlInvalid \|\| originChangedBlocked\}/g) ?? [];
+  assert.equal(crossDisabled.length, 2, '测试/保存按钮须同时按 originChangedBlocked 禁用');
+  const crossOpacity = src.match(/opacity: busy \|\| urlInvalid \|\| originChangedBlocked \? 0\.45 : 1/g) ?? [];
+  assert.equal(crossOpacity.length, 2, '测试/保存按钮置灰透明度须含 originChangedBlocked');
   assert.match(src, /disabled=\{busy\}/, '清除未按 busy 禁用');
+});
+
+test('AI 模型配置页同步锁与关窗清理（R3-Int P1-4 / P2-3）', () => {
+  const src = read(AI_CONFIG);
+  assert.match(src, /const busyRef = useRef\(false\)/, '缺少同步互斥锁 busyRef');
+  const lockChecks = src.match(/if \(busyRef\.current\) return;/g) ?? [];
+  assert.ok(lockChecks.length >= 3, `三个入口未均先判 busyRef（实际 ${lockChecks.length}）`);
+  const lockSets = src.match(/busyRef\.current = true;/g) ?? [];
+  assert.ok(lockSets.length >= 3, `三个入口未均立即置锁（实际 ${lockSets.length}）`);
+  assert.match(src, /busyRef\.current = false;/, '关窗/卸载未释锁');
+  // 关窗清理未保存明文 Key 与显隐状态。
+  const hiddenIdx = src.indexOf('if (!visible) {');
+  assert.ok(hiddenIdx > 0, '缺少 !visible 分支');
+  const hiddenBlock = src.slice(hiddenIdx, hiddenIdx + 320);
+  assert.match(hiddenBlock, /setApiKeyInput\(''\)/, '关窗未清空未保存 apiKeyInput');
+  assert.match(hiddenBlock, /setShowKey\(false\)/, '关窗未重置 Key 显隐状态');
+  // 删去闭包内恒真的 visible 判断。
+  assert.ok(!/\|\| !visible/.test(src), 'runTestConnection 残留 !visible 闭包判断');
+  assert.ok(!/&& visible/.test(src), 'runTestConnection 残留 && visible 闭包判断');
+  // 控制字符校验同时覆盖 apiKeyInput 与 model。
+  const controlCharChecks = src.match(/\[\\u0000-\\u001f\\u007f\]/g) ?? [];
+  assert.ok(controlCharChecks.length >= 2, `控制字符校验应同时覆盖 apiKey 与 model（实际 ${controlCharChecks.length}）`);
+  assert.match(src, /模型名称 \(Model ID\) 不能包含控制字符/, '缺少 model 控制字符提示');
 });
 
 test('App 已为 #36 控制器接线车辆上下文与最新读数', () => {
@@ -281,11 +307,56 @@ test('App 已为 #36 控制器接线车辆上下文与最新读数', () => {
   assert.match(app, /const aiRuntimeContext/, '缺少模块级 AI 运行时上下文 holder');
   assert.match(app, /vehicleProvider: \(\) => \{/, '未注入 vehicleProvider');
   assert.match(app, /getVehicleStatus: \(\) => aiRuntimeContext\.status/, '未注入 getVehicleStatus');
-  assert.match(app, /aiRuntimeContext\.uid = session\.kind === 'active'/, '未同步登录账号 uid');
+  // P1-1：订阅 MQTT 遥测，慢回报才能提前转 confirmed。
+  assert.match(
+    app,
+    /subscribeVehicleStatus: \(listener\) => carLink\.subscribeStatus\(listener\)/,
+    '未注入 subscribeVehicleStatus',
+  );
+  // P1-2：仅在 active 且车辆归属 uid 与登录 uid 一致时写入 holder。
+  assert.match(
+    app,
+    /if \(session\.kind !== 'active' \|\| vehicleOwnerUid\.current !== session\.session\.uid\) return;/,
+    '同步 effect 缺少会话/归属 uid 守卫',
+  );
   assert.match(app, /aiRuntimeContext\.isOwner = profile !== null && profile\.type === 1/, '未同步车主身份');
+  // P1-2：登出/失效、直接切号、切车都应同步复位/更新 holder。
+  const logoutIdx = app.indexOf('// 登出/登录失效（含退出演示触发的 logout）');
+  assert.ok(logoutIdx > 0, '未找到登出隔离分支');
+  const logoutBlock = app.slice(logoutIdx, logoutIdx + 1200);
+  assert.match(logoutBlock, /setProfile\(null\)/, '登出/失效未清 profile');
+  assert.match(logoutBlock, /setStatus\(null\)/, '登出/失效未清 status');
+  assert.match(logoutBlock, /aiRuntimeContext\.vehicle = null/, '登出/失效未同步复位 aiRuntimeContext.vehicle');
+  assert.match(logoutBlock, /aiController\.reset\(\)/, '登出/失效未隔离 AI 会话');
+  const switchAccIdx = app.indexOf('// 同进程直接切号');
+  assert.ok(switchAccIdx > 0, '未找到直接切号分支');
+  const switchAccBlock = app.slice(switchAccIdx, switchAccIdx + 800);
+  assert.match(switchAccBlock, /setProfile\(null\)/, '直接切号未清 profile');
+  assert.match(switchAccBlock, /setStatus\(null\)/, '直接切号未清 status');
+  assert.match(switchAccBlock, /aiRuntimeContext\.isOwner = false/, '直接切号未同步复位 aiRuntimeContext.isOwner');
+  const nextCtxSets = app.match(/aiRuntimeContext\.vehicle = next;/g) ?? [];
+  assert.ok(nextCtxSets.length >= 2, '切车（Demo/真实）未在 onVehicleChanged 前同步 vehicle');
+  assert.match(
+    app,
+    /aiRuntimeContext\.vehicle = selected \?\? null;[\s\S]{0,400}aiController\.onVehicleChanged\(selected\?\.vin \?\? null\)/,
+    'Demo 初载未在 onVehicleChanged 前同步上下文',
+  );
+  // P2-2：清除配置时显式复位空摘要（兼容无原生模块降级路径）。
+  assert.match(app, /const EMPTY_AI_CONFIG_SUMMARY: AiConfigSummary/, '缺少未配置空摘要常量');
+  assert.match(app, /setAiConfigSummary\(EMPTY_AI_CONFIG_SUMMARY\)/, 'onCleared 未复位空摘要');
+  // P2-4：依赖数组不再残留模块级单例。
+  assert.ok(!/,\s*aiController\]\);/.test(app), 'switchToVehicle 依赖数组残留 aiController');
   // 模块级单例：不得再出现 useMemo 创建或 dispose 清理。
   assert.ok(!/aiController\.dispose\(\)/.test(app), '单例不得 dispose');
   assert.ok(!/useMemo\(\s*\(\) => createAiController/.test(app), '不得用 useMemo 重建控制器');
+});
+
+test('步骤结果轻量格式化，避免直接展示 JSON.stringify 原串（R3-Int P2-5）', () => {
+  const src = read(ASSISTANT);
+  assert.match(src, /function formatStepResult\(/, '缺少步骤结果格式化 helper');
+  assert.match(src, /text\.startsWith\('\{'\)/, '应仅对 { 开头字符串尝试 JSON.parse');
+  const usages = src.match(/formatStepResult\(step\.result, /g) ?? [];
+  assert.ok(usages.length >= 2, `done/error 副标题未均使用 formatStepResult（实际 ${usages.length}）`);
 });
 
 test('6 份定稿设计 HTML 已归档 docs/design/', () => {
