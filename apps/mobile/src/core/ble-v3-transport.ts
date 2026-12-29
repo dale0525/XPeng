@@ -201,15 +201,19 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
         if (currentAttempt === attempt) currentAttempt = undefined;
         throw error;
       }
-      // 迟到返回：期间已 disconnect 或被新尝试取代 → 不发布匹配/连接态，撤销 grant，
-      // 并主动清理那条迟到建成的原生连接（吞掉清理错误，避免 unhandled rejection）。
+      // 迟到返回：期间已 disconnect 或被新尝试取代 → 不发布匹配/连接态，撤销 grant。
       if (attempt.cancelled || currentAttempt !== attempt) {
         attempt.grant.revoke();
         if (currentAttempt === attempt) currentAttempt = undefined;
-        try {
-          await bridge.disconnect(mac);
-        } catch {
-          // 迟到清理失败不向上冒泡。
+        // 仅在没有针对同一 MAC 的更新 currentAttempt、且当前已发布连接不是本 MAC 时，
+        // 才清理这条迟到的原生连接；否则会误断刚成功的新连接（桥只按 MAC 断开，不区分尝试）。
+        const newerSameMac = currentAttempt !== undefined && currentAttempt.mac === attempt.mac;
+        if (!newerSameMac && currentMac !== attempt.mac) {
+          try {
+            await bridge.disconnect(attempt.mac);
+          } catch {
+            // 迟到清理失败不向上冒泡。
+          }
         }
         return;
       }

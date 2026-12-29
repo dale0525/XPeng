@@ -40,6 +40,7 @@ function harness() {
   let interrupt: ((message: string) => void) | null = null;
   let enterImpl: () => Promise<void> = async () => { active = true; };
   let exitImpl: () => Promise<void> = async () => { active = false; };
+  let enterCalls = 0;
   const coordinator = new SummonCoordinator({
     beginGrant: (auth?: ControlAuthContext) => {
       if (auth?.origin === 'agent') throw new ControlGateError('forbidden', 'summon forbidden for agent');
@@ -48,7 +49,7 @@ function harness() {
       return g as BleOperationGrant;
     },
     isSessionActive: () => active,
-    enterSession: () => enterImpl(),
+    enterSession: () => { enterCalls += 1; return enterImpl(); },
     exitSession: () => exitImpl(),
     setInterruptCallback: (cb) => { interrupt = cb; },
   });
@@ -60,6 +61,7 @@ function harness() {
     getInterrupt: () => interrupt,
     setEnter: (fn: () => Promise<void>) => { enterImpl = fn; },
     setExit: (fn: () => Promise<void>) => { exitImpl = fn; },
+    getEnterCalls: () => enterCalls,
   };
 }
 
@@ -130,4 +132,34 @@ test('② 退出异步等待期间发起新进入：旧退出收尾不得清空�
   assert.equal(grantB!.isActive(), true, '旧退出收尾不得清空新会话 grant');
   assert.equal(h.getInterrupt(), cbB, '新会话回调应为 cbB，不被旧退出清空');
   assert.equal(grantA!.isActive(), false, '旧会话 grant 已被其自身退出收尾关闭');
+});
+
+test('R4 退出抛错且会话已停用后清空残留：再次进入须真实执行 enterSession 并接管新 grant/回调', async () => {
+  const h = harness();
+  const cbA = (_m: string) => {};
+  await h.coordinator.enter(cbA);
+  const grantA = h.coordinator.currentGrant();
+  assert.ok(grantA && grantA.isActive());
+  assert.equal(h.getEnterCalls(), 1);
+
+  // 退出把真实会话置为停用后抛错（模拟退出异常）。
+  h.setExit(async () => { h.setActive(false); throw new Error('exit boom'); });
+  await assert.rejects(h.coordinator.exit(), /exit boom/, '退出异常应向调用方冒泡');
+
+  // 尽管退出抛错，会话已停用，残留 grant 必须被清理。
+  assert.equal(h.coordinator.currentGrant(), undefined, '退出异常且会话已停用后不得残留 grant');
+  assert.equal(grantA!.isActive(), false, '旧 grant 必须已关闭');
+  assert.equal(h.getInterrupt(), null, '旧回调必须已清空');
+
+  // 再次进入必须真实执行第 2 次 enterSession 并接管。
+  h.setEnter(async () => { h.setActive(true); });
+  const cbB = (_m: string) => {};
+  const second = await h.coordinator.enter(cbB);
+  assert.equal(second.ok, true);
+  assert.equal(h.getEnterCalls(), 2, '再次进入必须真实调用 enterSession，而非误判残留直接报成功');
+  assert.equal(h.getActive(), true);
+  const grantB = h.coordinator.currentGrant();
+  assert.ok(grantB && grantB !== grantA, '必须接管为新 grant');
+  assert.equal(grantB!.isActive(), true);
+  assert.equal(h.getInterrupt(), cbB, '必须接管为新回调');
 });

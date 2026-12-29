@@ -559,7 +559,7 @@ test('P1-3 ② connectV3 失败抛错：句柄收回，后续写帧干净拒绝'
   await assert.rejects(transport.write('01'), /v3_not_connected/);
 });
 
-test('P1-3 ③ 失败/取消后重新 connect：新会话正常建立并可写帧', async () => {
+test('P1-3 ③ connectV3 失败后重新 connect：新会话正常建立并可写帧', async () => {
   resetControlGate();
   let mode: 'reject' | 'ok' = 'reject';
   const { bridge, calls } = v3Bridge(async () => {
@@ -573,4 +573,120 @@ test('P1-3 ③ 失败/取消后重新 connect：新会话正常建立并可写�
   assert.equal(transport.matched, true);
   await transport.write('01');
   assert.equal(calls.write, 1, '重新连接后应能正常写帧');
+});
+
+// ── R4 P1：同/异 MAC 重连交错，旧尝试迟到不得误断新连接 ─────────────────────
+
+interface PendingConnect {
+  mac: string;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+/** 按 MAC 记录原生连接状态的假桥：可手动按 MAC 完成/失败建链，写入按 MAC 是否已连接判定。 */
+function v3MacBridge() {
+  const connected = new Set<string>();
+  const calls = { connect: [] as string[], write: [] as string[], disconnect: [] as string[] };
+  const pending: PendingConnect[] = [];
+  const bridge = {
+    connectV3: (opts: { mac: string }) => {
+      calls.connect.push(opts.mac);
+      return new Promise<unknown>((resolve, reject) => { pending.push({ mac: opts.mac, resolve, reject }); });
+    },
+    write: async (mac: string) => {
+      if (!connected.has(mac)) throw new Error(`write to disconnected ${mac}`);
+      calls.write.push(mac);
+    },
+    disconnect: async (mac: string) => {
+      connected.delete(mac);
+      calls.disconnect.push(mac);
+    },
+    dumpV3Topology: async () => ({ services: [] }),
+    onData: () => () => {},
+  } as never;
+  const settle = (mac: string, topology: { services: never[]; negotiatedMtu: number }) => {
+    const index = pending.findLastIndex((p) => p.mac === mac);
+    assert.ok(index >= 0, `没有待完成的 ${mac} 建链`);
+    const [entry] = pending.splice(index, 1);
+    connected.add(mac);
+    entry!.resolve({ matched: true, topology });
+  };
+  const fail = (mac: string, error: Error) => {
+    const index = pending.findLastIndex((p) => p.mac === mac);
+    assert.ok(index >= 0, `没有待完成的 ${mac} 建链`);
+    const [entry] = pending.splice(index, 1);
+    entry!.reject(error);
+  };
+  return { bridge, calls, connected, settle, fail };
+}
+
+const MAC_A = 'AA:BB:CC:DD:EE:0A';
+const MAC_B = 'AA:BB:CC:DD:EE:0B';
+const TOPO_HI = { services: [] as never[], negotiatedMtu: 185 };
+const TOPO_LO = { services: [] as never[], negotiatedMtu: 130 };
+
+test('R4-P1 ① 显式 disconnect 后旧尝试迟到 resolve：断开该 MAC，且不发布 matched', async () => {
+  resetControlGate();
+  const fake = v3MacBridge();
+  const transport = createV3NativeTransport(fake.bridge);
+  const connectP = transport.connect({ mac: MAC_A } as never);
+  await new Promise((r) => setTimeout(r, 0));
+  await transport.disconnect();
+  fake.settle(MAC_A, TOPO_HI); // 迟到建链成功
+  await connectP;
+
+  assert.equal(transport.matched, false, '取消后不得发布 matched');
+  assert.deepEqual(fake.calls.disconnect, [MAC_A], '必须清理迟到的原生连接');
+  assert.equal(fake.connected.has(MAC_A), false);
+  await assert.rejects(transport.write('01'), /v3_not_connected/);
+});
+
+test('R4-P1 ② 异 MAC 重叠：B(mac2) 先成功，A(mac1) 迟到仅断 mac1，mac2 仍可写', async () => {
+  resetControlGate();
+  const fake = v3MacBridge();
+  const transport = createV3NativeTransport(fake.bridge);
+  const aP = transport.connect({ mac: MAC_A } as never); // A 在途
+  await new Promise((r) => setTimeout(r, 0));
+
+  const bP = transport.connect({ mac: MAC_B } as never); // B 触发取消 A 后新建
+  await new Promise((r) => setTimeout(r, 0));
+  fake.settle(MAC_B, TOPO_HI); // B 先成功
+  await bP;
+  assert.equal(transport.matched, true);
+  assert.equal(transport.topology?.negotiatedMtu, 185);
+
+  fake.settle(MAC_A, TOPO_LO); // A 迟到 resolve
+  await aP;
+
+  assert.deepEqual(fake.calls.disconnect, [MAC_A], '只应断开迟到的 mac1');
+  assert.equal(fake.connected.has(MAC_B), true, 'mac2 必须保持连接');
+  assert.equal(transport.matched, true, '不应被迟到尝试覆盖为未匹配');
+  assert.equal(transport.topology?.negotiatedMtu, 185);
+  await transport.write('01'); // 必须写入成功（B 仍连接）
+  assert.deepEqual(fake.calls.write, [MAC_B]);
+});
+
+test('R4-P1 ③ 同 MAC 重叠：B 先成功(MTU185)，A 迟到(MTU130)不得断 mac，B 仍可写', async () => {
+  resetControlGate();
+  const fake = v3MacBridge();
+  const transport = createV3NativeTransport(fake.bridge);
+  const aP = transport.connect({ mac: MAC_A } as never); // A 在途（同 MAC）
+  await new Promise((r) => setTimeout(r, 0));
+
+  const bP = transport.connect({ mac: MAC_A } as never); // B 同 MAC
+  await new Promise((r) => setTimeout(r, 0));
+  fake.settle(MAC_A, TOPO_HI); // B 先成功
+  await bP;
+  assert.equal(transport.matched, true);
+  assert.equal(transport.topology?.negotiatedMtu, 185);
+
+  fake.settle(MAC_A, TOPO_LO); // A 迟到 resolve（MTU 不同）
+  await aP;
+
+  assert.deepEqual(fake.calls.disconnect, [], '同 MAC 有新尝试时不得断开该 MAC');
+  assert.equal(fake.connected.has(MAC_A), true, 'mac 必须保持连接');
+  assert.equal(transport.matched, true);
+  assert.equal(transport.topology?.negotiatedMtu, 185, 'B 的 MTU 185 不得被 A 的 130 覆盖');
+  await transport.write('01');
+  assert.deepEqual(fake.calls.write, [MAC_A]);
 });
