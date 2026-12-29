@@ -82,12 +82,16 @@ export function ClimateControlSheet({
 
   function commitTemp(next: number) {
     if (tempPending) return;
-    // 以取整后的当前温度为基准，保证本地显示与命令层 Math.round(base)+delta 一致。
-    const base = Math.round(target);
+    // target 非有限（如 NaN）时回退到 22，避免把 NaN 传给命令层。
+    const base = Number.isFinite(target) ? Math.round(target) : 22;
+    // 已是同一整数目标：无需下发。
+    if (Number.isFinite(target) && target === next) return;
     const delta = next - base;
-    if (delta === 0) return;
+    // 先按用户选择的整数档更新本地展示，避免卡在旧小数。
     setTemp(next);
-    void changeTemp(delta);
+    // 取整后同档则只更新展示，不发无意义的重复指令。
+    if (delta === 0) return;
+    void changeTemp(delta, base);
   }
 
   const tempBarResponder = useMemo(
@@ -176,13 +180,16 @@ export function ClimateControlSheet({
   // 弹窗重开或远端目标温度变化时清掉本地乐观值，避免卡在旧预设。
   useEffect(() => {
     setTemp(null);
+    // 拖动中被外部异常关闭时，残留的 preview 会覆盖 displayTemp，一并清理。
+    previewRef.current = null;
+    setPreview(null);
   }, [visible, remoteTemp]);
 
   const stateOf = (id: string) => runner.stateOf(id);
 
-  async function changeTemp(delta: number) {
+  async function changeTemp(delta: number, base: number = target) {
     if (tempPending) return;
-    const next = await runner.changeTemp(target, delta);
+    const next = await runner.changeTemp(base, delta);
     setTemp(next);
   }
 
