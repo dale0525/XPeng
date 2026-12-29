@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type * as React from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { PanResponder, Pressable, ScrollView, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { seatCommand, type SeatKind, type SeatZone } from '@xpeng/protocol/src/commands';
@@ -58,6 +58,61 @@ export function ClimateControlSheet({
   const wind = h?.hvac_wind_speed === undefined ? DASH : String(h.hvac_wind_speed);
   const auto = h?.hvac_auto === undefined ? DASH : h.hvac_auto === 1 ? 'AUTO' : '手动';
   const tempPending = runner.stateOf('hvac.temp') === 'pending';
+
+  // 刻度条拖动/点选：本地预览 + 松手时提交一次，避免连续手势下发多条指令。
+  const [preview, setPreview] = useState<number | null>(null);
+  const barWidthRef = useRef(0);
+  const startXRef = useRef(0);
+  const previewRef = useRef<number | null>(null);
+  const displayTemp = preview ?? target;
+
+  const tempFromX = (x: number): number | null => {
+    const w = barWidthRef.current;
+    if (w <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, x / w));
+    return Math.min(30, Math.max(16, Math.round(16 + ratio * 14)));
+  };
+
+  function commitTemp(next: number) {
+    if (tempPending) return;
+    if (next === target) return;
+    setTemp(next);
+    void changeTemp(next - target);
+  }
+
+  const tempBarResponder = useMemo(
+    () =>
+      PanResponder.create({
+        // 点击即调温；横向拖动才接管，纵向滑动交回外层 ScrollView，不阻塞弹窗滚动。
+        onStartShouldSetPanResponder: () => !tempPending,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          !tempPending && Math.abs(g.dx) > Math.abs(g.dy) && Math.abs(g.dx) > 4,
+        onPanResponderTerminationRequest: () => true,
+        onPanResponderGrant: (evt) => {
+          const x = evt.nativeEvent.locationX;
+          startXRef.current = x;
+          const t = tempFromX(x);
+          previewRef.current = t;
+          setPreview(t);
+        },
+        onPanResponderMove: (_evt, g) => {
+          const t = tempFromX(startXRef.current + g.dx);
+          previewRef.current = t;
+          setPreview(t);
+        },
+        onPanResponderRelease: () => {
+          const t = previewRef.current;
+          previewRef.current = null;
+          setPreview(null);
+          if (t !== null) commitTemp(t);
+        },
+        onPanResponderTerminate: () => {
+          previewRef.current = null;
+          setPreview(null);
+        },
+      }),
+    [target, tempPending],
+  );
 
   // 云端专属车控分区：仅在当前车型支持时渲染，内容全空则整块不出（主车控页不加长）。
   // 前后除霜共用 `instant.hvac.hvac_defrost` 一个状态位：渲染一律取 `pendingField` 的最新值
@@ -134,7 +189,8 @@ export function ClimateControlSheet({
       visible={visible}
       onClose={onClose}
       title="空调与温控"
-      height="86%"
+      maxHeight="86%"
+      autoHeight
       footer={
         <FeedbackBar
           kind={feedback.kind}
@@ -143,7 +199,7 @@ export function ClimateControlSheet({
         />
       }>
       <ScrollView
-        className="flex-1"
+        style={{ flexShrink: 1 }}
         contentContainerClassName="px-4 py-4 gap-4"
         showsVerticalScrollIndicator={false}>
         <View className="bg-inset border border-outline-variant rounded-lg px-3.5 py-3 flex-row items-center justify-between">
@@ -177,7 +233,7 @@ export function ClimateControlSheet({
               <Text
                 className="text-on-surface font-headline font-bold tabular-nums tracking-tight"
                 style={{ fontSize: 40, lineHeight: 44 }}>
-                {`${target}°C`}
+                {`${displayTemp}°C`}
               </Text>
             </View>
             <Pressable
@@ -190,10 +246,19 @@ export function ClimateControlSheet({
           </View>
 
           <View className="w-full gap-2 pt-1">
-            <View className="w-full flex-row items-end justify-between h-6 px-1 border-b border-outline-variant pb-1.5">
+            <View
+              className="w-full flex-row items-end justify-between h-6 px-1 border-b border-outline-variant pb-1.5"
+              onLayout={(event) => {
+                barWidthRef.current = event.nativeEvent.layout.width;
+              }}
+              accessible
+              accessibilityRole="adjustable"
+              accessibilityLabel={`目标温度 ${displayTemp} 摄氏度`}
+              accessibilityHint="左右拖动或点选刻度条调整温度"
+              {...tempBarResponder.panHandlers}>
               {Array.from({ length: 15 }).map((_, index) => {
                 const value = 16 + index;
-                const current = value === target;
+                const current = value === displayTemp;
                 return (
                   <View
                     key={value}
@@ -211,11 +276,11 @@ export function ClimateControlSheet({
               })}
             </View>
             <View className="w-full flex-row justify-between items-center">
-              <Text className="text-[10px] font-label text-on-surface-variant">16°C</Text>
-              <Text className="text-[10px] font-label text-on-surface-variant">
-                手动调温 16°C–30°C · 步进 1°C
+              <Text className="text-[11px] font-label text-on-surface-variant">16°C</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant">
+                点选或横拖调温 · 16°C–30°C · 步进 1°C
               </Text>
-              <Text className="text-[10px] font-label text-on-surface-variant">30°C</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant">30°C</Text>
             </View>
           </View>
         </View>

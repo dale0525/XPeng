@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  bolt · 闪灯
+  highlight · 闪灯
 
   24dp 视口、单色填充 @color/widget_ink（亮暗各一套值）；强调/警示键帽上的白色或
   深色前景由 WidgetKeycap 在运行时用 setColorFilter 覆盖，不另存多份图标。
+
+  改用「聚光灯 / 光束」字形（Material Symbols `highlight`），与主 App 车控页、车身
+  安全弹窗里「闪灯」用的同一字形，避免与充电闪电（bolt）混淆。
 
   路径取自应用内 Material Symbols 字体子集的字形轮廓（fontTools 导出，y 轴翻转），
   与主 App 的图标字形逐像素一致。
@@ -15,5 +18,5 @@
     android:viewportHeight="24">
     <path
         android:fillColor="@color/widget_ink"
-        android:pathData="M10.55 18.2 15.73 12H11.73L12.45 6.32L7.83 13H11.3ZM8 22 9 15H4L13 2H15L14 10H20L10 22ZM11.78 12.25Z" />
+        android:pathData="M5.65 8 3.5 5.9 4.9 4.45 7.05 6.6ZM11 5V2H13V5ZM18.4 8 16.95 6.6 19.1 4.5 20.5 5.9ZM9 22V17L6 14V9H18V14L15 17V22ZM11 20H13V16.175L16 13.175V11H8V13.175L11 16.175ZM12 15.5Z" />
 </vector>

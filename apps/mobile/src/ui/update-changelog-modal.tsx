@@ -442,7 +442,7 @@ export function UpdateChangelogModal({
                 onPress={onClose}
                 accessibilityRole="button"
                 accessibilityLabel="关闭"
-                className="w-11 h-11 items-center justify-center rounded-lg">
+                className="w-11 h-11 items-center justify-center rounded-[6px]">
                 <Text className="text-[22px] font-icon text-on-surface-variant">{Icon.close}</Text>
               </Pressable>
             </View>

@@ -75,12 +75,12 @@ test('top bar entry only appears for multi-vehicle accounts', () => {
 
 test('settings page has a switch entry and the diagnostic log block', () => {
   const settings = read('src/ui/screens/Settings.tsx');
-  assert.match(settings, /02 \/\/ 车辆档案/);
+  assert.match(settings, /车辆档案/);
   assert.match(settings, /vehicles\.length > 1/);
   assert.match(settings, /去切换/);
   // 切车行只在左侧写「当前共 N 辆车」，右侧不再重复车数。
   assert.ok(!settings.includes('切换车辆（共'), '右侧仍然重复了车数');
-  assert.match(settings, /03 \/\/ 诊断与日志/);
+  assert.match(settings, /诊断与车型体检/);
   assert.match(settings, /分享诊断日志/);
   assert.match(settings, /保存到下载目录/);
   assert.match(settings, /清空日志/);

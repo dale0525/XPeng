@@ -174,7 +174,7 @@ function StatusChip({
         </Text>
       )}
       <Text
-        className="text-[10px] font-label"
+        className="text-[11px] font-label"
         style={{ color: chip.textColor }}
         numberOfLines={1}
         maxFontSizeMultiplier={1.15}>
@@ -232,16 +232,25 @@ export function BottomNav({
               accessibilityRole="tab"
               accessibilityState={{ selected: on }}
               accessibilityLabel={tab.label}
-              className="flex-1 items-center justify-center active:translate-y-[1px]"
-              style={{ backgroundColor: on ? palette['inverse-surface'] : 'transparent' }}>
+              className="flex-1 items-center justify-center active:translate-y-[1px]">
+              {on ? (
+                <View
+                  pointerEvents="none"
+                  className="absolute top-0 left-0 right-0 h-[2px]"
+                  style={{ backgroundColor: palette.accent }}
+                />
+              ) : null}
               <Text
                 className="text-[20px] font-icon"
-                style={{ color: on ? palette['inverse-on-surface'] : palette['on-surface-variant'] }}>
+                style={{ color: on ? palette['on-surface'] : palette['on-surface-variant'] }}>
                 {Icon[tab.icon]}
               </Text>
               <Text
-                className="text-[10px] font-label mt-0.5"
-                style={{ color: on ? palette['inverse-on-surface'] : palette['on-surface-variant'] }}>
+                className="text-[11px] font-label mt-0.5"
+                style={{
+                  color: on ? palette['on-surface'] : palette['on-surface-variant'],
+                  fontWeight: on ? '700' : '400',
+                }}>
                 {tab.label}
               </Text>
             </Pressable>
@@ -255,7 +264,7 @@ export function BottomNav({
 export function SectionLabel({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
     <View className="flex-row items-center justify-between mb-2">
-      <Text className="text-[10px] font-label text-on-surface-variant tracking-widest">{children}</Text>
+      <Text className="text-[11px] font-label text-on-surface-variant tracking-widest">{children}</Text>
       {right}
     </View>
   );
@@ -374,7 +383,7 @@ export function Keycap({
         <View
           pointerEvents="none"
           className="absolute inset-0 border border-[#45433D] border-b-[3px] border-b-[#0A0A08]"
-          style={overlayStyle}
+          style={{ ...overlayStyle, borderTopColor: '#5C5950' }}
         />
       ) : (
         <View
@@ -490,7 +499,7 @@ export function SeatLevelCapsule({
       })}
       {pending ? (
         <Text
-          className="text-[10px] font-label ml-1"
+          className="text-[11px] font-label ml-1"
           style={{ color: palette['accent-ink'] }}
           numberOfLines={1}
           maxFontSizeMultiplier={1.15}>
@@ -580,8 +589,15 @@ export function FeedbackBar({
   return (
     <View
       testID={testID ?? 'feedback-bar'}
-      className="w-full flex-row items-start gap-2 border-t border-hairline py-2.5">
-      {content}
+      className="w-full flex-row items-center justify-center gap-2 border-t border-hairline px-3 py-2.5">
+      <View className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
+      <Text
+        className="text-[11px] font-label text-center"
+        style={{ color: palette['on-surface-variant'], flexShrink: 1 }}
+        numberOfLines={maxLines}
+        ellipsizeMode="tail">
+        {text}
+      </Text>
     </View>
   );
 }
@@ -590,11 +606,13 @@ export function SheetShell({
   visible,
   onClose,
   title,
-  titleAccent,
+  titleAccent = true,
   right,
   children,
   footer,
   height = '88%',
+  maxHeight,
+  autoHeight = false,
   avoidKeyboard,
   largeCloseTarget = false,
 }: {
@@ -606,6 +624,10 @@ export function SheetShell({
   children: ReactNode;
   footer?: ReactNode;
   height?: ViewStyle['height'];
+  /** 内容自适应时的最大高度上限（例如 `86%`）；与 `height` 一起交给面板。 */
+  maxHeight?: ViewStyle['maxHeight'];
+  /** 高度按内容自适应（仅受 maxHeight 约束）：内容超出时可滚动，不足时不留空白。 */
+  autoHeight?: boolean;
   avoidKeyboard?: boolean;
   /** 需要满足 48dp 触控热区的页面开启；默认 false 保持其余弹窗 44dp 不变。 */
   largeCloseTarget?: boolean;
@@ -616,7 +638,7 @@ export function SheetShell({
   const panel = (
     <View
       className="w-full bg-surface-container border-t border-outline rounded-t-xl overflow-hidden"
-      style={{ height }}>
+      style={autoHeight ? { maxHeight } : { height, maxHeight }}>
       <View className="w-full items-center pt-2.5 pb-1.5">
         <View className="w-10 h-1 rounded-full bg-outline" />
       </View>
@@ -636,12 +658,16 @@ export function SheetShell({
             accessibilityLabel="关闭"
             className="w-11 h-11 items-center justify-center bg-surface-container-low"
             style={{ width: largeCloseTarget ? 48 : 44, height: largeCloseTarget ? 48 : 44 }}
-            radius={0}>
+            radius={6}>
             <Text className="text-[18px] font-icon text-on-surface">{Icon.close}</Text>
           </Keycap>
         </View>
       </View>
-      <View className="flex-1">{children}</View>
+      {autoHeight ? (
+        <View style={{ flexShrink: 1 }}>{children}</View>
+      ) : (
+        <View className="flex-1">{children}</View>
+      )}
       {footer ? (
         <View
           className="border-t border-outline-variant bg-surface-container"

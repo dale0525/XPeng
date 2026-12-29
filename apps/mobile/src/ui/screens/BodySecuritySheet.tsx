@@ -174,7 +174,6 @@ export function BodySecuritySheet({
         <View className="py-3.5 border-b border-outline-variant">
           <View className="flex-row items-center justify-between mb-2.5">
             <View className="flex-row items-center gap-1.5">
-              <Text className="text-[11px] font-label text-on-surface-variant">01</Text>
               <Text className="text-[15px] font-body font-semibold text-on-surface">门锁与车门</Text>
             </View>
             <View className="flex-row items-center gap-1.5">
@@ -248,7 +247,6 @@ export function BodySecuritySheet({
         <View className="py-3.5 border-b border-outline-variant">
           <View className="flex-row items-center justify-between mb-2.5">
             <View className="flex-row items-center gap-1.5">
-              <Text className="text-[11px] font-label text-on-surface-variant">02</Text>
               <Text className="text-[15px] font-body font-semibold text-on-surface">车窗与天幕</Text>
             </View>
             <Text className="text-[10px] font-label text-on-surface-variant">
@@ -289,7 +287,6 @@ export function BodySecuritySheet({
           onLayout={(event) => setSecurityY(event.nativeEvent.layout.y)}>
           <View className="flex-row items-center justify-between mb-2.5">
             <View className="flex-row items-center gap-1.5">
-              <Text className="text-[11px] font-label text-on-surface-variant">03</Text>
               <Text className="text-[15px] font-body font-semibold text-on-surface">寻车与哨兵</Text>
             </View>
             <View className="flex-row items-center gap-1.5">

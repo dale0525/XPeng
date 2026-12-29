@@ -112,7 +112,7 @@ function Metric({
       }}>
       {/* 小标题也必须单行限缩放：系统大字下折行会把数值行顶下去，三列底对齐随之破掉。 */}
       <Text
-        className="text-[10px] font-label text-on-surface-variant mb-1"
+        className="text-[11px] font-label text-on-surface-variant mb-1"
         numberOfLines={1}
         maxFontSizeMultiplier={1.15}>
         {label}
@@ -132,7 +132,7 @@ function Metric({
           testID={testID}
           accessibilityLabel={accessibilityLabel}>
           {value}
-          {unit ? <Text className="text-[10px] font-label font-normal text-on-surface-variant">{` ${unit}`}</Text> : null}
+          {unit ? <Text className="text-[11px] font-label font-normal text-on-surface-variant">{` ${unit}`}</Text> : null}
         </Text>
       </View>
     </View>
@@ -323,7 +323,7 @@ function StatCell({
         borderBottomWidth: borderBottom ? 1 : 0,
         borderBottomColor: palette['outline-variant'],
       }}>
-      <Text className="text-[10px] font-label text-on-surface-variant mb-1">{label}</Text>
+      <Text className="text-[11px] font-label text-on-surface-variant mb-1">{label}</Text>
       <Text className="text-[13px] font-label font-bold text-on-surface tabular-nums" numberOfLines={1}>
         {value}
       </Text>
@@ -482,18 +482,17 @@ export function StatusScreen({
     <ScreenScroll bottomInset={bottomInset}>
       <View className="mb-5">
         <SectionLabel
-          right={<Text className="text-[10px] font-label text-on-surface-variant">只读遥测</Text>}>
-          01 // 电池与充电系统
+          right={<Text className="text-[11px] font-label text-on-surface-variant">只读遥测</Text>}>
+          电池与充电系统
         </SectionLabel>
         <Panel>
           <View className="flex-row">
             <Metric
-              label="剩余续航"
+              label="剩余续航 (km)"
               value={readout(odometer?.avalible_driving_distance === undefined ? undefined : Math.round(odometer.avalible_driving_distance))}
-              unit="km"
               borderRight
             />
-            <Metric label="电量" value={readout(soc)} unit="%" borderRight />
+            <Metric label="电量 (%)" value={readout(soc)} borderRight />
             <Metric
               label="总里程 (km)"
               value={mileageText}
@@ -525,8 +524,8 @@ export function StatusScreen({
 
       <View className="mb-5">
         <SectionLabel
-          right={<Text className="text-[10px] font-label text-on-surface-variant">最近一次</Text>}>
-          02 // 上次充电统计
+          right={<Text className="text-[11px] font-label text-on-surface-variant">最近一次</Text>}>
+          上次充电统计
         </SectionLabel>
         <View className="border border-outline-variant bg-surface-container">
           <View className="flex-row">
@@ -567,12 +566,12 @@ export function StatusScreen({
                         : palette.error,
                 }}
               />
-              <Text className="text-[10px] font-label text-on-surface-variant">
+              <Text className="text-[11px] font-label text-on-surface-variant">
                 {tpmsNormal === null ? EMPTY : tpmsNormal ? '四轮正常' : '胎压异常'}
               </Text>
             </View>
           }>
-          03 // 四轮胎压监测
+          四轮胎压监测
         </SectionLabel>
         <View className="bg-surface-container border border-outline-variant p-3">
           <View className="flex-row items-center gap-2">
@@ -593,8 +592,8 @@ export function StatusScreen({
 
       <View className="mb-5">
         <SectionLabel
-          right={<Text className="text-[10px] font-label text-on-surface-variant">GNSS</Text>}>
-          04 // 定位与行驶遥测
+          right={<Text className="text-[11px] font-label text-on-surface-variant">GNSS</Text>}>
+          定位与行驶遥测
         </SectionLabel>
         <View className="border-t border-outline-variant">
           <SpecRow
@@ -620,8 +619,8 @@ export function StatusScreen({
 
       <View>
         <SectionLabel
-          right={<Text className="text-[10px] font-label text-on-surface-variant">SYS-REG</Text>}>
-          05 // 低频只读状态
+          right={<Text className="text-[11px] font-label text-on-surface-variant">SYS-REG</Text>}>
+          低频只读状态
         </SectionLabel>
         <View className="border-t border-outline-variant">
           {sysRows.map((row, index) => (
@@ -643,10 +642,10 @@ function TireCell({ label, value, right }: { label: string; value: string; right
     <View
       className="bg-surface-dim border border-outline-variant p-2"
       style={{ alignItems: right ? 'flex-end' : 'flex-start' }}>
-      <Text className="text-[10px] font-label text-on-surface-variant">{label}</Text>
+      <Text className="text-[11px] font-label text-on-surface-variant">{label}</Text>
       <Text className="text-[13px] font-label font-bold text-on-surface tabular-nums mt-0.5">
         {value}
-        <Text className="text-[10px] font-label font-normal text-on-surface-variant"> bar</Text>
+        <Text className="text-[11px] font-label font-normal text-on-surface-variant"> bar</Text>
       </Text>
     </View>
   );

@@ -1,5 +1,5 @@
 /**
- * 设置页「03 // 诊断与日志」车型体检报告 UI 的静态源码断言（W3 席）。
+ * 设置页「诊断与车型体检」车型体检报告 UI 的静态源码断言（W3 席）。
  *
  * Settings.tsx 依赖 react-native，在 Node 里加载不了，只能像 `settings-tristate.test.mts`
  * 那样对源码做静态断言。这里守五件事：
@@ -125,12 +125,12 @@ test('低强调次操作行：分享精简报告 › 与 前往社区反馈帖 #
 
 test('主按钮在 03 卡片顶部：位于「日志文件」与既有「分享诊断日志」之前', () => {
   const src = readSettings();
-  const diagTitle = src.indexOf('03 // 诊断与日志');
+  const diagTitle = src.indexOf('诊断与车型体检');
   const copyAt = src.indexOf('testID="health-copy-report"');
   const logFileAt = src.indexOf('>日志文件<', diagTitle);
   const shareLogAt = src.indexOf('分享诊断日志', diagTitle);
-  assert.ok(diagTitle > 0, '缺少 03 // 诊断与日志 区块标题');
-  assert.ok(copyAt > diagTitle, '主按钮未落在 03 // 诊断与日志 卡片内');
+  assert.ok(diagTitle > 0, '缺少 诊断与车型体检 区块标题');
+  assert.ok(copyAt > diagTitle, '主按钮未落在 诊断与车型体检 卡片内');
   assert.ok(logFileAt > copyAt, '主按钮应在「日志文件」行之前（03 卡片最顶部）');
   assert.ok(shareLogAt > copyAt, '主按钮应在「分享诊断日志」之前');
   // 既有行顺序不变：日志文件 → 详细判距日志 → 隐私提示 → 分享诊断日志 → 保存到下载目录 → 清空日志。

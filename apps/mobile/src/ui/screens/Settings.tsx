@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import type { ReactNode } from 'react';
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
@@ -233,6 +233,9 @@ export function SettingsScreen(props: {
     onOpenAdbPush,
   } = props;
   const palette = usePalette();
+  // 车辆档案 / 账号详情默认收起（低频字段不占首屏），可展开查看完整信息。
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [vehicleOpen, setVehicleOpen] = useState(false);
   // 版本行连续点击计数：3 秒内 5 次才切换调试接缝，避免误触（不改变该行显示内容）。
   const versionTapRef = useRef<{ count: number; firstAt: number }>({ count: 0, firstAt: 0 });
   const handleVersionTap = () => {
@@ -310,44 +313,14 @@ export function SettingsScreen(props: {
 
   return (
     <ScreenScroll bottomInset={bottomInset}>
-      <Section title="01 // 账户信息">
-        <Card>
-          <HairlineRow label="昵称" value={profile?.nickName || '—'} />
-          <HairlineRow label="手机号" value={profile?.mobile ? maskMobile(profile.mobile) : '—'} />
-          <HairlineRow label="令牌剩余时间" value={formatSpan(session.expiresAt - Date.now())} />
-          <View className="flex-row items-center justify-between px-3 py-2.5 bg-surface-dim">
-            <Text className="text-[10px] font-label text-on-surface-variant">AUTH SESSION</Text>
-            <Keycap
-              onPress={onLogout}
-              accessibilityLabel="退出登录"
-              className="min-h-[44px] px-3.5 rounded bg-surface-container-low items-center justify-center">
-              <Text className="text-[11px] font-label text-on-surface">退出登录</Text>
-            </Keycap>
-          </View>
-        </Card>
-      </Section>
-
-      <Section title="02 // 车辆档案">
-        <Card>
-          <HairlineRow label="车型名" value={vehicleModelLabel(vehicle) || '—'} />
-          <HairlineRow label="车牌" value={vehicle.plateNo || '—'} />
-          <HairlineRow label="车型代码" value={vehicle.vehicleTypeCode || '—'} />
-          <HairlineRow label="VIN" value={maskVin(vehicle.vin)} />
-          <HairlineRow
-            label="车辆总里程"
-            value={
-              vehicle.totalMileage === undefined
-                ? '—'
-                : `${vehicle.totalMileage.toLocaleString()} km`
-            }
-            last={vehicles.length <= 1}
-          />
-          {/* 多车账号才出现切换入口；单车用户看到的车辆档案与以前完全一致。 */}
-          {vehicles.length > 1 ? (
-            <View className="flex-row items-center justify-between px-3 py-2.5 border-t border-outline-variant min-h-[44px]">
+      {/* 车辆与钥匙：首屏即触达高频操作（切换车辆 / 蓝牙数字钥匙 / 靠近自动解闭锁） */}
+      <Group label="车辆与钥匙">
+        {vehicles.length > 1 ? (
+          <Card>
+            <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
               <View className="flex-1 pr-3">
-                <Text className="text-[14px] font-body text-on-surface-variant">切换车辆</Text>
-                <Text className="text-[11px] font-label text-on-surface mt-0.5">
+                <Text className="text-[14px] font-body text-on-surface">切换车辆</Text>
+                <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
                   {`当前共 ${vehicles.length} 辆车`}
                 </Text>
               </View>
@@ -356,24 +329,391 @@ export function SettingsScreen(props: {
                 accessibilityRole="button"
                 accessibilityLabel="切换车辆"
                 className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
-                {/* 右侧不再重复「共 N 辆」：左侧已经写明，两遍只会让这一行显得拥挤。 */}
                 <Text className="text-[11px] font-label text-on-surface">去切换</Text>
                 <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
               </Pressable>
             </View>
+          </Card>
+        ) : null}
+
+        {/* 本车蓝牙数字钥匙（三态能力矩阵）：判定只经 bleTier / unsupportedReason 纯函数 */}
+        <Card>
+          {bleKeyTier === 'verified' ? (
+            <>
+              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
+                <HardwareSwitch
+                  value={bleKeyEnabled ?? false}
+                  onChange={onBleKeyChange}
+                  accessibilityLabel="本车蓝牙数字钥匙"
+                />
+              </View>
+              <View className="px-3 py-2.5 border-t border-outline-variant">
+                <Text className="text-[11px] font-label text-on-surface-variant">
+                  蓝牙优先控车，失败自动改走云端网络。
+                </Text>
+              </View>
+            </>
+          ) : null}
+
+          {bleKeyTier === 'theoretical' ? (
+            <>
+              <View className="px-3 py-3 border-b border-outline-variant bg-surface-container-low min-h-[44px]">
+                <Text className="text-[11px] font-body text-on-surface-variant">
+                  当前车型为理论兼容（未实车验证）。若蓝牙控车异常，可导出诊断日志反馈开发者，或随时关闭本车蓝牙改走纯云端。
+                </Text>
+              </View>
+              <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
+                <HardwareSwitch
+                  value={bleKeyEnabled ?? false}
+                  onChange={onBleKeyChange}
+                  accessibilityLabel="本车蓝牙数字钥匙"
+                />
+              </View>
+              {bleKeyEnabled === false ? (
+                <View className="px-3 py-2.5 border-b border-outline-variant">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    已关闭：车控全部走云端；电动尾门等仅蓝牙能力不可用
+                  </Text>
+                </View>
+              ) : null}
+              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
+                <View className="flex-1 pr-3">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    蓝牙控车异常时可导出脱敏诊断日志反馈开发者
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={onShareLog}
+                  disabled={logBusy}
+                  accessibilityRole="button"
+                  accessibilityLabel="导出日志反馈"
+                  style={logBusy ? { opacity: 0.4 } : undefined}
+                  className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
+                  <Text className="text-[11px] font-label text-on-surface">导出日志反馈</Text>
+                  <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
+                </Pressable>
+              </View>
+            </>
+          ) : null}
+
+          {bleKeyTier === 'unsupported' ? (
+            <View className="px-3 py-3">
+              <Text className="text-[12px] font-body text-on-surface-variant">
+                {bleKeyUnsupportedReason === 'legacy-hardware'
+                  ? '当前车型蓝牙数字钥匙暂不受支持（硬件方案不支持，车控将通过云端网络执行）'
+                  : '当前车型蓝牙数字钥匙暂不受支持（车控将通过云端网络执行）'}
+              </Text>
+            </View>
           ) : null}
         </Card>
-      </Section>
 
-      {/*
-        诊断与日志独立成块：多车用户实测遇到问题的第一反应是「找日志」——之前它埋在
-        「靠近自动解闭锁」卡片里，只有懂代码的用户才找得到。分享是主按钮（一步到系统分享
-        面板），保存到下载是次按钮（能给电脑或 Issue 上传用）。
-      */}
-      <Section title="03 // 诊断与日志">
+        {/* 多车型适配实验室（Issue #22）：按当前车型显隐，两个开关独立、默认关闭、按车分桶 */}
+        {showExpRanging || showExpV3 ? (
+          <Card>
+            <View className="px-3 py-2.5 border-b border-outline-variant">
+              <Text className="text-[14px] font-body text-on-surface">多车型适配实验室</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                仅对部分车型开放，用于验证蓝牙近场能力，按车独立记忆
+              </Text>
+            </View>
+            {showExpRanging ? (
+              <>
+                <View
+                  testID="exp-ranging-row"
+                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                  <View className="flex-1 pr-3">
+                    <Text className="text-[14px] font-body text-on-surface">
+                      参与靠近解闭锁测距采集（只测距、不动车）
+                    </Text>
+                  </View>
+                  <HardwareSwitch
+                    value={expRangingEnabled}
+                    onChange={onExpRangingChange}
+                    accessibilityLabel="参与靠近解闭锁测距采集（只测距、不动车）"
+                  />
+                </View>
+                <View testID="exp-ranging-desc" className="px-3 py-2.5 border-b border-outline-variant">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    开启后您平时在车旁正常走动时，App 会无感记录蓝牙信号强弱，绝不会自动解锁或锁车；走近走远几次后点顶部『一键复制车型体检报告』即可
+                  </Text>
+                </View>
+              </>
+            ) : null}
+            {showExpV3 ? (
+              <>
+                <View
+                  testID="exp-v3-row"
+                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+                  <View className="flex-1 pr-3">
+                    <Text className="text-[14px] font-body text-on-surface">
+                      开启三代蓝牙实验模式（未实车验证）
+                    </Text>
+                  </View>
+                  <HardwareSwitch
+                    value={expV3Enabled}
+                    onChange={onExpV3Change}
+                    accessibilityLabel="开启三代蓝牙实验模式（未实车验证）"
+                  />
+                </View>
+                <View testID="exp-v3-desc" className="px-3 py-2.5">
+                  <Text className="text-[11px] font-label text-on-surface-variant">
+                    开启后将使用本人账号自动获取三代一次性蓝牙凭证并尝试近场控车（解锁、锁车、车窗、尾门）；
+                  </Text>
+                  <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                    若失败或不在车旁会自动退回云端网络，且绝不创建或删除车辆钥匙。随时可一键关闭。
+                  </Text>
+                  {!v3ControlOk ? (
+                    <Text
+                      testID="exp-v3-nocontrol-note"
+                      className="text-[11px] font-label text-on-surface-variant mt-1">
+                      当前车型仅作只读凭证与蓝牙信息采集、绝不发车控指令。
+                    </Text>
+                  ) : null}
+                </View>
+              </>
+            ) : null}
+          </Card>
+        ) : null}
+
+        {/* 靠近自动解闭锁 */}
         <Card>
-          {/* 车型体检报告：03 卡片顶部主按钮 + 一行采集状态提示 + 低强调次操作行（分享/社区）。
-              报告与提示文案均由 App 侧计算（reportHint / reportBusy），这里只负责展示。 */}
+          {bleKeyTier === 'unsupported' ? (
+            <View className="px-3 py-3 border-b border-outline-variant">
+              <Text className="text-[12px] font-body text-on-surface-variant">
+                当前车型不支持蓝牙数字钥匙，靠近自动解闭锁不可用
+              </Text>
+            </View>
+          ) : (
+            <>
+              {!proximityOpen ? (
+                <View className="px-3 py-3 border-b border-outline-variant">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    当前车型靠近自动解闭锁暂未开放（待实车验证后支持）
+                  </Text>
+                </View>
+              ) : null}
+              {bleKeyEnabled === false ? (
+                <View className="px-3 py-3 border-b border-outline-variant">
+                  <Text className="text-[12px] font-body text-on-surface-variant">
+                    蓝牙钥匙已关闭
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          )}
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <Text className="text-[14px] font-body text-on-surface">靠近自动解闭锁</Text>
+            <HardwareSwitch
+              value={proximityEnabled}
+              onChange={onProximityChange}
+              disabled={nearFieldDisabled}
+              accessibilityLabel="靠近自动解闭锁"
+            />
+          </View>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <View>
+              <Text className="text-[14px] font-body text-on-surface-variant">触发阈值</Text>
+              <Text className="text-[11px] font-label text-on-surface mt-0.5 tabular-nums">
+                {`${thresholds.nearRssi} dBm`}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => (bluetoothReady ? onRecalibrate() : onUnsupported('蓝牙未连接'))}
+              disabled={nearFieldDisabled}
+              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
+              className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
+              <Text className="text-[11px] font-label text-on-surface">重新标定</Text>
+              <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
+            </Pressable>
+          </View>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface-variant">例外规则</Text>
+              <Text className="text-[11px] font-label text-on-surface mt-0.5">
+                {suppressionSummary}
+              </Text>
+            </View>
+            <Pressable
+              onPress={onEditSuppression}
+              disabled={nearFieldDisabled}
+              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
+              className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
+              <Text className="text-[11px] font-label text-on-surface">设置例外</Text>
+              <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
+            </Pressable>
+          </View>
+          <View className="px-3 py-2.5">
+            <Text className="text-[14px] font-body text-on-surface-variant">后台保活设置</Text>
+            <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+              息屏自动解闭锁需要持续后台扫描；请关闭本应用的电池优化限制，并在应用详情中允许自启动/后台运行。
+            </Text>
+            <View className="flex-row gap-2 mt-2">
+              <Keycap
+                onPress={onOpenBatterySettings}
+                accessibilityLabel="打开电池优化设置"
+                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
+                <Text className="text-[11px] font-label text-on-surface">电池优化</Text>
+              </Keycap>
+              <Keycap
+                onPress={onOpenAppDetails}
+                accessibilityLabel="打开应用详情与自启动设置"
+                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
+                <Text className="text-[11px] font-label text-on-surface">应用详情 / 自启动</Text>
+              </Keycap>
+            </View>
+          </View>
+        </Card>
+      </Group>
+
+      {/* 偏好与扩展 */}
+      <Group label="偏好与扩展">
+        <Card>
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Text className="text-[14px] font-body text-on-surface">外观与主题</Text>
+            <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">切换后即时生效</Text>
+          </View>
+          <View className="p-3">
+            <View className="bg-surface-dim border border-ink p-1 flex-row gap-1">
+              {THEME_OPTIONS.map((option) => {
+                const selected = theme === option.key;
+                return (
+                  <Pressable
+                    key={option.key}
+                    onPress={() => onThemeChange(option.key)}
+                    className="flex-1 min-h-[44px] items-center justify-center border active:translate-y-[1px]"
+                    style={{
+                      backgroundColor: selected ? palette.ink : palette['surface-container-low'],
+                      borderColor: selected ? palette.ink : palette['outline-variant'],
+                    }}>
+                    <Text
+                      className="text-[11px] font-label"
+                      style={{ color: selected ? palette['inverse-on-surface'] : palette['on-surface'] }}>
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </Card>
+
+        <Card>
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">手表遥控</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                {watchGatewayText}
+              </Text>
+              {watchGatewayEnabled && watchGatewayConnection.error ? (
+                <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                  {watchGatewayConnection.error}
+                </Text>
+              ) : null}
+            </View>
+            <HardwareSwitch
+              value={watchGatewayAvailable && watchGatewayEnabled}
+              onChange={onWatchGatewayChange}
+              disabled={!watchGatewayAvailable}
+              accessibilityLabel="小米手表遥控"
+            />
+          </View>
+          <View className="px-3 py-2.5">
+            <Text className="text-[11px] font-label text-on-surface-variant">
+              实验性 / 开发者自建功能，官方 Release 包不包含 XMS SDK；需自行获取 SDK，并用与手表 rpk 相同的签名编译安装，默认关闭。开启后保持前台服务并申请 CPU 唤醒（息屏时保持连接；系统省电策略仍可能中断），需要「附近设备」权限、已配对的小米 Vela 手表和「小米运动健康」；控制当前选中的车辆。
+            </Text>
+          </View>
+        </Card>
+
+        <Card>
+          <Pressable
+            testID="settings-open-adb-push"
+            onPress={onOpenAdbPush}
+            accessibilityRole="button"
+            accessibilityLabel="车机应用安装（ADB）"
+            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
+            <View className="flex-1 pr-3">
+              <Text className="text-[14px] font-body text-on-surface">车机应用安装（ADB）</Text>
+              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
+                通过无线 ADB 把手机上的应用推送到车机并安装
+              </Text>
+            </View>
+            <Text className="text-[11px] font-label text-on-surface">去安装 &gt;</Text>
+          </Pressable>
+        </Card>
+      </Group>
+
+      {/* 车辆档案与账户：低频字段收进「详情」，首屏不占满 */}
+      <Group label="车辆档案与账户">
+        <Card>
+          <Pressable
+            onPress={() => setAccountOpen((open) => !open)}
+            accessibilityRole="button"
+            accessibilityLabel={accountOpen ? '收起账号详情' : '展开账号详情'}
+            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
+            <Text className="text-[14px] font-body text-on-surface">当前账号</Text>
+            <View className="flex-row items-center gap-1 flex-shrink ml-3">
+              <Text className="text-[12px] font-label text-on-surface-variant flex-shrink" numberOfLines={1}>
+                {`${profile?.nickName || '—'} · ${profile?.mobile ? maskMobile(profile.mobile) : '—'}`}
+              </Text>
+              <Text className="text-[12px] font-label text-on-surface">{accountOpen ? '收起' : '详情'} ›</Text>
+            </View>
+          </Pressable>
+          {accountOpen ? (
+            <View>
+              <HairlineRow label="昵称" value={profile?.nickName || '—'} />
+              <HairlineRow label="手机号" value={profile?.mobile ? maskMobile(profile.mobile) : '—'} />
+              <HairlineRow label="令牌剩余时间" value={formatSpan(session.expiresAt - Date.now())} last />
+            </View>
+          ) : null}
+          <View className="flex-row items-center justify-between px-3 py-2.5 border-t border-outline-variant bg-surface-dim">
+            <Text className="text-[11px] font-label text-on-surface-variant">退出后需重新登录</Text>
+            <Keycap
+              onPress={onLogout}
+              accessibilityLabel="退出登录"
+              className="min-h-[44px] px-3.5 rounded bg-surface-container-low items-center justify-center">
+              <Text className="text-[11px] font-label text-on-surface">退出登录</Text>
+            </Keycap>
+          </View>
+        </Card>
+
+        <Card>
+          <Pressable
+            onPress={() => setVehicleOpen((open) => !open)}
+            accessibilityRole="button"
+            accessibilityLabel={vehicleOpen ? '收起车辆档案详情' : '展开车辆档案详情'}
+            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
+            <Text className="text-[14px] font-body text-on-surface">车辆档案</Text>
+            <View className="flex-row items-center gap-1 flex-shrink ml-3">
+              <Text className="text-[12px] font-label text-on-surface-variant flex-shrink" numberOfLines={1}>
+                {`${vehicleModelLabel(vehicle) || '—'} · ${vehicle.totalMileage === undefined ? '—' : `${vehicle.totalMileage.toLocaleString()} km`}`}
+              </Text>
+              <Text className="text-[12px] font-label text-on-surface">{vehicleOpen ? '收起' : '详情'} ›</Text>
+            </View>
+          </Pressable>
+          {vehicleOpen ? (
+            <View>
+              <HairlineRow label="车型名" value={vehicleModelLabel(vehicle) || '—'} />
+              <HairlineRow label="车牌" value={vehicle.plateNo || '—'} />
+              <HairlineRow label="车型代码" value={vehicle.vehicleTypeCode || '—'} />
+              <HairlineRow label="VIN" value={maskVin(vehicle.vin)} />
+              <HairlineRow
+                label="车辆总里程"
+                value={vehicle.totalMileage === undefined ? '—' : `${vehicle.totalMileage.toLocaleString()} km`}
+                last
+              />
+            </View>
+          ) : null}
+        </Card>
+      </Group>
+
+      {/* 诊断与关于 */}
+      <Group label="诊断与关于">
+        <Card>
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Text className="text-[14px] font-body text-on-surface">诊断与车型体检</Text>
+          </View>
           <View className="px-3 py-2.5 border-b border-outline-variant">
             <Keycap
               testID="health-copy-report"
@@ -464,251 +804,11 @@ export function SettingsScreen(props: {
             </Keycap>
           </View>
         </Card>
-      </Section>
 
-      {/*
-        本车蓝牙数字钥匙（三态能力矩阵）：verified/DF、theoretical/5 款二代、unsupported/其余代。
-        判定只经 bleTier / unsupportedReason 两个纯函数，UI 层不写任何车型码。
-      */}
-      <Section title="03.5 // 蓝牙数字钥匙">
         <Card>
-          {bleKeyTier === 'verified' ? (
-            <>
-              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
-                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
-                <HardwareSwitch
-                  value={bleKeyEnabled ?? false}
-                  onChange={onBleKeyChange}
-                  accessibilityLabel="本车蓝牙数字钥匙"
-                />
-              </View>
-              <View className="px-3 py-2.5 border-t border-outline-variant">
-                <Text className="text-[11px] font-label text-on-surface-variant">
-                  蓝牙优先控车，失败自动改走云端网络。
-                </Text>
-              </View>
-            </>
-          ) : null}
-
-          {bleKeyTier === 'theoretical' ? (
-            <>
-              {/* 轻提示条：长文案必须允许换行，容器沿用 surface-container-low，最小高度 44px 交互标准。 */}
-              <View className="px-3 py-3 border-b border-outline-variant bg-surface-container-low min-h-[44px]">
-                <Text className="text-[11px] font-body text-on-surface-variant">
-                  当前车型为理论兼容（未实车验证）。若蓝牙控车异常，可导出诊断日志反馈开发者，或随时关闭本车蓝牙改走纯云端。
-                </Text>
-              </View>
-              <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-                <Text className="text-[14px] font-body text-on-surface">本车蓝牙数字钥匙</Text>
-                <HardwareSwitch
-                  value={bleKeyEnabled ?? false}
-                  onChange={onBleKeyChange}
-                  accessibilityLabel="本车蓝牙数字钥匙"
-                />
-              </View>
-              {bleKeyEnabled === false ? (
-                <View className="px-3 py-2.5 border-b border-outline-variant">
-                  <Text className="text-[11px] font-label text-on-surface-variant">
-                    已关闭：车控全部走云端；电动尾门等仅蓝牙能力不可用
-                  </Text>
-                </View>
-              ) : null}
-              {/* 日志导出复用小按钮入口：03 卡片已有「分享诊断日志/保存到下载目录」大按钮，
-                  这里只放文字链式入口，避免同屏重复两个大按钮。 */}
-              <View className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px]">
-                <View className="flex-1 pr-3">
-                  <Text className="text-[12px] font-body text-on-surface-variant">
-                    蓝牙控车异常时可导出脱敏诊断日志反馈开发者
-                  </Text>
-                </View>
-                <Pressable
-                  onPress={onShareLog}
-                  disabled={logBusy}
-                  accessibilityRole="button"
-                  accessibilityLabel="导出日志反馈"
-                  style={logBusy ? { opacity: 0.4 } : undefined}
-                  className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
-                  <Text className="text-[11px] font-label text-on-surface">导出日志反馈</Text>
-                  <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
-                </Pressable>
-              </View>
-            </>
-          ) : null}
-
-          {bleKeyTier === 'unsupported' ? (
-            <View className="px-3 py-3">
-              <Text className="text-[12px] font-body text-on-surface-variant">
-                {bleKeyUnsupportedReason === 'legacy-hardware'
-                  ? '当前车型蓝牙数字钥匙暂不受支持（硬件方案不支持，车控将通过云端网络执行）'
-                  : '当前车型蓝牙数字钥匙暂不受支持（车控将通过云端网络执行）'}
-              </Text>
-            </View>
-          ) : null}
-        </Card>
-      </Section>
-
-      {/*
-        03.6 // 多车型适配实验室（Issue #22）：严格按当前车型显隐（P5/G3i/老 G3/老 M03/老 P7
-        整段不渲染）；两个开关各自独立、默认关闭、按车分桶持久化。
-      */}
-      {showExpRanging || showExpV3 ? (
-        <Section title="03.6 // 多车型适配实验室">
-          <Card>
-            {showExpRanging ? (
-              <>
-                <View
-                  testID="exp-ranging-row"
-                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-                  <View className="flex-1 pr-3">
-                    <Text className="text-[14px] font-body text-on-surface">
-                      参与靠近解闭锁测距采集（只测距、不动车）
-                    </Text>
-                  </View>
-                  <HardwareSwitch
-                    value={expRangingEnabled}
-                    onChange={onExpRangingChange}
-                    accessibilityLabel="参与靠近解闭锁测距采集（只测距、不动车）"
-                  />
-                </View>
-                <View testID="exp-ranging-desc" className="px-3 py-2.5 border-b border-outline-variant">
-                  <Text className="text-[11px] font-label text-on-surface-variant">
-                    开启后您平时在车旁正常走动时，App 会无感记录蓝牙信号强弱，绝不会自动解锁或锁车；走近走远几次后点顶部『一键复制车型体检报告』即可
-                  </Text>
-                </View>
-              </>
-            ) : null}
-            {showExpV3 ? (
-              <>
-                <View
-                  testID="exp-v3-row"
-                  className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-                  <View className="flex-1 pr-3">
-                    <Text className="text-[14px] font-body text-on-surface">
-                      开启三代蓝牙实验模式（未实车验证）
-                    </Text>
-                  </View>
-                  <HardwareSwitch
-                    value={expV3Enabled}
-                    onChange={onExpV3Change}
-                    accessibilityLabel="开启三代蓝牙实验模式（未实车验证）"
-                  />
-                </View>
-                <View testID="exp-v3-desc" className="px-3 py-2.5">
-                  <Text className="text-[11px] font-label text-on-surface-variant">
-                    开启后将使用本人账号自动获取三代一次性蓝牙凭证并尝试近场控车（解锁、锁车、车窗、尾门）；
-                  </Text>
-                  <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
-                    若失败或不在车旁会自动退回云端网络，且绝不创建或删除车辆钥匙。随时可一键关闭。
-                  </Text>
-                  {!v3ControlOk ? (
-                    <Text
-                      testID="exp-v3-nocontrol-note"
-                      className="text-[11px] font-label text-on-surface-variant mt-1">
-                      当前车型仅作只读凭证与蓝牙信息采集、绝不发车控指令。
-                    </Text>
-                  ) : null}
-                </View>
-              </>
-            ) : null}
-          </Card>
-        </Section>
-      ) : null}
-
-      <Section title="04 // 靠近自动解闭锁">
-        <Card>
-          {bleKeyTier === 'unsupported' ? (
-            // 硬件/其它代车型不支持蓝牙数字钥匙：只给一条明确说明，不再与「已关闭」重复双横幅。
-            <View className="px-3 py-3 border-b border-outline-variant">
-              <Text className="text-[12px] font-body text-on-surface-variant">
-                当前车型不支持蓝牙数字钥匙，靠近自动解闭锁不可用
-              </Text>
-            </View>
-          ) : (
-            <>
-              {!proximityOpen ? (
-                // 仅 DF/DG 开放近场自动解闭锁；P7i/G9/G6/老款 X9 等暂未验证，明确提示并置灰开关。
-                <View className="px-3 py-3 border-b border-outline-variant">
-                  <Text className="text-[12px] font-body text-on-surface-variant">
-                    当前车型靠近自动解闭锁暂未开放（待实车验证后支持）
-                  </Text>
-                </View>
-              ) : null}
-              {bleKeyEnabled === false ? (
-                // 总开关关闭：整区保留可见但置灰，提示改走纯云端而非静默失败。
-                <View className="px-3 py-3 border-b border-outline-variant">
-                  <Text className="text-[12px] font-body text-on-surface-variant">
-                    蓝牙钥匙已关闭
-                  </Text>
-                </View>
-              ) : null}
-            </>
-          )}
-          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-            <Text className="text-[14px] font-body text-on-surface">靠近自动解闭锁</Text>
-            <HardwareSwitch
-              value={proximityEnabled}
-              onChange={onProximityChange}
-              disabled={nearFieldDisabled}
-              accessibilityLabel="靠近自动解闭锁"
-            />
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Text className="text-[14px] font-body text-on-surface">通讯与遥测连接</Text>
           </View>
-          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-            <View>
-              <Text className="text-[14px] font-body text-on-surface-variant">触发阈值</Text>
-              <Text className="text-[11px] font-label text-on-surface mt-0.5 tabular-nums">
-                {`${thresholds.nearRssi} dBm`}
-              </Text>
-            </View>
-            <Pressable
-              onPress={() => (bluetoothReady ? onRecalibrate() : onUnsupported('蓝牙未连接'))}
-              disabled={nearFieldDisabled}
-              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
-              className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
-              <Text className="text-[11px] font-label text-on-surface">重新标定</Text>
-              <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
-            </Pressable>
-          </View>
-          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-            <View className="flex-1 pr-3">
-              <Text className="text-[14px] font-body text-on-surface-variant">例外规则</Text>
-              <Text className="text-[11px] font-label text-on-surface mt-0.5">
-                {suppressionSummary}
-              </Text>
-            </View>
-            <Pressable
-              onPress={onEditSuppression}
-              disabled={nearFieldDisabled}
-              style={nearFieldDisabled ? { opacity: 0.4 } : undefined}
-              className="min-h-[44px] flex-row items-center gap-0.5 pl-2 active:translate-y-[1px]">
-              <Text className="text-[11px] font-label text-on-surface">设置例外</Text>
-              <Text className="text-[11px] font-label text-on-surface">&gt;</Text>
-            </Pressable>
-          </View>
-          <View className="px-3 py-2.5">
-            <Text className="text-[14px] font-body text-on-surface-variant">后台保活设置</Text>
-            <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
-              息屏自动解闭锁需要持续后台扫描；请关闭本应用的电池优化限制，并在应用详情中允许自启动/后台运行。
-            </Text>
-            <View className="flex-row gap-2 mt-2">
-              <Keycap
-                onPress={onOpenBatterySettings}
-                accessibilityLabel="打开电池优化设置"
-                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
-                <Text className="text-[11px] font-label text-on-surface">电池优化</Text>
-              </Keycap>
-              <Keycap
-                onPress={onOpenAppDetails}
-                accessibilityLabel="打开应用详情与自启动设置"
-                className="flex-1 min-h-[44px] rounded bg-surface-container-low items-center justify-center">
-                <Text className="text-[11px] font-label text-on-surface">应用详情 / 自启动</Text>
-              </Keycap>
-            </View>
-          </View>
-        </Card>
-      </Section>
-
-      <Section title="05 // 通讯与遥测连接">
-        <Card>
           <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant">
             <Text className="text-[14px] font-body text-on-surface-variant">云端状态</Text>
             <View className="flex-row items-center gap-1.5">
@@ -719,16 +819,13 @@ export function SettingsScreen(props: {
               <Text className="text-[11px] font-label text-on-surface">{linkText}</Text>
             </View>
           </View>
-          <HairlineRow
-            label="往返延迟"
-            value={latencyMs === null ? '— ms' : `${latencyMs} ms`}
-          />
+          <HairlineRow label="往返延迟" value={latencyMs === null ? '— ms' : `${latencyMs} ms`} />
           <HairlineRow
             label="MQTT 凭据剩余"
             value={mqttExpireAt === null ? '—' : formatSpan(Math.max(0, mqttExpireAt - Date.now()))}
           />
           <View className="flex-row items-center justify-between px-3 py-2.5 bg-surface-dim">
-            <Text className="text-[10px] font-label text-on-surface-variant">TELEMETRY LINK</Text>
+            <Text className="text-[11px] font-label text-on-surface-variant">遥测链路</Text>
             <Keycap
               onPress={onReconnect}
               accessibilityLabel="重新连接"
@@ -737,63 +834,11 @@ export function SettingsScreen(props: {
             </Keycap>
           </View>
         </Card>
-      </Section>
 
-      <Section title="06 // 小米手表（实验性）">
         <Card>
-          <View className="flex-row items-center justify-between px-3 py-2.5 border-b border-outline-variant min-h-[44px]">
-            <View className="flex-1 pr-3">
-              <Text className="text-[14px] font-body text-on-surface">手表遥控</Text>
-              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
-                {watchGatewayText}
-              </Text>
-              {watchGatewayEnabled && watchGatewayConnection.error ? (
-                <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
-                  {watchGatewayConnection.error}
-                </Text>
-              ) : null}
-            </View>
-            <HardwareSwitch
-              value={watchGatewayAvailable && watchGatewayEnabled}
-              onChange={onWatchGatewayChange}
-              disabled={!watchGatewayAvailable}
-              accessibilityLabel="小米手表遥控"
-            />
+          <View className="px-3 py-2.5 border-b border-outline-variant">
+            <Text className="text-[14px] font-body text-on-surface">关于客户端与更新</Text>
           </View>
-          <View className="px-3 py-2.5">
-            <Text className="text-[11px] font-label text-on-surface-variant">
-              实验性 / 开发者自建功能，官方 Release 包不包含 XMS SDK；需自行获取 SDK，并用与手表 rpk 相同的签名编译安装，默认关闭。开启后保持前台服务并申请 CPU 唤醒（息屏时保持连接；系统省电策略仍可能中断），需要「附近设备」权限、已配对的小米 Vela 手表和「小米运动健康」；控制当前选中的车辆。
-            </Text>
-          </View>
-        </Card>
-      </Section>
-
-      <Section title="07 // 外观与主题">
-        <View className="bg-surface-dim border border-ink p-1 flex-row gap-1">
-          {THEME_OPTIONS.map((option) => {
-            const selected = theme === option.key;
-            return (
-              <Pressable
-                key={option.key}
-                onPress={() => onThemeChange(option.key)}
-                className="flex-1 min-h-[44px] items-center justify-center border active:translate-y-[1px]"
-                style={{
-                  backgroundColor: selected ? palette.ink : palette['surface-container-low'],
-                  borderColor: selected ? palette.ink : palette['outline-variant'],
-                }}>
-                <Text
-                  className="text-[11px] font-label"
-                  style={{ color: selected ? palette['inverse-on-surface'] : palette['on-surface'] }}>
-                  {option.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </Section>
-
-      <Section title="08 // 关于客户端">
-        <Card>
           <Pressable onPress={handleVersionTap}>
             <HairlineRow
               label="当前版本"
@@ -808,7 +853,7 @@ export function SettingsScreen(props: {
             <View className="p-4" style={{ gap: 14 }}>
               <View className="bg-primary-container border border-primary/30 p-3" style={{ gap: 6 }}>
                 <View className="flex-row items-center" style={{ gap: 8 }}>
-                  <Text className="bg-primary text-on-primary text-[10px] leading-[12px] font-label font-bold px-1.5 py-0.5">
+                  <Text className="bg-primary text-on-primary text-[11px] leading-[14px] font-label font-bold px-1.5 py-0.5">
                     NEW
                   </Text>
                   <Text className="text-[15px] leading-[20px] font-body font-semibold text-on-surface">
@@ -834,7 +879,7 @@ export function SettingsScreen(props: {
                         style={{ width: residentBarWidth, backgroundColor: palette.primary }}
                       />
                     </View>
-                    <Text className="text-[10px] leading-[12px] font-label text-on-surface-variant tabular-nums">
+                    <Text className="text-[11px] leading-[14px] font-label text-on-surface-variant tabular-nums">
                       {update.kind === 'installing' ? '正在唤起系统安装器…' : `下载中 ${residentPercent}%`}
                     </Text>
                   </View>
@@ -919,31 +964,11 @@ export function SettingsScreen(props: {
             </View>
           )}
         </Card>
-      </Section>
-
-      {/* 车机应用安装（ADB）：全车型可见，未登录态也可通过外部分享直达。 */}
-      <Section title="09 // 车机应用安装（ADB）">
-        <Card>
-          <Pressable
-            testID="settings-open-adb-push"
-            onPress={onOpenAdbPush}
-            accessibilityRole="button"
-            accessibilityLabel="车机应用安装（ADB）"
-            className="flex-row items-center justify-between px-3 py-2.5 min-h-[44px] active:translate-y-[1px]">
-            <View className="flex-1 pr-3">
-              <Text className="text-[14px] font-body text-on-surface">车机应用安装（ADB）</Text>
-              <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
-                通过无线 ADB 把手机上的应用推送到车机并安装
-              </Text>
-            </View>
-            <Text className="text-[11px] font-label text-on-surface">去安装 &gt;</Text>
-          </Pressable>
-        </Card>
-      </Section>
+      </Group>
 
       {debugSeams ? (
         <View testID="debug-remote-start-section">
-          <Section title="08 // 远程启动调试">
+          <Section title="远程启动调试">
             <Card>
               <View className="px-3 py-2.5 border-b border-outline-variant">
                 <Text className="text-[11px] font-label text-on-surface-variant">
@@ -1025,7 +1050,7 @@ export function SettingsScreen(props: {
               </View>
             </Card>
           </Section>
-          <Section title="08 // 模拟更新数据">
+          <Section title="模拟更新数据">
             <Card>
               <View className="px-3 py-2.5 border-b border-outline-variant">
                 <Text className="text-[11px] font-label text-on-surface-variant">
@@ -1063,7 +1088,7 @@ export function SettingsScreen(props: {
           </Section>
           {/* 车型体检报告调试接缝：仅当 App 在 `__DEV__ && debugSeams` 下传入对应 props 时渲染。 */}
           {onDebugHealthTrace || lastReportPreview ? (
-          <Section title="08 // 车型体检报告调试">
+          <Section title="车型体检报告调试">
             <Card>
               <View className="px-3 py-2.5 border-b border-outline-variant">
                 <Text className="text-[11px] font-label text-on-surface-variant">
@@ -1092,7 +1117,7 @@ export function SettingsScreen(props: {
                 <View className="px-3 py-2.5">
                   <Text
                     testID="debug-health-report-preview"
-                    className="text-[10px] font-label text-on-surface-variant">
+                    className="text-[11px] font-label text-on-surface-variant">
                     {lastReportPreview}
                   </Text>
                 </View>
@@ -1100,17 +1125,17 @@ export function SettingsScreen(props: {
             </Card>
           </Section>
           ) : null}
-          <Section title="08 // 多车型适配实验室调试">
+          <Section title="多车型适配实验室调试">
             <Card>
               <View className="px-3 py-2.5 border-b border-outline-variant">
                 <Text className="text-[11px] font-label text-on-surface-variant">
-                  仅调试接缝：回显 03.6 开关可见性与当前车持久值，并切换活跃 VIN 验证多车独立记忆（零网络 / 零真车）。
+                  仅调试接缝：回显实验开关可见性与当前车持久值，并切换活跃 VIN 验证多车独立记忆（零网络 / 零真车）。
                 </Text>
               </View>
               <View className="px-3 py-2.5 border-b border-outline-variant">
                 <Text
                   testID="debug-exp-state"
-                  className="text-[10px] font-label text-on-surface-variant">
+                  className="text-[11px] font-label text-on-surface-variant">
                   {debugExpState ??
                     'rangingVisible=false v3Visible=false ranging=0 v3=0 vinHash=-'}
                 </Text>
@@ -1150,6 +1175,15 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
     <View className="mb-5">
       <SectionLabel>{title}</SectionLabel>
       {children}
+    </View>
+  );
+}
+
+function Group({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <View className="mb-5">
+      <SectionLabel>{label}</SectionLabel>
+      <View className="gap-2">{children}</View>
     </View>
   );
 }

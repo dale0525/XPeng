@@ -847,7 +847,7 @@ function TargetSection({
 
   return (
     <View className="gap-3">
-      <SectionTitle>01 // 连接车机</SectionTitle>
+      <SectionTitle>连接车机</SectionTitle>
 
       {errCode ? (
         <View className="border border-error bg-error-container px-3 py-3 gap-2">
@@ -1258,7 +1258,7 @@ function AppRow({
               {app.label}
             </Text>
             {app.isSplit ? (
-              <Text className="text-[9px] font-label px-1 py-0.5" style={{ color: palette['on-primary-container'], backgroundColor: palette['primary-container'] }}>
+              <Text className="text-[11px] font-label px-1 py-0.5" style={{ color: palette['on-primary-container'], backgroundColor: palette['primary-container'] }}>
                 分包
               </Text>
             ) : null}

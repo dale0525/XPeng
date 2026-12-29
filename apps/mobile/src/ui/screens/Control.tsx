@@ -382,11 +382,11 @@ export function ControlScreen(props: {
         <View className="mt-1.5 flex-row items-center justify-between">
           <Text
             testID="soc-line"
-            className="text-[10px] font-label tracking-wider"
+            className="text-[11px] font-label tracking-wider"
             style={{ color: charging ? palette.secondary : palette['on-surface-variant'] }}>
             {socLine}
           </Text>
-          <Text className="text-[10px] font-label text-on-surface-variant tabular-nums">
+          <Text className="text-[11px] font-label text-on-surface-variant tabular-nums">
             {`${socText} / 100`}
           </Text>
         </View>
@@ -408,12 +408,14 @@ export function ControlScreen(props: {
       {/* 快捷控制 */}
       <View className="mt-4">
         <View className="flex-row items-center justify-between mb-1.5">
-          <Text className="text-[10px] font-label text-on-surface-variant">快捷控制</Text>
+          <Text className="text-[11px] font-label text-on-surface-variant">快捷控制</Text>
           <Pressable
             onPress={onCustomize}
             accessibilityRole="button"
-            className="min-h-[44px] min-w-[44px] items-end justify-center active:translate-y-[1px]">
-            <Text className="text-[10px] font-label text-on-surface-variant">自定义</Text>
+            accessibilityLabel="自定义快捷控制"
+            className="min-h-[44px] min-w-[44px] flex-row items-center justify-end gap-1 active:translate-y-[1px]">
+            <Text className="text-[14px] font-icon text-on-surface">{Icon.tune}</Text>
+            <Text className="text-[12px] font-label text-on-surface">自定义</Text>
           </Pressable>
         </View>
         <View className="flex-row gap-2">
@@ -543,7 +545,7 @@ export function ControlScreen(props: {
             <Text className="text-[14px] font-body font-medium text-on-surface">空调与温控</Text>
             <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.chevron_right}</Text>
           </View>
-          <Text className="text-[10px] font-label text-on-surface-variant mt-0.5">
+          <Text className="text-[11px] font-label text-on-surface-variant mt-0.5">
             {`车内 ${innerText}°C`}
           </Text>
         </Pressable>
@@ -592,6 +594,7 @@ export function ControlScreen(props: {
             <FeatureCell
               icon="swap_vert"
               label="直线召唤·蓝牙"
+              note={summonBlocked ? (bleKeyEnabled === false ? '蓝牙钥匙已关闭' : '需蓝牙') : undefined}
               inactive={summonBlocked}
               onPress={() => {
                 if (bleKeyEnabled === false) onUnsupported('直线召唤（蓝牙钥匙已关闭）');
@@ -758,7 +761,7 @@ function RemoteStartKeycap({
             {formatMMSS(remoteStart.remainingSec)}
           </Text>
           <Text
-            className="text-[10px] font-label"
+            className="text-[11px] font-label"
             style={{ color: labelColor }}
             numberOfLines={1}>
             {QUICK_META.remoteStart.label}
@@ -779,12 +782,15 @@ function RemoteStartKeycap({
 function FeatureCell({
   icon,
   label,
+  note,
   inactive,
   onPress,
   rightBorder,
 }: {
   icon: IconName;
   label: string;
+  /** 不可用时的补充提示（如「需蓝牙」）；不可用时才有意义。 */
+  note?: string;
   inactive?: boolean;
   onPress: () => void;
   rightBorder?: boolean;
@@ -801,7 +807,6 @@ function FeatureCell({
         borderWidth: inactive ? 1 : 0,
         borderStyle: inactive ? 'dashed' : undefined,
         borderColor: inactive ? palette['tertiary-fixed-dim'] : undefined,
-        backgroundColor: inactive ? palette['surface-variant'] : undefined,
       }}>
       <Text className="text-[18px] font-icon" style={{ color: textColor }}>
         {Icon[icon]}
@@ -809,6 +814,14 @@ function FeatureCell({
       <Text className="text-[12px] font-body" style={{ color: textColor }} numberOfLines={1}>
         {label}
       </Text>
+      {note ? (
+        <Text
+          className="text-[11px] font-label"
+          style={{ color: palette['on-surface-variant'] }}
+          numberOfLines={1}>
+          {note}
+        </Text>
+      ) : null}
     </Pressable>
   );
 }
