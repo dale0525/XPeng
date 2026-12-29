@@ -17,9 +17,9 @@ import { NativeModules } from 'react-native';
 import { toHex } from '@xpeng/protocol/src/bytes';
 import { straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
 import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
-import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { RpaSession, type SummonDirection } from './summon-session';
+import { SummonCoordinator } from './summon-lifecycle';
 import { bleLink } from './ble';
 import { diagLog } from './diag';
 
@@ -46,8 +46,8 @@ const bridge = NativeModules.XpengBle as BleWriteBridge | undefined;
 
 let onInterrupt: ((message: string) => void) | null = null;
 
-/** 本次召唤会话的操作级授权句柄；进入时按 `enterSummon(..., auth)` 建立（缺省 human）。 */
-let summonGrant: BleOperationGrant | undefined;
+/** 生命周期协调器：拥有本次会话专属的 grant/回调，串行化进入/退出（见 summon-lifecycle）。 */
+let coordinator: SummonCoordinator;
 
 const session = new RpaSession({
   async activate() {
@@ -60,8 +60,9 @@ const session = new RpaSession({
     if (!bridge) throw new Error('未找到原生 BLE 模块（NativeModules.XpengBle 为空）');
     const mac = bleLink.currentMac();
     if (!mac) throw new Error('没有已准备的车辆：蓝牙钥匙尚未就绪');
-    if (!summonGrant) throw new Error('召唤操作未授权：缺少操作级授权句柄');
-    await writeBleOperationFrame(bridge, mac, toHex(frame), summonGrant);
+    const grant = coordinator.currentGrant();
+    if (!grant) throw new Error('召唤操作未授权：缺少操作级授权句柄');
+    await writeBleOperationFrame(bridge, mac, toHex(frame), grant);
   },
   startTicker(everyMs, tick) {
     const id = setInterval(tick, everyMs);
@@ -73,6 +74,15 @@ const session = new RpaSession({
   onInterrupted(message) {
     onInterrupt?.(message);
   },
+});
+
+coordinator = new SummonCoordinator({
+  beginGrant: (auth) =>
+    beginBleOperation({ channel: 'summon', auth, commandId: 'summon.start', vin: bleLink.currentVin() }),
+  isSessionActive: () => session.active,
+  enterSession: () => session.enter(),
+  exitSession: () => session.exit(),
+  setInterruptCallback: (cb) => { onInterrupt = cb; },
 });
 
 /**
@@ -99,22 +109,13 @@ export async function enterSummon(
   onInterrupted: (message: string) => void,
   auth?: ControlAuthContext,
 ): Promise<SummonResult> {
-  onInterrupt = onInterrupted;
   try {
     assertSummonSupported();
-    // 操作级授权：agent 在**激活前**即硬拒（summon 属 forbidden 渠道），零建链/零写帧。
-    summonGrant = beginBleOperation({ channel: 'summon', auth, commandId: 'summon.start', vin: bleLink.currentVin() });
-    await session.enter();
-    return { ok: true, activated: true };
   } catch (error) {
-    summonGrant?.revoke();
-    summonGrant = undefined;
-    return {
-      ok: false,
-      activated: false,
-      error: `进入召唤态失败：${error instanceof Error ? error.message : String(error)}`,
-    };
+    return { ok: false, activated: false, error: error instanceof Error ? error.message : String(error) };
   }
+  // 校验/接管/串行化全部在 coordinator 内：agent 在触碰共享状态前即被拒。
+  return coordinator.enter(onInterrupted, auth);
 }
 
 /** 按住某个方向：切模式并立刻写一帧，之后由心跳维持。 */
@@ -141,9 +142,6 @@ export async function haltSummon(): Promise<SummonResult> {
 export async function exitSummon(): Promise<void> {
   // 车型防御：只有支持直线召唤的车型才存在有效的召唤会话，其余（含切车后新车）直接返回。
   if (!straightSummonSupported(bleLink.currentTypeCode() ?? '')) return;
-  onInterrupt = null;
-  await session.exit();
-  summonGrant?.finish();
-  summonGrant = undefined;
+  await coordinator.exit();
 }
 

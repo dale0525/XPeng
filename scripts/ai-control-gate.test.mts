@@ -6,6 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   BLE_OPERATION_TTL_MS,
   BLE_WRITE_NONCE_TTL_MS,
@@ -468,4 +469,108 @@ test('操作级 agent 二代：低风险动作无需凭证也能在一张 grant 
   assert.equal(result.frames, 2);
   assert.equal(bridge.calls.length, 2);
   assert.ok(BLE_OPERATION_TTL_MS > 0);
+});
+
+// ── R3 P1-1：ble.ts 二代操作显式帧预算 ─────────────────────────────────────
+
+test('P1-1 ble.ts 二代操作显式设置有限 maxFrames，且预算内可完成、超预算硬停', async () => {
+  const bleSrc = readFileSync(new URL('../apps/mobile/src/core/ble.ts', import.meta.url), 'utf8');
+  // 生产常量必须存在且为正整数（严禁 0 表示无限）。
+  const budgetMatch = bleSrc.match(/export const BLE_V2_MAX_FRAMES_PER_OPERATION\s*=\s*(\d+)/);
+  assert.ok(budgetMatch, '缺少 BLE_V2_MAX_FRAMES_PER_OPERATION 常量');
+  const budget = Number(budgetMatch![1]);
+  assert.ok(Number.isInteger(budget) && budget > 0, '帧预算必须为正整数，禁止 0（无限）');
+  // 协议必要帧：三段握手 + 命令帧 = 4，预算须不小于它且留有有限余量。
+  assert.ok(budget >= 4 && budget <= 32, `帧预算 ${budget} 应为“必要帧+有限余量”的合理值`);
+  // 生产接线必须把该常量传给 beginBleOperation（不是缺失→默认 0 无限）。
+  assert.match(
+    bleSrc,
+    /beginBleOperation\(\{[\s\S]{0,200}?channel:\s*'ble-v2'[\s\S]{0,200}?maxFrames:\s*BLE_V2_MAX_FRAMES_PER_OPERATION/,
+    'ble.ts 的 beginBleOperation 必须显式传 maxFrames: BLE_V2_MAX_FRAMES_PER_OPERATION',
+  );
+
+  // 合法（4 帧协议必要帧）在真实预算内可完成。
+  resetControlGate();
+  const okBridge = recordingBridge();
+  const ok = await runBleOperationFrames({
+    channel: 'ble-v2', bridge: okBridge, mac: MAC, frames: ['01', '02', '03', '04'],
+    auth: agent(), commandId: 'door.lock', vin: VIN, args: {}, now: 1, maxFrames: budget,
+  });
+  assert.equal(ok.frames, 4);
+  assert.equal(okBridge.calls.length, 4);
+
+  // 超过预算（budget+1 帧）在写第 budget+1 帧前被闸门硬拒，且不再调用原生写帧。
+  resetControlGate();
+  const overBridge = recordingBridge();
+  const frames = Array.from({ length: budget + 1 }, (_v, i) => (i % 2 === 0 ? '01' : '02'));
+  await assert.rejects(
+    runBleOperationFrames({
+      channel: 'ble-v2', bridge: overBridge, mac: MAC, frames,
+      auth: agent(), commandId: 'door.lock', vin: VIN, args: {}, now: 1, maxFrames: budget,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlGateError);
+      assert.equal(error.code, 'blocked');
+      return true;
+    },
+  );
+  assert.equal(overBridge.calls.length, budget, '超预算后不得再产生原生写帧');
+});
+
+// ── R3 P1-3：V3 异步建链取消/失败失效与清理 ───────────────────────────────
+
+const V3_MAC = 'AA:BB:CC:DD:EE:01';
+
+function v3Bridge(connect: () => Promise<unknown>) {
+  const calls = { connect: 0, write: 0, disconnect: [] as string[] };
+  const bridge = {
+    connectV3: () => { calls.connect += 1; return connect(); },
+    write: async () => { calls.write += 1; },
+    disconnect: async (mac: string) => { calls.disconnect.push(mac); },
+    dumpV3Topology: async () => ({ services: [] }),
+    onData: () => () => {},
+  } as never;
+  return { bridge, calls };
+}
+
+test('P1-3 ① 延迟 connectV3 期间先 disconnect 再 resolve：不发布 matched，且主动清理迟到原生连接', async () => {
+  resetControlGate();
+  let resolveConnect!: (value: unknown) => void;
+  const { bridge, calls } = v3Bridge(() => new Promise((resolve) => { resolveConnect = resolve; }));
+  const transport = createV3NativeTransport(bridge);
+  const connectP = transport.connect({ mac: V3_MAC } as never);
+  await new Promise((r) => setTimeout(r, 0)); // 确保 connectV3 已调用、处于挂起
+  await transport.disconnect(); // 建链返回前取消
+  resolveConnect({ matched: true, topology: { services: [], negotiatedMtu: 185 } });
+  await connectP;
+
+  assert.equal(transport.matched, false, '取消后不得发布 matched=true');
+  assert.equal(transport.topology, null, '取消后不得发布连接态拓扑');
+  assert.deepEqual(calls.disconnect, [V3_MAC], '迟到的原生连接必须被主动 disconnect 清理');
+  await assert.rejects(transport.write('01'), /v3_not_connected/, '不得出现“已匹配但 v3_not_connected”矛盾态');
+});
+
+test('P1-3 ② connectV3 失败抛错：句柄收回，后续写帧干净拒绝', async () => {
+  resetControlGate();
+  const { bridge } = v3Bridge(async () => { throw new Error('connect failed'); });
+  const transport = createV3NativeTransport(bridge);
+  await assert.rejects(transport.connect({ mac: V3_MAC } as never), /connect failed/);
+  assert.equal(transport.matched, false);
+  await assert.rejects(transport.write('01'), /v3_not_connected/);
+});
+
+test('P1-3 ③ 失败/取消后重新 connect：新会话正常建立并可写帧', async () => {
+  resetControlGate();
+  let mode: 'reject' | 'ok' = 'reject';
+  const { bridge, calls } = v3Bridge(async () => {
+    if (mode === 'reject') throw new Error('boom');
+    return { matched: true, topology: { services: [], negotiatedMtu: 185 } };
+  });
+  const transport = createV3NativeTransport(bridge);
+  await assert.rejects(transport.connect({ mac: V3_MAC } as never), /boom/);
+  mode = 'ok';
+  await transport.connect({ mac: V3_MAC } as never);
+  assert.equal(transport.matched, true);
+  await transport.write('01');
+  assert.equal(calls.write, 1, '重新连接后应能正常写帧');
 });

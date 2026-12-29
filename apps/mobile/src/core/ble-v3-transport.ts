@@ -123,9 +123,18 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
   let currentMac = '';
   let currentMatched = false;
   let currentTopology: GattTopology | null = null;
-  let currentGrant: BleOperationGrant | undefined;
   const listeners = new Set<(hex: string) => void>();
   let bridgeSub: (() => void) | null = null;
+
+  /** 每次 connect 的独立尝试：携带自己的 grant、取消标记与唯一序号。 */
+  interface V3Attempt {
+    readonly seq: number;
+    cancelled: boolean;
+    readonly grant: BleOperationGrant;
+    readonly mac: string;
+  }
+  let attemptSeq = 0;
+  let currentAttempt: V3Attempt | undefined;
 
   const ensureSubscribed = (): void => {
     if (bridgeSub) return;
@@ -135,22 +144,30 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
     });
   };
 
+  const unsubscribe = (): void => {
+    if (!bridgeSub) return;
+    const sub = bridgeSub;
+    bridgeSub = null;
+    try {
+      sub();
+    } catch {
+      // 解绑失败静默。
+    }
+  };
+
   const disconnect = async (): Promise<void> => {
-    currentGrant?.finish();
-    currentGrant = undefined;
+    // 取消并撤销任何在途/当前尝试：迟到的 connectV3 返回时不得再发布状态。
+    const attempt = currentAttempt;
+    currentAttempt = undefined;
+    if (attempt) {
+      attempt.cancelled = true;
+      attempt.grant.revoke();
+    }
     const mac = currentMac;
     currentMac = '';
     currentMatched = false;
     currentTopology = null;
-    if (bridgeSub) {
-      const sub = bridgeSub;
-      bridgeSub = null;
-      try {
-        sub();
-      } catch {
-        // 解绑失败静默。
-      }
-    }
+    unsubscribe();
     if (mac) {
       try {
         await bridge.disconnect(mac);
@@ -170,10 +187,32 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
     async connect(opts: V3ConnectOptions): Promise<void> {
       const mac = typeof opts.mac === 'string' ? opts.mac.trim().toUpperCase() : '';
       if (!mac) throw new Error('v3_invalid_mac');
-      if (currentMac && currentMac !== mac) await disconnect();
+      if (currentAttempt || (currentMac && currentMac !== mac)) await disconnect();
       // 操作级授权：agent 在此即被硬拒（ble-v3 属 forbidden 渠道），零建链/零写帧。
-      currentGrant = beginBleOperation({ channel: 'ble-v3', auth, commandId: 'ble-v3.connect' });
-      const result = await bridge.connectV3({ ...opts, mac });
+      const grant = beginBleOperation({ channel: 'ble-v3', auth, commandId: 'ble-v3.connect' });
+      const attempt: V3Attempt = { seq: ++attemptSeq, cancelled: false, grant, mac };
+      currentAttempt = attempt;
+      let result: Awaited<ReturnType<typeof bridge.connectV3>>;
+      try {
+        result = await bridge.connectV3({ ...opts, mac });
+      } catch (error) {
+        // 建链失败：立即收回本尝试的 grant，仅当仍是当前时清空，不留悬空句柄。
+        attempt.grant.revoke();
+        if (currentAttempt === attempt) currentAttempt = undefined;
+        throw error;
+      }
+      // 迟到返回：期间已 disconnect 或被新尝试取代 → 不发布匹配/连接态，撤销 grant，
+      // 并主动清理那条迟到建成的原生连接（吞掉清理错误，避免 unhandled rejection）。
+      if (attempt.cancelled || currentAttempt !== attempt) {
+        attempt.grant.revoke();
+        if (currentAttempt === attempt) currentAttempt = undefined;
+        try {
+          await bridge.disconnect(mac);
+        } catch {
+          // 迟到清理失败不向上冒泡。
+        }
+        return;
+      }
       currentMac = mac;
       currentMatched = result.matched === true;
       currentTopology = normalizeTopology(result.topology);
@@ -187,8 +226,9 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
       const bytes = fromHex(hex);
       const mtu = currentTopology?.negotiatedMtu;
       if (!frameFitsNegotiatedMtu(bytes.length, mtu)) throw new V3MtuTooSmallError();
-      if (!currentGrant) throw new Error('v3_not_connected');
-      await writeBleOperationFrame(bridge, currentMac, hex, currentGrant);
+      const attempt = currentAttempt;
+      if (!attempt || attempt.cancelled) throw new Error('v3_not_connected');
+      await writeBleOperationFrame(bridge, currentMac, hex, attempt.grant);
     },
     onData(cb: (hex: string) => void): () => void {
       listeners.add(cb);

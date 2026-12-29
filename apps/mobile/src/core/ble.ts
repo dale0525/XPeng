@@ -125,6 +125,19 @@ class NativeBleTransport implements BleTransport {
   }
 }
 
+/**
+ * 二代（BLE V2）单次操作的最大写帧预算。
+ *
+ * 推导依据（见 `packages/protocol/src/ble-session.ts` 的 `handshake` / `execute`）：
+ * - 三段握手各写 1 帧：appN(`0xef/1/4`) + auth1(`0xef/1/16`) + tbox(`0xed/0x11`) = 3 帧；
+ * - 命令帧 1 帧（`expectCommandAck===false` 的 RPA 激活是 fire-and-forget 直写，同样 1 帧）；
+ * - 合计 4 帧为协议必要帧。
+ * 预留同等数量（4 帧）用于链路层重写/平台重试等有限抖动，得到 8 帧硬上限。
+ * 一旦超过即说明出现协议外的异常复发，授权闸门必须硬停，**绝不以 0 表示无限放行**。
+ * 这是操作级上限，不改变单帧“一次性标记”的原生契约。
+ */
+export const BLE_V2_MAX_FRAMES_PER_OPERATION = 8;
+
 export interface BleV2CommandOptions {
   vin: string;
   mac: string;
@@ -532,6 +545,7 @@ async function executeV2(options: BleV2CommandOptions) {
     commandId: options.commandId,
     vin: options.vin,
     args: options.args,
+    maxFrames: BLE_V2_MAX_FRAMES_PER_OPERATION,
   });
   operationError = undefined;
   operationStage = undefined;
