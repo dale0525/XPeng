@@ -10,11 +10,16 @@
  * - API Key 仅写：已配置时只展示掩码，绝不回填明文；编辑新 Key 时支持显隐切换；
  * - 真正加密落盘经 `aiConfigStore`（原生 `XpengAiConfig`），本组件不缓存明文。
  *
- * P0-1 加固（测试连接）：
- * - 预留 `onTestConnection` 接缝，供 `#36` 引擎在 `core/ai` 内用加密密钥做真探测；
- * - 无接缝时仅允许用户**输入新 Key** 后才前端直测，绝不用「仅已存密钥」裸发无认证请求误报 401；
- * - `new URL()` 显式拒绝 `search`/`hash`；拒绝 `apiKey` 含 `\r`/`\n`；`fetch` 设 `redirect: 'error'`；
- * - `AbortController` / timer 存 ref 并维护 `requestSeq`，关闭/卸载/新请求时取消，旧回包按序号丢弃；
+ * 测试连接（Issue #36 已接通）：`onTestConnection` 走 `#36` 的 `testAiConnection(draft)`，
+ * 与聊天请求共用同一 OpenAI 客户端/原生 `AiStream` 通道/错误分类；空 Key 时由 `#36` 内部
+ * 安全惰性读取已保存密钥，UI 绝不接触明文 Key。前端不再保留裸 `fetch` 回退路径。
+ *
+ * 边界加固：
+ * - Base URL 解析不复用 RN `URL`，改用显式解析器 `normalizedHttpsOrigin` + `validateAiBaseUrl`，
+ *   拒绝 `?`/`#`、http 与非 https；
+ * - 跨源护栏：已保存密钥但改了不同 https origin 且未输入新 Key 时，拦截「测试连接」与「保存配置」；
+ * - API Key 拒绝全部 ASCII 控制字符（`\u0000-\u001f` / `\u007f`）；
+ * - 测试/保存/清除三按钮共享 `busy` 互斥禁用；
  * - 所有异常统一映射为脱敏中文，绝不回显原始异常文本或响应体。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -35,6 +40,7 @@ import {
   normalizeAiReasoningEffort,
   validateAiBaseUrl,
 } from '@xpeng/protocol/src/ai-config';
+import { normalizedHttpsOrigin } from '../core/ai/tool-engine';
 import { aiConfigStore } from '../core/ai-config-store';
 import { usePalette } from '../core/theme';
 import { Icon } from './icons';
@@ -75,27 +81,32 @@ const SECURITY_LEVELS: ReadonlyArray<{
   { badge: 'L3 禁触', danger: 'high', text: '直线召唤等实体挪车与高危底盘动作，严禁 AI 触碰' },
 ];
 
-type ParsedBaseUrl = { ok: true; normalized: string } | { ok: false; error: string };
+type ParsedBaseUrl =
+  | { ok: true; normalized: string; origin: string }
+  | { ok: false; error: string };
 
 /**
  * 严格解析 https Base URL（在协议 `validateAiBaseUrl` 之上再拒绝 query/fragment）。
- * 归一化为去掉末尾斜杠的 `origin + pathname`，避免 `${baseUrl}/models` 拼出畸形地址。
+ *
+ * 不使用 React Native 的 `URL`（不同引擎实现差异大）：显式拒绝 `?`/`#`，origin 归一
+ * 直接复用 `#36` 导出的显式解析器 `normalizedHttpsOrigin`，并拼接去尾斜杠的路径。
  */
 function parseHttpsBaseUrl(raw: string): ParsedBaseUrl {
   const basic = validateAiBaseUrl(raw);
   if (!basic.ok) return { ok: false, error: basic.error ?? 'Base URL 非法' };
-  let parsed: URL;
-  try {
-    parsed = new URL(raw.trim());
-  } catch {
-    return { ok: false, error: 'Base URL 格式非法' };
-  }
-  if (parsed.protocol !== 'https:') return { ok: false, error: 'Base URL 必须以 https:// 开头' };
-  if (parsed.search) return { ok: false, error: 'Base URL 不能包含查询参数（?）' };
-  if (parsed.hash) return { ok: false, error: 'Base URL 不能包含片段（#）' };
-  const normalized = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
-  return { ok: true, normalized };
+  const text = raw.trim();
+  if (text.includes('?')) return { ok: false, error: 'Base URL 不能包含查询参数（?）' };
+  if (text.includes('#')) return { ok: false, error: 'Base URL 不能包含片段（#）' };
+  const origin = normalizedHttpsOrigin(text);
+  if (!origin) return { ok: false, error: 'Base URL 必须为合法的 https:// 地址' };
+  const afterScheme = text.slice(text.indexOf('://') + 3);
+  const slash = afterScheme.indexOf('/');
+  const path = slash >= 0 ? afterScheme.slice(slash).replace(/\/+$/, '') : '';
+  return { ok: true, normalized: `${origin}${path}`, origin };
 }
+
+/** 跨来源复用已保存密钥的统一拦截文案。 */
+const ORIGIN_CHANGED_MESSAGE = 'Base URL 来源已变更，请先输入新服务商的 API Key 或清除旧配置';
 
 export function AiConfigSheet({
   visible,
@@ -110,8 +121,7 @@ export function AiConfigSheet({
   summary: AiConfigSummary;
   onSaved: (next: AiConfigSummary) => void;
   onCleared: () => void;
-  /** 可选接缝：由 `#36` 引擎用加密密钥做真探测（含模型与思考强度验证）。 */
-  onTestConnection?: (draft: AiProviderConfig) => Promise<AiTestResult>;
+  onTestConnection: (draft: AiProviderConfig) => Promise<AiTestResult>;
 }): React.JSX.Element {
   const palette = usePalette();
 
@@ -127,33 +137,19 @@ export function AiConfigSheet({
   const [clearing, setClearing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
 
-  const abortRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const requestSeqRef = useRef(0);
   /** 用户是否已手动编辑过表单：编辑期间不被外部摘要刷新覆盖。 */
   const dirtyRef = useRef(false);
 
-  /** 取消在途请求（关闭 / 卸载 / 发起新请求时）。 */
-  const cancelInflight = useCallback((): void => {
+  /** 作废在途测试请求的回包（关闭 / 卸载 / 发起新请求时）——#36 负责真实超时与取消。 */
+  const invalidateInflight = useCallback((): void => {
     requestSeqRef.current += 1;
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (abortRef.current) {
-      try {
-        abortRef.current.abort();
-      } catch {
-        // 忽略 abort 异常。
-      }
-      abortRef.current = null;
-    }
   }, []);
 
   // 打开时或外部摘要在未编辑状态下变化时回填（已配置回填除密钥外的字段；未配置回填默认预设）。
   useEffect(() => {
     if (!visible) {
-      cancelInflight();
+      invalidateInflight();
       dirtyRef.current = false;
       return;
     }
@@ -177,17 +173,25 @@ export function AiConfigSheet({
     summary.baseUrl,
     summary.model,
     summary.reasoningEffort,
-    cancelInflight,
+    invalidateInflight,
   ]);
 
-  // 卸载时取消在途请求。
-  useEffect(() => () => cancelInflight(), [cancelInflight]);
+  // 卸载时作废在途回包。
+  useEffect(() => () => invalidateInflight(), [invalidateInflight]);
 
   const parsedBase = parseHttpsBaseUrl(baseUrl);
   const urlInvalid = baseUrl.trim().length > 0 && !parsedBase.ok;
   const preset = getAiProviderPreset(providerId);
   const effortSupported = preset ? preset.reasoningEfforts.includes(reasoningEffort) : true;
   const statusConfigured = summary.configured;
+  /** 跨源守卫：已保存密钥 + 改了不同 https origin + 未输入新 Key → 拦住测试/保存。 */
+  const originChangedBlocked =
+    summary.hasApiKey &&
+    !apiKeyInput.trim() &&
+    parsedBase.ok &&
+    (normalizedHttpsOrigin(summary.baseUrl) ?? null) !== parsedBase.origin;
+  /** 三个操作按钮共享互斥态：任一在途时全部禁用，防重入。 */
+  const busy = testing || saving || clearing;
 
   const applyPreset = (id: AiProviderPresetId): void => {
     const next = getAiProviderPreset(id);
@@ -208,13 +212,21 @@ export function AiConfigSheet({
     if (!effortSupported) {
       return `当前服务商预设不支持思考强度「${reasoningEffort}」，请改选受支持的档位`;
     }
-    if (/[\r\n]/.test(apiKeyInput)) return 'API Key 不能包含换行或控制字符';
-    if (!apiKeyInput.trim() && !summary.hasApiKey) return '请先填写 API Key';
+    if (/[\u0000-\u001f\u007f]/.test(apiKeyInput)) {
+      return 'API Key 不能包含控制字符';
+    }
+    if (summary.hasApiKey && !apiKeyInput.trim()) {
+      if ((normalizedHttpsOrigin(summary.baseUrl) ?? null) !== parsed.origin) {
+        return ORIGIN_CHANGED_MESSAGE;
+      }
+    } else if (!apiKeyInput.trim()) {
+      return '请先填写 API Key';
+    }
     return null;
   };
 
   const runTestConnection = async (): Promise<void> => {
-    if (testing) return;
+    if (busy) return;
     const invalid = validateInputs();
     if (invalid) {
       setTest({ kind: 'failed', text: invalid });
@@ -227,94 +239,40 @@ export function AiConfigSheet({
     }
     const key = apiKeyInput.trim();
 
-    // 有引擎接缝：交给 #36 用加密密钥探测（含模型与思考强度验证）。
-    if (onTestConnection) {
-      const seq = requestSeqRef.current + 1;
-      requestSeqRef.current = seq;
-      setTesting(true);
-      setTest({ kind: 'testing', text: '正在测试连接…' });
-      try {
-        const result = await onTestConnection({
-          providerId,
-          baseUrl: parsed.normalized,
-          model: model.trim(),
-          reasoningEffort,
-          ...(key ? { apiKey: key } : {}),
-        });
-        if (seq !== requestSeqRef.current || !visible) return;
-        if (result.ok) {
-          setTest({
-            kind: 'success',
-            text: `连接成功${typeof result.latencyMs === 'number' ? ` · 延迟 ${result.latencyMs} ms` : ''} · 模型响应正常`,
-          });
-        } else {
-          setTest({ kind: 'failed', text: TEST_ERROR_TEXT[result.errorCode ?? 'unknown'] });
-        }
-      } catch {
-        if (seq === requestSeqRef.current && visible) {
-          setTest({ kind: 'failed', text: TEST_ERROR_TEXT.unknown });
-        }
-      } finally {
-        if (seq === requestSeqRef.current) setTesting(false);
-      }
-      return;
-    }
-
-    // 无引擎接缝：绝不用「仅已存密钥」裸发无认证请求。
-    if (!key) {
-      setTest({
-        kind: 'failed',
-        text: summary.hasApiKey
-          ? '已保存密钥需引擎接入后验证，或先输入新 Key 测试'
-          : '请先填写 API Key',
-      });
-      return;
-    }
-
-    cancelInflight();
+    // 已接通 #36 真引擎：同一 OpenAI 客户端/原生 AiStream 通道/错误分类；
+    // 空 Key 时由 #36 内部安全惰性读取已保存密钥（同源校验在引擎内再次强制），UI 不接触明文。
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
     setTesting(true);
     setTest({ kind: 'testing', text: '正在测试连接…' });
-    const startedAt = Date.now();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    timerRef.current = setTimeout(() => controller.abort(), 8000);
     try {
-      const res = await fetch(`${parsed.normalized}/models`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${key}` },
-        signal: controller.signal,
-        // RN 的 RequestInit 类型未声明 redirect，运行时透传；断言绕过多余属性检查。
-        redirect: 'error',
-      } as RequestInit);
-      if (seq !== requestSeqRef.current || !visible) return;
-      const latency = Date.now() - startedAt;
-      if (res.ok) {
-        setTest({ kind: 'success', text: `连接成功 · 延迟 ${latency} ms · 模型响应正常` });
-      } else if (res.status === 401 || res.status === 403) {
-        setTest({ kind: 'failed', text: TEST_ERROR_TEXT.auth });
-      } else {
-        setTest({ kind: 'failed', text: `服务端返回 HTTP ${res.status}，请检查 Base URL 或模型名` });
-      }
-    } catch (error) {
-      if (seq !== requestSeqRef.current || !visible) return;
-      const name = (error as { name?: string })?.name;
-      setTest({
-        kind: 'failed',
-        text: name === 'AbortError' ? '请求超时或已取消，请重试' : TEST_ERROR_TEXT.network,
+      const result = await onTestConnection({
+        providerId,
+        baseUrl: parsed.normalized,
+        model: model.trim(),
+        reasoningEffort,
+        ...(key ? { apiKey: key } : {}),
       });
-    } finally {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
+      if (seq !== requestSeqRef.current || !visible) return;
+      if (result.ok) {
+        setTest({
+          kind: 'success',
+          text: `连接成功${typeof result.latencyMs === 'number' ? ` · 延迟 ${result.latencyMs} ms` : ''} · 模型响应正常`,
+        });
+      } else {
+        setTest({ kind: 'failed', text: TEST_ERROR_TEXT[result.errorCode ?? 'unknown'] });
       }
+    } catch {
+      if (seq === requestSeqRef.current && visible) {
+        setTest({ kind: 'failed', text: TEST_ERROR_TEXT.unknown });
+      }
+    } finally {
       if (seq === requestSeqRef.current) setTesting(false);
     }
   };
 
   const saveConfig = async (): Promise<void> => {
-    if (saving) return;
+    if (busy) return;
     const invalid = validateInputs();
     if (invalid) {
       setTest({ kind: 'failed', text: invalid });
@@ -358,7 +316,7 @@ export function AiConfigSheet({
   };
 
   const clearConfig = async (): Promise<void> => {
-    if (clearing) return;
+    if (busy) return;
     if (!confirmClear) {
       setConfirmClear(true);
       return;
@@ -456,7 +414,7 @@ export function AiConfigSheet({
                 className="h-11 flex-row items-center rounded border px-3"
                 style={{
                   backgroundColor: palette['surface-dim'],
-                  borderColor: urlInvalid ? palette.error : palette['outline-variant'],
+                  borderColor: urlInvalid || originChangedBlocked ? palette.error : palette['outline-variant'],
                 }}>
                 <TextInput
                   testID="ai-base-url"
@@ -479,6 +437,13 @@ export function AiConfigSheet({
                   className="text-[11px] font-label mt-1"
                   style={{ color: palette.error }}>
                   {parsedBase.ok ? '' : parsedBase.error}
+                </Text>
+              ) : originChangedBlocked ? (
+                <Text
+                  testID="ai-origin-change-hint"
+                  className="text-[11px] font-label mt-1"
+                  style={{ color: palette.error }}>
+                  {ORIGIN_CHANGED_MESSAGE}
                 </Text>
               ) : null}
             </View>
@@ -617,14 +582,14 @@ export function AiConfigSheet({
                 onPress={() => {
                   void runTestConnection();
                 }}
-                disabled={testing || saving || urlInvalid}
+                disabled={busy || urlInvalid}
                 accessibilityRole="button"
                 accessibilityLabel="测试连接"
                 className="flex-1 h-11 rounded items-center justify-center border active:translate-y-[1px]"
                 style={{
                   backgroundColor: palette['surface-container-low'],
                   borderColor: palette['outline-variant'],
-                  opacity: testing || saving || urlInvalid ? 0.45 : 1,
+                  opacity: busy || urlInvalid ? 0.45 : 1,
                 }}>
                 <Text className="text-[13px] font-label text-on-surface">测试连接</Text>
               </Pressable>
@@ -633,13 +598,13 @@ export function AiConfigSheet({
                 onPress={() => {
                   void saveConfig();
                 }}
-                disabled={saving || testing || urlInvalid}
+                disabled={busy || urlInvalid}
                 accessibilityRole="button"
                 accessibilityLabel="保存配置"
                 className="flex-1 h-11 rounded items-center justify-center active:translate-y-[1px]"
                 style={{
                   backgroundColor: palette.primary,
-                  opacity: saving || testing || urlInvalid ? 0.45 : 1,
+                  opacity: busy || urlInvalid ? 0.45 : 1,
                 }}>
                 <Text className="text-[13px] font-label font-bold text-on-primary">
                   {saving ? '保存中…' : '保存配置'}
@@ -653,11 +618,11 @@ export function AiConfigSheet({
               onPress={() => {
                 void clearConfig();
               }}
-              disabled={clearing}
+              disabled={busy}
               accessibilityRole="button"
               accessibilityLabel={confirmClear ? '再次点击确认清除' : '清除已保存配置'}
               className="w-full h-11 rounded items-center justify-center border border-dashed active:translate-y-[1px]"
-              style={{ borderColor: palette.error, opacity: clearing ? 0.45 : 1 }}>
+              style={{ borderColor: palette.error, opacity: busy ? 0.45 : 1 }}>
               <Text className="text-[13px] font-label" style={{ color: palette.error }}>
                 {clearing ? '清除中…' : confirmClear ? '再次点击确认清除全部配置' : '清除已保存配置'}
               </Text>

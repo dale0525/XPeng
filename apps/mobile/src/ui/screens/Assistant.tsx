@@ -278,6 +278,11 @@ export function AssistantScreen({
     setSettledConfirm(null);
   }, [vehicle.vin]);
 
+  // 未配置（或刚清除配置）时同步清掉已结算历史，避免同车重配后残留旧确认记录。
+  useEffect(() => {
+    if (!summary.configured) setSettledConfirm(null);
+  }, [summary.configured]);
+
   const showComposer = summary.configured && !legacyUnsupported;
   const quickPrompts = buildQuickPrompts(caps, trunkSupported);
   const hasConversation = state.messages.length > 0 || state.steps.length > 0 || state.pendingConfirmation !== null;

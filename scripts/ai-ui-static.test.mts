@@ -7,8 +7,9 @@
  * 守这些事实：
  *  1) `App.tsx` 显式 4 Tab 分支（车控 / 状态 / 助手 / 设置），不再有兜底 else；
  *  2) 切车（含演示态提前 return 分支）与登出路径对 AI 控制器做会话隔离；
- *  3) 设置页 `03.7 // AI 车控助手` 落在 `03.6` 之后、`04` 之前；
- *  4) AI 模型配置页含 6 档思考强度、HTTPS 校验、统一 h-11 输入容器；
+ *  3) 设置页与 PR #39 四组重排融洽：AI 入口落在「偏好与扩展」组，且不带回旧 `NN //` 编号；
+ *  4) AI 模型配置页含 6 档思考强度、HTTPS origin 显式解析、统一 h-11 输入容器、
+ *     真实 `testAiConnection` 接线、跨源 Base URL 护栏与三按钮共享 `busy` 互斥；
  *  5) 新增 UI 文件零硬编码 hex、零动态拼接 className、零引号型车型码字面量、零「三代」字样、
  *     零渐变阴影；所用图标均存在于 `Icon` 映射；
  *  6) 6 份定稿设计 HTML 已归档到 `docs/design/`。
@@ -87,7 +88,11 @@ test('切车（含演示态提前 return）与登出路径隔离 AI 会话', () 
   const app = read(APP);
   // 真实契约：#35 冻结的 AiController 以 onVehicleChanged(vin) 承担 setActiveVehicle 语义，
   // 以 reset() 承担 clear('logout') 语义（无 setActiveVehicle/clear 方法）。
-  assert.match(app, /import \{ createAiController \} from '\.\/src\/core\/ai'/, '未引入 createAiController');
+  assert.match(
+    app,
+    /import \{[^}]*\bcreateAiController\b[^}]*\} from '\.\/src\/core\/ai'/,
+    '未引入 createAiController',
+  );
   assert.match(app, /createAiController\(\{\s*getConfigSummary:/, '未按真实签名实例化控制器');
   // 演示态提前 return 分支与真实分支都要隔离（共两处 onVehicleChanged 调用）。
   const calls = app.match(/aiController\.onVehicleChanged\(/g) ?? [];
@@ -113,18 +118,24 @@ test('切车（含演示态提前 return）与登出路径隔离 AI 会话', () 
   assert.match(app, /setAiConfigSheetVisible\(false\)/, '登出/失效未关闭 AI 配置弹窗');
 });
 
-test('设置页 03.7 // AI 车控助手位于 03.6 之后、04 之前', () => {
+test('设置页 AI 入口融入 PR #39 四组重排（偏好与扩展）且不带回旧编号', () => {
   const src = read(SETTINGS);
-  const s035 = src.indexOf('03.5 // 蓝牙数字钥匙');
-  const s036 = src.indexOf('03.6 // 多车型适配实验室');
-  const s037 = src.indexOf('03.7 // AI 车控助手');
-  const s04 = src.indexOf('04 // 靠近自动解闭锁');
-  assert.ok(s035 > 0, '缺少 03.5');
-  assert.ok(s036 > s035, '缺少 03.6');
-  assert.ok(s037 > s036, '03.7 必须在 03.6 之后');
-  assert.ok(s04 > s037, '03.7 必须在 04 之前');
-  assert.match(src, /testID="settings-open-ai-assistant"/, '缺少设置入口 testID');
+  const gVehicles = src.indexOf('<Group label="车辆与钥匙">');
+  const gPrefs = src.indexOf('<Group label="偏好与扩展">');
+  const gArchive = src.indexOf('<Group label="车辆档案与账户">');
+  const gDiag = src.indexOf('<Group label="诊断与关于">');
+  assert.ok(gVehicles > 0, '缺少「车辆与钥匙」分组');
+  assert.ok(gPrefs > gVehicles, '「偏好与扩展」必须在「车辆与钥匙」之后');
+  assert.ok(gArchive > gPrefs, '「车辆档案与账户」必须在「偏好与扩展」之后');
+  assert.ok(gDiag > gArchive, '「诊断与关于」必须在「车辆档案与账户」之后');
+  // AI 入口必须位于「偏好与扩展」组内（在下一组开始之前）。
+  const entry = src.indexOf('testID="settings-open-ai-assistant"');
+  assert.ok(entry > gPrefs, 'AI 车控助手入口必须在「偏好与扩展」组内');
+  assert.ok(entry < gArchive, 'AI 车控助手入口不得出现在后续分组中');
   assert.match(src, /onOpenAiConfig/, '设置入口未接打开配置回调');
+  // 不把 PR #39 已去掉的旧 `NN //` 分组风格带回。
+  assert.ok(!/03\.7 \/\//.test(src), '不得恢复旧 03.7 // 编号风格');
+  assert.ok(!/Section title="03\.7/.test(src), '不得使用旧编号 Section 包裹 AI 入口');
 });
 
 test('AI 模型配置页含 6 档思考强度、HTTPS 校验、统一 h-11', () => {
@@ -171,13 +182,17 @@ test('新增 UI 文件所用图标均存在于 Icon 映射', () => {
   assert.deepEqual(missing, [], `缺失字形：${missing.join(', ')}`);
 });
 
-test('底部导航第 4 Tab「助手」已接入（components.tsx）', () => {
+test('底部导航第 4 Tab「助手」已接入且保留 PR #39 顶部橙条风格（components.tsx）', () => {
   const components = read(join(ROOT, 'apps/mobile/src/ui/components.tsx'));
   assert.match(components, /export type TabKey = 'control' \| 'status' \| 'assistant' \| 'settings'/);
   const tabAt = components.indexOf("key: 'assistant', label: '助手'");
   const settingsTabAt = components.indexOf("key: 'settings', label: '设置'");
   assert.ok(tabAt > 0, '缺少 assistant Tab 定义');
   assert.ok(settingsTabAt > tabAt, 'assistant Tab 必须排在设置之前');
+  // PR #39：去反色，改顶部 2px 橙条 + 高亮；四等分 flex-1 保留。
+  assert.match(components, /className="absolute top-0 left-0 right-0 h-\[2px\]"/, '缺少顶部 2px 橙条');
+  assert.match(components, /backgroundColor: palette\.accent/, '橙条未使用 accent Token');
+  assert.match(components, /className="flex-1 items-center justify-center active:translate-y-\[1px\]"/, 'Tab 未四等分');
 });
 
 test('font-icon 节点只渲染 Icon.* 字形（无裸 Unicode 豆腐块）', () => {
@@ -200,6 +215,12 @@ test('助手页关键状态与交互已覆盖（流式光标 / 停止 / 老款�
   assert.match(src, /ai-step-progress/, '缺少多步执行进行卡');
   // 确认卡挂载必须带 ticketId key，避免复用旧卡倒计时。
   assert.match(src, /key=\{state\.pendingConfirmation\.ticket\.ticketId\}/, '确认卡未以 ticketId 作 key');
+  // R2 P2-3：未配置时同步清掉本地已结算确认历史，防同车重配后残留。
+  assert.match(
+    src,
+    /if \(!summary\.configured\) setSettledConfirm\(null\)/,
+    '未配置时未清空 settledConfirm 历史',
+  );
 });
 
 test('AI 模型配置页三个输入容器统一 h-11，含 L0–L3 安全分级文案', () => {
@@ -215,16 +236,56 @@ test('AI 模型配置页三个输入容器统一 h-11，含 L0–L3 安全分级
   assert.match(src, /禁触/, '缺少 L3 禁触说明');
 });
 
-test('AI 模型配置页测试连接接缝与脱敏红线', () => {
+test('AI 模型配置页已接通 #36 真实 testAiConnection，无裸 fetch 回退', () => {
+  const app = read(APP);
   const src = read(AI_CONFIG);
-  assert.match(src, /onTestConnection/, '缺少 onTestConnection 接缝');
-  assert.match(src, /redirect: 'error'/, 'fetch 未禁止重定向跟随');
-  assert.match(src, /requestSeqRef/, '缺少请求序号防串包');
-  assert.match(src, /AbortController/, '缺少超时中断');
-  // 绝不回显原始异常信息（error.message）或响应体。
+  // App 接线：导入并注入 testAiConnection(draft)。
+  assert.match(
+    app,
+    /import \{ createAiController, testAiConnection \} from '\.\/src\/core\/ai'/,
+    'App 未引入 testAiConnection',
+  );
+  assert.match(app, /onTestConnection=\{\(draft\) => testAiConnection\(draft\)\}/, 'App 未接通 onTestConnection');
+  // 配置页：onTestConnection 为必填接缝，调用 #36 引擎。
+  assert.match(src, /onTestConnection: \(draft: AiProviderConfig\) => Promise<AiTestResult>/, 'onTestConnection 应为必填实接缝');
+  assert.ok(!/onTestConnection\?:/.test(src), 'onTestConnection 不应再是可选的旧接缝');
+  assert.match(src, /await onTestConnection\(\{/, '测试连接未调用注入的 #36 引擎');
+  // 裸 fetch 回退路径已按最小充分原则清理。
+  assert.ok(!/\bfetch\(/.test(src), '不得保留裸 fetch 回退路径');
+  assert.ok(!/AbortController/.test(src), '不得自建 AbortController（应由 #36 管理）');
+  assert.ok(!/redirect: 'error'/.test(src), '不得保留已废弃的 fetch redirect 选项');
   assert.ok(!/error\.message/.test(src), '不得回显 error.message');
   assert.ok(!/\.text\(\)/.test(src), '不得读取/回显响应体');
-  assert.match(src, /已保存密钥需引擎接入后验证/, '缺少已存密钥需引擎验证的中文提示');
+});
+
+test('AI 模型配置页三项边界收口（跨源护栏 / 全控制字符 / busy 互斥）', () => {
+  const src = read(AI_CONFIG);
+  // 复用 #36 显式 origin 归一（不用 RN 脆弱的 URL）。
+  assert.match(src, /import \{ normalizedHttpsOrigin \} from '\.\.\/core\/ai\/tool-engine'/, '未复用显式 origin 归一');
+  assert.ok(!/new URL\(/.test(src), '不得依赖 RN 的 new URL()');
+  assert.match(src, /ORIGIN_CHANGED_MESSAGE/, '缺少跨源变更拦截文案');
+  assert.match(src, /Base URL 来源已变更/, '缺少跨源变更中文提示');
+  assert.match(src, /testID="ai-origin-change-hint"/, '缺少跨源变更行内提示');
+  assert.match(src, /originChangedBlocked/, '缺少跨源拦截派生量');
+  // API Key 全 ASCII 控制字符拦截。
+  assert.ok(src.includes('[\\u0000-\\u001f\\u007f]'), '缺少全 ASCII 控制字符校验');
+  assert.ok(!/\[\\r\\n\]/.test(src), '仍残留旧 CRLF 校验');
+  // 三按钮共享 busy 互斥禁用。
+  assert.match(src, /const busy = testing \|\| saving \|\| clearing/, '未定义三态共享 busy');
+  assert.match(src, /disabled=\{busy \|\| urlInvalid\}/, '测试/保存未按 busy 禁用');
+  assert.match(src, /disabled=\{busy\}/, '清除未按 busy 禁用');
+});
+
+test('App 已为 #36 控制器接线车辆上下文与最新读数', () => {
+  const app = read(APP);
+  assert.match(app, /const aiRuntimeContext/, '缺少模块级 AI 运行时上下文 holder');
+  assert.match(app, /vehicleProvider: \(\) => \{/, '未注入 vehicleProvider');
+  assert.match(app, /getVehicleStatus: \(\) => aiRuntimeContext\.status/, '未注入 getVehicleStatus');
+  assert.match(app, /aiRuntimeContext\.uid = session\.kind === 'active'/, '未同步登录账号 uid');
+  assert.match(app, /aiRuntimeContext\.isOwner = profile !== null && profile\.type === 1/, '未同步车主身份');
+  // 模块级单例：不得再出现 useMemo 创建或 dispose 清理。
+  assert.ok(!/aiController\.dispose\(\)/.test(app), '单例不得 dispose');
+  assert.ok(!/useMemo\(\s*\(\) => createAiController/.test(app), '不得用 useMemo 重建控制器');
 });
 
 test('6 份定稿设计 HTML 已归档 docs/design/', () => {

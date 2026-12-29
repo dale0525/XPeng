@@ -118,7 +118,7 @@ import { AdbPushSheet } from './src/ui/screens/AdbPushSheet';
 import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
 import { AssistantScreen } from './src/ui/screens/Assistant';
 import { AiConfigSheet } from './src/ui/AiConfigSheet';
-import { createAiController } from './src/core/ai';
+import { createAiController, testAiConnection } from './src/core/ai';
 import { aiConfigStore } from './src/core/ai-config-store';
 import type { AiConfigSummary, AiControllerState } from '@xpeng/protocol/src/ai-contracts';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
@@ -180,14 +180,42 @@ const demo: typeof import('./src/core/demo/demo-bootstrap') | null =
   __DEV__ ? require('./src/core/demo/demo-bootstrap') : null;
 
 /**
+ * #36 AI 引擎运行时上下文（模块级 holder）。
+ *
+ * `createAiController` 是模块级单例，无法闭包组件 state；由 `AppContent` 在车辆/读数/
+ * 账号/车主身份变化时同步到这份 holder，供引擎每次发消息与工具调用读取当前车况。
+ */
+const aiRuntimeContext: {
+  vehicle: Vehicle | null;
+  status: VehicleStatus | null;
+  uid: number | null;
+  isOwner: boolean;
+} = { vehicle: null, status: null, uid: null, isOwner: false };
+
+/**
  * AI 车控助手控制器：模块级单例（与 `carLink`/`sessionStore` 同模式）。
  *
  * 不能用 `useMemo` + 独立 `dispose()`：React StrictMode / Offscreen 重挂载会先执行
  * cleanup 触发 `dispose()`（清空监听器且不可逆），useMemo 却不重建，重挂载后便订阅到
  * 已销毁实例。提升为单例后只做 subscribe/unsubscribe，永远不 dispose。
+ *
+ * 依赖接线（#36）：`vehicleProvider` 提供当前车（含 vin / vehicleTypeCode / function /
+ * permissions / equipment）、最新读数；`getVehicleStatus` 在每次工具调用时取最新遥测；
+ * 明文 Key 仍由 `#36` 默认惰性读取 `aiConfigStore`，UI 不接触明文。
  */
 const aiController = createAiController({
   getConfigSummary: () => aiConfigStore.getConfigSummary(),
+  vehicleProvider: () => {
+    const current = aiRuntimeContext.vehicle;
+    if (!current) return null;
+    return {
+      vehicle: current,
+      status: aiRuntimeContext.status,
+      ...(aiRuntimeContext.uid !== null ? { uid: aiRuntimeContext.uid } : {}),
+      isOwner: aiRuntimeContext.isOwner,
+    };
+  },
+  getVehicleStatus: () => aiRuntimeContext.status,
 });
 
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
@@ -523,6 +551,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
   // AI 控制器：只做订阅/退订（单例永不 dispose），避免 StrictMode 销毁竞态。
   useEffect(() => aiController.subscribe(setAiState), []);
+  // #36 引擎运行时上下文同步：当前车 / 最新读数 / 登录账号 uid / 车主身份。
+  useEffect(() => {
+    aiRuntimeContext.vehicle = vehicle;
+    aiRuntimeContext.status = status;
+    aiRuntimeContext.uid = session.kind === 'active' ? session.session.uid : null;
+    aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
+  }, [vehicle, status, session, profile]);
   const refreshAiSeqRef = useRef(0);
   const refreshAiConfig = useCallback(async (): Promise<void> => {
     // 仅在原生模块可用时覆写摘要：无原生模块降级路径下，切 Tab 会读回 UNSET 覆盖刚保存的摘要。
@@ -2062,10 +2097,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
           />
         ) : tab === 'settings' ? (
           <SettingsScreen
+            vehicle={vehicle}
             bottomInset={52 + insets.bottom + 12}
             onOpenAdbPush={onOpenAdbPush}
             session={session.session}
-            vehicle={vehicle}
             aiConfigSummary={aiConfigSummary}
             onOpenAiConfig={() => setAiConfigSheetVisible(true)}
             capabilityVehicle={capabilityVehicle ?? vehicle}
@@ -2255,6 +2290,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
           aiController.clearConversation();
           void refreshAiConfig();
         }}
+        onTestConnection={(draft) => testAiConnection(draft)}
       />
       <UpdateChangelogModal
         visible={changelogVisible}
