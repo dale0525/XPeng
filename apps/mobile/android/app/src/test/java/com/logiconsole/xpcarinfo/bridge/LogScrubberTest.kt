@@ -472,4 +472,30 @@ class LogScrubberTest {
         assertTrue(geoLine, geoLine.contains("lon=***"))
         assertTrue(geoLine, geoLine.contains("粤**"))
     }
+
+    @Test
+    fun byokKeysAndSkShapeAreErased() {
+        // BYOK：API Key / OpenAI Key / Base URL / endpoint 与裸 sk-* 密钥形状都必须擦除。
+        val sk = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        val cases = mapOf(
+            "apiKey" to sk,
+            "api_key" to sk,
+            "openaiKey" to ("sk-or-v1-" + "0123456789abcdef0123456789abcdef"),
+            "baseUrl" to "https://api.deepseek.com/v1",
+            "base_url" to "https://api.openai.com/v1",
+            "endpoint" to "https://ark.cn-beijing.volces.com/api/v3",
+        )
+        for ((key, value) in cases) {
+            val line = LogScrubber.scrubLine("llm: $key=$value tail=ok")
+            assertFalse("$key 的值仍原文：$line", line.contains(value))
+            assertTrue("$key 没被擦成 ***：$line", line.contains("$key=***"))
+            assertTrue("尾部字段不该被连带擦掉：$line", line.contains("tail=ok"))
+        }
+        // 裸 sk-*（无键名）也要擦。
+        val bare = LogScrubber.scrubLine("upstream failed using $sk now")
+        assertFalse(bare, bare.contains(sk))
+        assertTrue(bare, bare.contains("sk:***"))
+        // 普通带连字符文本不能被误伤。
+        assertEquals("task-list openness", LogScrubber.scrubLine("task-list openness"))
+    }
 }

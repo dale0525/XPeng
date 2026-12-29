@@ -16,6 +16,7 @@
 import { NativeModules } from 'react-native';
 import { toHex } from '@xpeng/protocol/src/bytes';
 import { straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
 import { RpaSession, type SummonDirection } from './summon-session';
 import { bleLink } from './ble';
 import { diagLog } from './diag';
@@ -53,7 +54,7 @@ const session = new RpaSession({
     if (!bridge) throw new Error('未找到原生 BLE 模块（NativeModules.XpengBle 为空）');
     const mac = bleLink.currentMac();
     if (!mac) throw new Error('没有已准备的车辆：蓝牙钥匙尚未就绪');
-    await bridge.write(mac, toHex(frame));
+    await authorizedBleWrite({ channel: 'summon' }, () => bridge.write(mac, toHex(frame)));
   },
   startTicker(everyMs, tick) {
     const id = setInterval(tick, everyMs);

@@ -17,6 +17,7 @@ import { sessionStore } from './session';
 import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } from './ble-connect';
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
+import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
 import { bleKeyEnabledKey, expRangingKey, parseExpEnabled } from './storage-keys';
 import { captureNativeBleTrace, recordRangingSummary } from './health-snapshot-store';
@@ -95,7 +96,8 @@ class NativeBleTransport implements BleTransport {
   }
   write(data: Uint8Array) {
     this.writesSent += 1;
-    return bridge.write(this.mac, toHex(data));
+    // 统一 BLE 写帧安全出口：human 直通，agent 需一次性允许标记（见 ai-control-gate）。
+    return authorizedBleWrite({ channel: 'ble-v2' }, () => bridge.write(this.mac, toHex(data)));
   }
   disconnect() { return bridge.disconnect(this.mac); }
   onData(callback: (data: Uint8Array) => void) {

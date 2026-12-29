@@ -185,6 +185,13 @@ const SENSITIVE_KEYS = [
   'username',
   'clientId',
   'deviceId',
+  // BYOK / 大模型接入：API Key、OpenAI Key、自定义接入点与 Base URL。
+  'apiKey',
+  'api_key',
+  'openaiKey',
+  'endpoint',
+  'baseUrl',
+  'base_url',
   // 多车诊断最常被顺手拼进来的标识：uid / 收件人 / 车牌 / 车钥匙 MAC / 签名 / 票 / 直播地址。
   'uid',
   'xp-uid',
@@ -302,6 +309,8 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***');
     // ③ 裸 JWT（header.payload.signature，header 恒以 eyJ 开头）：不带 Bearer 前缀时也要擦。
     out = out.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, 'jwt:***');
+    // ③b BYOK 密钥形状：`sk-` 开头、后跟 ≥16 位 [A-Za-z0-9_-]。裸 Key（无键名）也必须擦。
+    out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk:***');
     // ④ 键值对形式的令牌/密钥/标识：整段值擦成 ***。键名前必须不是字母数字与连字符
     //   （`(?<![\w-])`），否则 `xp-uid` 会被 `uid` 的子匹配先吃掉一半。
     out = out.replace(

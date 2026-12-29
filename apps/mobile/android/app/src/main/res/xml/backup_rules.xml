@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 11 及以下的完整备份规则：显式排除 BYOK 加密配置（`sharedprefs/xpeng_ai.xml`），
+  避免密文随云备份/换机迁移离开设备。与 data_extraction_rules.xml 覆盖同一目标。
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="xpeng_ai.xml" />
+</full-backup-content>

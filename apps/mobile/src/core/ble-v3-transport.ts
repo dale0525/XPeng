@@ -13,6 +13,7 @@
  */
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes.ts';
 import { unpackV3Message } from '@xpeng/protocol/src/ble-v3-codec.ts';
+import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate.ts';
 import type { V3Peripheral } from '@xpeng/protocol/src/ble-v3-types.ts';
 import type { V3LinkService } from '@xpeng/protocol/src/health-ranging-types.ts';
 import type {
@@ -178,7 +179,7 @@ export function createV3NativeTransport(bridge: V3BleBridge): V3TransportLike {
       const bytes = fromHex(hex);
       const mtu = currentTopology?.negotiatedMtu;
       if (!frameFitsNegotiatedMtu(bytes.length, mtu)) throw new V3MtuTooSmallError();
-      await bridge.write(currentMac, hex);
+      await authorizedBleWrite({ channel: 'ble-v3' }, () => bridge.write(currentMac, hex));
     },
     onData(cb: (hex: string) => void): () => void {
       listeners.add(cb);

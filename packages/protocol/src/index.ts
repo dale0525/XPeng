@@ -25,3 +25,9 @@ export * from './ble-v2-reply.ts';
 export * from './ble-v2-routing.ts';
 export * from './ble-v2-verify.ts';
 export * from './cloud-capability.ts';
+
+// AI 车控助手共享契约与安全闸（Issue #35）。
+export * from './ai-contracts.ts';
+export * from './ai-control-gate.ts';
+export * from './llm-status-projection.ts';
+export * from './ai-config.ts';

@@ -40,6 +40,11 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     override fun getName() = "XpengBle"
     private val handler = Handler(Looper.getMainLooper())
     /**
+     * AI agent 写帧的一次性允许标记去重集（防重复消费）。
+     * human 写帧不参与；只有显式 `writeWithOrigin(..., "agent", allowance, ...)` 才校验。
+     */
+    private val consumedWriteAllowances: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    /**
      * 诊断日志导出/分享的 IO 线程。
      *
      * 日志文件最大 16 MB，在主线程复制会卡界面甚至 ANR。Promise 可以从工作线程
@@ -912,8 +917,25 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         }
         p.resolve(result)
     } }
-    @ReactMethod fun write(mac: String, hex: String, p: Promise) { handler.post {
+    @ReactMethod fun write(mac: String, hex: String, p: Promise) = writeFrame(mac, hex, "human", null, p)
+
+    /**
+     * 带 origin 通道兜底的写帧（AI agent 走这条；兼容既有 `write(mac, hex, p)` 签名）。
+     *
+     * - origin 缺省/`human`：直通，零行为回归；
+     * - origin `agent`：必须携带非空一次性允许标记 `allowance`，且不得重复消费。
+     * 无论哪条路径都绝不打印帧明文（只记字节数）。
+     */
+    @ReactMethod fun writeWithOrigin(mac: String, hex: String, origin: String?, allowance: String?, p: Promise) {
+        writeFrame(mac, hex, origin ?: "human", allowance, p)
+    }
+
+    private fun writeFrame(mac: String, hex: String, origin: String, allowance: String?, p: Promise) { handler.post {
         if (!ready(p)) return@post
+        if (origin.equals("agent", ignoreCase = true)) {
+            if (allowance.isNullOrEmpty()) { p.reject("E_ORIGIN", "agent 写帧缺少一次性允许标记"); return@post }
+            if (!consumedWriteAllowances.add(allowance)) { p.reject("E_REPLAY", "一次性允许标记已消费"); return@post }
+        }
         val link = linkOrReject(mac, p) ?: return@post
         if (link.gatt == null || link.writer == null || link.connecting != null) { p.reject("E_NOT_READY", "BLE not subscribed"); return@post }
         if (hex.isEmpty() || hex.length % 2 != 0 || !hex.all { it.digitToIntOrNull(16) != null }) {

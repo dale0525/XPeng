@@ -12,6 +12,7 @@
 
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes';
+import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
 import type { PileTransport } from '@xpeng/protocol/src/pile-session';
 import { PileSession, generateHandshakeMaterial } from '@xpeng/protocol/src/pile-session';
 
@@ -76,7 +77,7 @@ class PileNativeTransport implements PileTransport {
   }
 
   write(frame: Uint8Array): Promise<void> {
-    return bridge.write(this.mac, toHex(frame));
+    return authorizedBleWrite({ channel: 'pile' }, () => bridge.write(this.mac, toHex(frame)));
   }
 
   nextNotification(timeoutMs = 5000): Promise<Uint8Array> {

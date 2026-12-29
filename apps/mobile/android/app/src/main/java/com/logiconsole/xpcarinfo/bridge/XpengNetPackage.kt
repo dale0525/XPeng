@@ -14,6 +14,7 @@ class XpengNetPackage : ReactPackage {
             XpengWifiLocationModule(ctx),
             XpengWatchModule(ctx),
             XpengAdbPushModule(ctx),
+            AiConfigModule(ctx),
         )
 
     override fun createViewManagers(ctx: ReactApplicationContext): List<ViewManager<*, *>> =

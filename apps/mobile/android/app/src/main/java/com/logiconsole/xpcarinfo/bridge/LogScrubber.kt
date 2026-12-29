@@ -85,6 +85,8 @@ object LogScrubber {
     private val COOKIE = Regex("""\b(set-cookie|setCookie|cookie)\b\s*[:=][^\r\n]*""", IGNORE_CASE)
     private val BEARER = Regex("""\bBearer\s+[A-Za-z0-9._~+/=-]+""", IGNORE_CASE)
     private val JWT = Regex("""\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")
+    // BYOK 密钥形状：`sk-` 开头、后跟 ≥16 位 [A-Za-z0-9_-]。裸 Key（无键名）也必须擦。
+    private val SK_KEY = Regex("""\bsk-[A-Za-z0-9_-]{16,}\b""")
 
     /**
      * 敏感键名（小写比较）。`password` 一条覆盖 MQTT 密码与所有 `*Password`。
@@ -103,6 +105,8 @@ object LogScrubber {
         "clientId", "deviceId", "mac", "authDataList",
         // 三代（V3）密钥材料键名：authKey(32B)/sessionKey(256B)/hmacKey(16B)/keyId(16B)。
         "authKey", "auth_key", "sessionKey", "session_key", "hmacKey", "hmac_key", "keyId", "key_id",
+        // BYOK / 大模型接入：API Key、OpenAI Key、自定义接入点与 Base URL。
+        "apiKey", "api_key", "openaiKey", "endpoint", "baseUrl", "base_url",
     )
 
     /**
@@ -160,6 +164,7 @@ object LogScrubber {
         out = COOKIE.replace(out) { "${it.groupValues[1]}=***" }
         out = BEARER.replace(out, "Bearer ***")
         out = JWT.replace(out, "jwt:***")
+        out = SK_KEY.replace(out, "sk:***")
         out = SENSITIVE.replace(out) { match ->
             val text = match.value
             val sep = text.indexOfFirst { it == ':' || it == '=' }

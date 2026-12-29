@@ -969,3 +969,30 @@ test('XPBKTH 材料脱敏幂等：反复 redactor.text 后仍为规范单形态 
     }
   }
 });
+
+test('BYOK 相关敏感键（apiKey/openaiKey/baseUrl/endpoint）与 sk-* 密钥形状一律擦除', () => {
+  const redactor = createRedactor('salt-byok');
+  const secret = 'sk-' + 'A1b2C3d4E5f6G7h8I9j0';
+  const cases: Array<[string, string]> = [
+    ['apiKey', secret],
+    ['api_key', secret],
+    ['openaiKey', 'sk-or-v1-' + '0123456789abcdef0123456789abcdef'],
+    ['baseUrl', 'https://api.deepseek.com/v1'],
+    ['base_url', 'https://api.openai.com/v1'],
+    ['endpoint', 'https://ark.cn-beijing.volces.com/api/v3'],
+  ];
+  for (const [key, value] of cases) {
+    for (const input of [`${key}=${value}`, `{"${key}":"${value}"}`]) {
+      const out = redactor.text(input);
+      assert.ok(!out.includes(value), `${input} → ${out} 仍含原文`);
+      assert.match(out, /\*\*\*/);
+    }
+  }
+  // 裸 sk-* 密钥（无键名）也必须擦。
+  const bare = redactor.text(`failed to call upstream using ${secret} now`);
+  assert.ok(!bare.includes(secret), '裸 sk-* 密钥未被擦除');
+  assert.match(bare, /sk:\*\*\*/);
+  // 短横线普通文本不能被误擦。
+  const normal = 'task-list endpointing openness';
+  assert.equal(redactor.text(normal), normal);
+});
