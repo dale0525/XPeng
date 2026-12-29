@@ -136,6 +136,10 @@ export interface AiMessage {
   toolName?: AiToolName;
   /** 关联步骤 id（工具消息使用）。 */
   stepId?: string;
+  /** 正在流式吐字中（SSE 逐块输出正文；一期 MVP 由 Wave 2 引擎驱动）。 */
+  streaming?: boolean;
+  /** 被用户点「停止」或切车/异常中断：保留已输出正文，供 UI 标注「已停止生成」。 */
+  interrupted?: boolean;
 }
 
 /** 单步工具执行状态。 */
@@ -182,7 +186,13 @@ export type AiErrorCode =
 
 /** 对话/会话层的可见状态。 */
 export interface AiControllerState {
-  status: 'idle' | 'thinking' | 'tool' | 'awaiting_confirmation' | 'done' | 'error' | 'stopped';
+  /**
+   * 控制面运行态：
+   * - `idle` 空闲；`thinking` 等待首字/模型思考中；`streaming` 正在逐块流式输出正文；
+   * - `tool_running` 执行工具；`awaiting_confirmation` 等待敏感动作确认；
+   * - `done` 本轮完成；`error` 出错；`stopped` 被用户停止/中断。
+   */
+  status: 'idle' | 'thinking' | 'streaming' | 'tool_running' | 'awaiting_confirmation' | 'done' | 'error' | 'stopped';
   messages: AiMessage[];
   steps: AiStepStatus[];
   pendingConfirmation: PendingConfirmation | null;
@@ -235,7 +245,8 @@ export interface LlmVehicleSnapshot {
     soc: number | null;
     rangeKm: number | null;
     charging: boolean | null;
-    chargingState: number | null;
+    /** 原始 `charging_state` 枚举值；语义未经实证，仅作原始值保留，不参与布尔判定。 */
+    rawChargingState: number | null;
     chargeGunStatus: number | null;
     timeToCompleteChargeMin: number | null;
   };
@@ -244,17 +255,17 @@ export interface LlmVehicleSnapshot {
     fr: number | null;
     rl: number | null;
     rr: number | null;
-    flWarn: boolean;
-    frWarn: boolean;
-    rlWarn: boolean;
-    rrWarn: boolean;
+    flWarn: boolean | null;
+    frWarn: boolean | null;
+    rlWarn: boolean | null;
+    rrWarn: boolean | null;
   };
   doors: {
     locked: boolean | null;
-    driverAjar: boolean;
-    passengerAjar: boolean;
-    rearLeftAjar: boolean;
-    rearRightAjar: boolean;
+    driverAjar: boolean | null;
+    passengerAjar: boolean | null;
+    rearLeftAjar: boolean | null;
+    rearRightAjar: boolean | null;
   };
   windows: {
     frontLeft: number | null;

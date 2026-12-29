@@ -54,6 +54,49 @@ test('validateAiBaseUrl：合法 https 通过，http / 空 / 非 URL / 含空白
   assert.equal(validateAiBaseUrl(123).ok, false);
 });
 
+// 与 Kotlin `AiConfigLogic.validateBaseUrl` 共用同一有效/无效样例矩阵（R1 F5）。
+// 两端必须逐条给出一致结果，防止 TS 与原生解析器漂移。
+const VALID_BASE_URLS = [
+  'https://api.deepseek.com',
+  'https://api.openai.com/v1',
+  'https://a.b.c:8443/api/v3',
+  'https://sub-domain.example.co/v1',
+];
+const INVALID_BASE_URLS = [
+  'http://api.deepseek.com', // 明文 http
+  '', // 空
+  '   ', // 纯空白
+  'not a url', // 内部空白
+  'https://ex\tample.com', // 控制字符
+  'www.example.com', // 无 https 前缀
+  'ftp://x.example.com', // 非 https
+  'https://', // 缺主机名
+  'https:// ex.com', // 内部空白
+  'https://user@example.com', // userinfo
+  'https://user:pass123@example.com', // userinfo
+  'https://api.deepseek.com:abc', // 非数字端口
+  'https://api.deepseek.com:0', // 端口越界
+  'https://api.deepseek.com:70000', // 端口越界
+  'https://a..b.com', // 连续点
+  'https://-x.com', // 主机名首字符非法
+  'https://bad_host.com', // 主机名非法字符
+];
+
+test('validateAiBaseUrl 共用矩阵：合法/非法清单两端一致（含 userinfo/端口/主机名）', () => {
+  for (const url of VALID_BASE_URLS) {
+    assert.equal(validateAiBaseUrl(url).ok, true, `${url} 应合法`);
+  }
+  for (const url of INVALID_BASE_URLS) {
+    const result = validateAiBaseUrl(url);
+    assert.equal(result.ok, false, `${url} 应非法`);
+    assert.ok(result.error && result.error.length > 0, `${url} 应有中文错误`);
+  }
+  // 错误分类抽查。
+  assert.match(validateAiBaseUrl('https://user@example.com').error!, /userinfo/);
+  assert.match(validateAiBaseUrl('https://api.deepseek.com:70000').error!, /端口/);
+  assert.match(validateAiBaseUrl('https://a..b.com').error!, /主机名/);
+});
+
 test('validateAiProviderConfig：Base URL 非 https、空模型名报错；reasoningEffort 归一回退', () => {
   const bad = validateAiProviderConfig({
     providerId: 'deepseek',

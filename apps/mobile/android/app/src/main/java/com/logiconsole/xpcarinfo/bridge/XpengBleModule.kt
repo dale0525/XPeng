@@ -933,7 +933,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private fun writeFrame(mac: String, hex: String, origin: String, allowance: String?, p: Promise) { handler.post {
         if (!ready(p)) return@post
         if (origin.equals("agent", ignoreCase = true)) {
-            if (allowance.isNullOrEmpty()) { p.reject("E_ORIGIN", "agent 写帧缺少一次性允许标记"); return@post }
+            if (allowance.isNullOrBlank()) { p.reject("E_ORIGIN", "agent 写帧缺少一次性允许标记"); return@post }
             if (!consumedWriteAllowances.add(allowance)) { p.reject("E_REPLAY", "一次性允许标记已消费"); return@post }
         }
         val link = linkOrReject(mac, p) ?: return@post

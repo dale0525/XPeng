@@ -178,3 +178,71 @@ test('字符串字段二次防御：modelName / typeCode 里的敏感形状被�
   // 未识别车型不应泄露任何车况，只有安全默认目录。
   assert.ok(snapshot.capabilities.includes('status.read'));
 });
+
+test('三态布尔：0→false、1→true、-1/缺失/非法→null（绝不误报）', () => {
+  const snapshot = projectLlmVehicleSnapshot({
+    typeCode: 'DF',
+    status: {
+      instant: {
+        door: {
+          // locked: -1 → 未知
+          driver_door_lock_st: -1,
+          // driver ajar 缺失 → null；passenger 0 → false；rear_left 1 → true；rear_right 2（非法）→ null
+          passenger_door_ajar_st: 0,
+          rear_left_door_ajar_st: 1,
+          rear_right_door_ajar_st: 2,
+          // trunk 缺失 → null
+        },
+        tpms: {
+          tpms_pressure_fl_warn: 0,
+          tpms_pressure_fr_warn: 1,
+          tpms_pressure_rl_warn: -1,
+          // rr 缺失
+        },
+        hvac: { hvac_on: -1 },
+        // power.remote_start_status 缺失
+      },
+    } as never,
+  });
+
+  assert.equal(snapshot.doors.locked, null, '-1 锁定态 → null');
+  assert.equal(snapshot.doors.driverAjar, null, '缺失 → null');
+  assert.equal(snapshot.doors.passengerAjar, false, '0 → false');
+  assert.equal(snapshot.doors.rearLeftAjar, true, '1 → true');
+  assert.equal(snapshot.doors.rearRightAjar, null, '非 0/1 → null');
+  assert.equal(snapshot.trunk.ajar, null, '缺失 → null');
+
+  assert.equal(snapshot.tyres.flWarn, false, '0 → false');
+  assert.equal(snapshot.tyres.frWarn, true, '1 → true');
+  assert.equal(snapshot.tyres.rlWarn, null, '-1 → null');
+  assert.equal(snapshot.tyres.rrWarn, null, '缺失 → null');
+
+  assert.equal(snapshot.hvac.on, null, 'hvac -1 → null');
+  assert.equal(snapshot.remoteStart, null, 'remote_start 缺失 → null');
+});
+
+test('充电语义：time_to_complete_charge_min>0→true、0→false、缺失/-1→null；charging_state 仅原料', () => {
+  const charging = projectLlmVehicleSnapshot({
+    typeCode: 'DF',
+    status: { instant: { charge: { time_to_complete_charge_min: 45, charging_state: 0 } } } as never,
+  });
+  assert.equal(charging.battery.charging, true, '剩余分钟 45>0 → 充电中（即便 charging_state=0）');
+  assert.equal(charging.battery.rawChargingState, 0, 'charging_state 仅作原始值保留');
+
+  const notCharging = projectLlmVehicleSnapshot({
+    typeCode: 'DF',
+    status: { instant: { charge: { time_to_complete_charge_min: 0, charging_state: 1 } } } as never,
+  });
+  assert.equal(notCharging.battery.charging, false, '剩余 0 分钟 → false');
+  assert.equal(notCharging.battery.rawChargingState, 1);
+
+  const negative = projectLlmVehicleSnapshot({
+    typeCode: 'DF',
+    status: { instant: { charge: { time_to_complete_charge_min: -1, charging_state: 1 } } } as never,
+  });
+  assert.equal(negative.battery.charging, null, '-1 → null');
+
+  const missing = projectLlmVehicleSnapshot({ typeCode: 'DF' });
+  assert.equal(missing.battery.charging, null, '缺失 → null');
+  assert.equal(missing.battery.rawChargingState, null);
+});

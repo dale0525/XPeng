@@ -13,7 +13,8 @@
  */
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes.ts';
 import { unpackV3Message } from '@xpeng/protocol/src/ble-v3-codec.ts';
-import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate.ts';
+import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate.ts';
+import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import type { V3Peripheral } from '@xpeng/protocol/src/ble-v3-types.ts';
 import type { V3LinkService } from '@xpeng/protocol/src/health-ranging-types.ts';
 import type {
@@ -41,6 +42,7 @@ export interface V3ConnectResult {
 export interface V3BleBridge {
   connectV3(opts: V3ConnectOptions): Promise<V3ConnectResult>;
   write(mac: string, hex: string): Promise<void>;
+  writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
   disconnect(mac: string): Promise<void>;
   dumpV3Topology(mac: string): Promise<GattTopology>;
   onData(cb: (mac: string, hex: string) => void): () => void;
@@ -116,7 +118,7 @@ export function frameFitsNegotiatedMtu(frameLength: number, negotiatedMtu: numbe
  * - `write` 先校验 hex 与 MTU（`negotiatedMtu - 3`），超限直接抛 `V3MtuTooSmallError`；
  * - `onData` 只派发当前 MAC 的下行 hex（native 事件已带 mac）。
  */
-export function createV3NativeTransport(bridge: V3BleBridge): V3TransportLike {
+export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthContext): V3TransportLike {
   let currentMac = '';
   let currentMatched = false;
   let currentTopology: GattTopology | null = null;
@@ -179,7 +181,7 @@ export function createV3NativeTransport(bridge: V3BleBridge): V3TransportLike {
       const bytes = fromHex(hex);
       const mtu = currentTopology?.negotiatedMtu;
       if (!frameFitsNegotiatedMtu(bytes.length, mtu)) throw new V3MtuTooSmallError();
-      await authorizedBleWrite({ channel: 'ble-v3' }, () => bridge.write(currentMac, hex));
+      await performBleWrite({ channel: 'ble-v3', bridge, mac: currentMac, hex, auth });
     },
     onData(cb: (hex: string) => void): () => void {
       listeners.add(cb);

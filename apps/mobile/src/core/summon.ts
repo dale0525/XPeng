@@ -16,7 +16,8 @@
 import { NativeModules } from 'react-native';
 import { toHex } from '@xpeng/protocol/src/bytes';
 import { straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
-import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { RpaSession, type SummonDirection } from './summon-session';
 import { bleLink } from './ble';
 import { diagLog } from './diag';
@@ -37,11 +38,20 @@ export interface SummonResult {
 
 interface BleWriteBridge {
   write(mac: string, hex: string): Promise<void>;
+  writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
 }
 
 const bridge = NativeModules.XpengBle as BleWriteBridge | undefined;
 
 let onInterrupt: ((message: string) => void) | null = null;
+
+/** 召唤写帧的控制来源：缺省 human（零行为回归）；进入召唤时可由上层通过 `enterSummon(..., auth)` 指定。 */
+let summonControlAuth: ControlAuthContext | undefined;
+
+/** 显式设置召唤写帧的控制来源（供 agent 召唤/上层引擎调用；不设即 human）。 */
+export function setSummonControlAuth(auth: ControlAuthContext | undefined) {
+  summonControlAuth = auth;
+}
 
 const session = new RpaSession({
   async activate() {
@@ -54,7 +64,7 @@ const session = new RpaSession({
     if (!bridge) throw new Error('未找到原生 BLE 模块（NativeModules.XpengBle 为空）');
     const mac = bleLink.currentMac();
     if (!mac) throw new Error('没有已准备的车辆：蓝牙钥匙尚未就绪');
-    await authorizedBleWrite({ channel: 'summon' }, () => bridge.write(mac, toHex(frame)));
+    await performBleWrite({ channel: 'summon', bridge, mac, hex: toHex(frame), auth: summonControlAuth });
   },
   startTicker(everyMs, tick) {
     const id = setInterval(tick, everyMs);
@@ -88,8 +98,12 @@ function assertSummonSupported(): void {
  * 失败必须让界面看到真实原因（材料被拒、握手失败、车端回非 200），
  * 因为这三种都意味着「车没进召唤态，按方向不会有反应」。
  */
-export async function enterSummon(onInterrupted: (message: string) => void): Promise<SummonResult> {
+export async function enterSummon(
+  onInterrupted: (message: string) => void,
+  auth?: ControlAuthContext,
+): Promise<SummonResult> {
   onInterrupt = onInterrupted;
+  summonControlAuth = auth;
   try {
     assertSummonSupported();
     await session.enter();
@@ -128,6 +142,7 @@ export async function exitSummon(): Promise<void> {
   // 车型防御：只有支持直线召唤的车型才存在有效的召唤会话，其余（含切车后新车）直接返回。
   if (!straightSummonSupported(bleLink.currentTypeCode() ?? '')) return;
   onInterrupt = null;
+  summonControlAuth = undefined;
   await session.exit();
 }
 

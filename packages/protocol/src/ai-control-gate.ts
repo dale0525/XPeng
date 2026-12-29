@@ -295,29 +295,33 @@ export type BleWriteChannel = 'ble-v2' | 'summon' | 'pile' | 'ble-v3';
 export interface BleWriteRequest {
   channel: BleWriteChannel;
   auth?: ControlAuthContext | null;
-  /** v2 通道的动作 id（提供时会再走一次 `assertControlAllowed`）。 */
+  /** v2 通道的动作 id（提供时会再走一次 `assertControlAllowed`，敏感动作需凭证）。 */
   commandId?: string;
   vin?: string | null;
   args?: Record<string, unknown>;
-  /** 一次性允许标记（也可放在 `auth.writeNonce`）。 */
+  /** 预置的一次性允许标记（仅供离线测试/上层透传；未提供时由本函数新签发）。 */
   writeNonce?: string | null;
   now?: number;
 }
 
 /**
- * BLE 写帧的统一安全出口。
+ * BLE 写帧的统一安全出口（协议层）。
  *
- * - `human`（缺省）：直接执行 `write()`，零行为回归；
- * - `agent`：summon / pile / 三代高危渠道一律硬拒；v2 渠道须携带有效一次性 `writeNonce`
- *   （若给了 commandId，还会先过 `assertControlAllowed`）。
+ * - `human`（缺省）：`write(null)`，零行为回归；
+ * - `agent`：summon / pile / 三代高危渠道一律硬拒；v2 渠道先 `assertControlAllowed`
+ *   （若给了 commandId），再**签发并消费**一个短期一次性允许标记 `allowance`，交给
+ *   `write(allowance)` 回调（通常用于调用原生 `writeWithOrigin(..., 'agent', allowance)`）。
+ *
+ * 复用给定 `writeNonce`（`auth.writeNonce` 或 `request.writeNonce`）时，会经
+ * `consumeBleWriteNonce` 单次消费校验：重复/过期直接抛错（防重放）。
  */
 export async function authorizedBleWrite<T>(
   request: BleWriteRequest,
-  write: () => Promise<T>,
+  write: (allowance: string | null) => Promise<T>,
 ): Promise<T> {
   const auth = request.auth ?? undefined;
   const origin: ControlOrigin = auth?.origin ?? 'human';
-  if (origin === 'human') return write();
+  if (origin === 'human') return write(null);
 
   if (request.channel === 'summon' || request.channel === 'pile' || request.channel === 'ble-v3') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${request.channel} 渠道写帧`);
@@ -331,10 +335,71 @@ export async function authorizedBleWrite<T>(
       args: request.args,
     });
   }
-  const nonce = agentAuth.writeNonce ?? request.writeNonce ?? null;
-  if (!nonce) {
-    throw new ControlGateError('confirmation_required', 'AI 蓝牙写帧缺少一次性允许标记');
+  const provided = agentAuth.writeNonce ?? request.writeNonce ?? null;
+  let allowance: string;
+  if (provided) {
+    // 复用既有标记：单次消费校验（重复/过期即抛错）。
+    consumeBleWriteNonce(provided, now);
+    allowance = provided;
+  } else {
+    // 新签发并在 TS 侧即刻标记已用（单次），原生侧再有独立去重作纵深防御。
+    allowance = issueBleWriteNonce(now);
+    consumeBleWriteNonce(allowance, now);
   }
-  consumeBleWriteNonce(nonce, now);
-  return write();
+  return write(allowance);
+}
+
+/** 原生 BLE 桥的最小写帧形状（`writeWithOrigin` 可选，兼容无该方法的旧 mock/测试桥）。 */
+export interface BleWriteBridge {
+  write(mac: string, hex: string): Promise<void>;
+  writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
+}
+
+/** 单个适配器（ble / summon / pile / v3）调用原生桥的完整请求。 */
+export interface PerformBleWriteRequest {
+  channel: BleWriteChannel;
+  bridge: BleWriteBridge;
+  mac: string;
+  hex: string;
+  auth?: ControlAuthContext | null;
+  commandId?: string;
+  vin?: string | null;
+  args?: Record<string, unknown>;
+  writeNonce?: string | null;
+  now?: number;
+}
+
+/**
+ * **四个 BLE 适配器统一调用的原生桥出口**（`ble.ts` / `summon.ts` / `pile.ts` /
+ * `ble-v3-transport.ts` 均委派到这里，确保来源契约一致）：
+ *
+ * - `human`（缺省）：调既有 `bridge.write(mac, hex)`，不依赖 `writeWithOrigin`（零行为回归）；
+ * - `agent`：经 `authorizedBleWrite` 校验/取一次性允许标记后调 `bridge.writeWithOrigin(mac, hex, 'agent', allowance)`；
+ * - `agent` 遇 summon/pile/三代渠道：闸门抛错，**零原生桥调用**。
+ */
+export async function performBleWrite(request: PerformBleWriteRequest): Promise<void> {
+  const { bridge, mac, hex } = request;
+  const auth = request.auth ?? undefined;
+  const origin: ControlOrigin = auth?.origin ?? 'human';
+  if (origin === 'human') {
+    await bridge.write(mac, hex);
+    return;
+  }
+  await authorizedBleWrite(
+    {
+      channel: request.channel,
+      auth,
+      commandId: request.commandId,
+      vin: request.vin,
+      args: request.args,
+      writeNonce: request.writeNonce,
+      now: request.now,
+    },
+    async (allowance) => {
+      if (!bridge.writeWithOrigin) {
+        throw new ControlGateError('blocked', '原生 BLE 桥缺少 writeWithOrigin，拒绝 agent 写帧');
+      }
+      await bridge.writeWithOrigin(mac, hex, 'agent', allowance);
+    },
+  );
 }

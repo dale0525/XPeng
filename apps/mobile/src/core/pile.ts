@@ -12,7 +12,8 @@
 
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes';
-import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import type { PileTransport } from '@xpeng/protocol/src/pile-session';
 import { PileSession, generateHandshakeMaterial } from '@xpeng/protocol/src/pile-session';
 
@@ -36,6 +37,7 @@ interface PileNative {
   ): Promise<void>;
   dumpServices(mac: string): Promise<Array<{ service: string; characteristics: Array<{ uuid: string; handle: number; properties: number }> }>>;
   write(mac: string, hex: string): Promise<void>;
+  writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
   disconnect(mac: string): Promise<void>;
 }
 
@@ -44,6 +46,7 @@ const bridge = NativeModules.XpengBle as PileNative;
 /** Transport that routes frames through the native GATT bridge. */
 class PileNativeTransport implements PileTransport {
   private mac = '';
+  private auth?: ControlAuthContext;
   private readonly emitter = new NativeEventEmitter(NativeModules.XpengBle);
   private queue: Uint8Array[] = [];
   private waiters: Array<{ resolve: (value: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
@@ -76,8 +79,11 @@ class PileNativeTransport implements PileTransport {
     return () => { this.dropListeners.delete(listener); };
   }
 
+  /** 设置本次桩写帧的控制来源（缺省 human）；agent 桩用被闸门硬拒。 */
+  setControlAuth(auth: ControlAuthContext | undefined) { this.auth = auth; }
+
   write(frame: Uint8Array): Promise<void> {
-    return authorizedBleWrite({ channel: 'pile' }, () => bridge.write(this.mac, toHex(frame)));
+    return performBleWrite({ channel: 'pile', bridge, mac: this.mac, hex: toHex(frame), auth: this.auth });
   }
 
   nextNotification(timeoutMs = 5000): Promise<Uint8Array> {
@@ -130,7 +136,7 @@ class PileNativeTransport implements PileTransport {
  */
 export async function connectPile(
   mac: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; auth?: ControlAuthContext } = {},
 ): Promise<{
   session: PileSession;
   transport: PileNativeTransport;
@@ -139,6 +145,7 @@ export async function connectPile(
 }> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const transport = new PileNativeTransport();
+  transport.setControlAuth(options.auth);
   try {
     await transport.connect(mac, timeoutMs);
     const session = new PileSession(transport);

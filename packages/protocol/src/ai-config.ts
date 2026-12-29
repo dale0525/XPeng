@@ -101,40 +101,55 @@ export interface UrlValidationResult {
   error?: string;
 }
 
-/** 控制字符/首尾空白：Base URL 中出现即非法。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f\s]/;
+/**
+ * Base URL 校验的**唯一算法**（TS 与 Kotlin `AiConfigLogic.validateBaseUrl` 逐条对齐，
+ * 共用同一有效/无效样例矩阵）。返回中文错误文案，`null` 表示合法。
+ *
+ * 规则顺序固定（两端必须一致，否则错误文案漂移）：
+ * 1) 非字符串 → 必须为字符串；2) trim 后为空 → 不能为空；
+ * 3) 内部含空白/控制字符 → 不能包含空格或控制字符；
+ * 4) 非 `https://` 前缀 → 必须以 https:// 开头（禁止明文 http）；
+ * 5) authority 为空 → 缺少主机名；6) authority 含 `@` → 不能包含用户信息（userinfo）；
+ * 7) 存在端口时须为 1..65535 的纯数字 → 端口非法；
+ * 8) host 为空 → 缺少主机名；含 `..` 或非 `[A-Za-z0-9.-]` 合法标签 → 主机名非法。
+ *
+ * 说明：`custom` 预设的 `baseUrl: ''` 只是**合规的空占位**（表示需用户自行填写），
+ * 本函数对空串仍判非法；保存时必须填合法 `https://` 地址。TS 侧与原生侧均先 `trim()`
+ * 再严检，不做「静默放过内含空白/控制字符/userinfo」的宽松处理。
+ */
+export function validateBaseUrlCore(raw: unknown): string | null {
+  if (typeof raw !== 'string') return 'Base URL 必须为字符串';
+  const text = raw.trim();
+  if (!text) return 'Base URL 不能为空';
+  if (/[\u0000-\u001f\u007f\s]/.test(text)) return 'Base URL 不能包含空格或控制字符';
+  if (!/^https:\/\//i.test(text)) return 'Base URL 必须以 https:// 开头（禁止明文 http）';
+  const rest = text.slice('https://'.length);
+  const end = rest.search(/[/?#]/);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  if (!authority) return 'Base URL 缺少主机名';
+  if (authority.includes('@')) return 'Base URL 不能包含用户信息（userinfo）';
+  let host = authority;
+  const colon = authority.lastIndexOf(':');
+  if (colon >= 0) {
+    host = authority.slice(0, colon);
+    const portStr = authority.slice(colon + 1);
+    if (!portStr || !/^\d+$/.test(portStr)) return 'Base URL 的端口非法';
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return 'Base URL 的端口非法';
+  }
+  if (!host) return 'Base URL 缺少主机名';
+  if (host.includes('..')) return 'Base URL 主机名非法';
+  if (!/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)) return 'Base URL 主机名非法';
+  return null;
+}
 
 /**
- * 严格校验 Base URL：必须为合法 `https://` URL（拦截 `http://`、空白、非 URL、含控制符等）。
- * 返回清晰中文错误提示。
+ * 严格校验 Base URL：必须为合法 `https://` URL（拦截 `http://`、空白、非 URL、含控制符、
+ * 含 userinfo、非法端口/主机等）。返回清晰中文错误提示。
  */
 export function validateAiBaseUrl(baseUrl: unknown): UrlValidationResult {
-  if (typeof baseUrl !== 'string') {
-    return { ok: false, error: 'Base URL 必须为字符串' };
-  }
-  const text = baseUrl.trim();
-  if (!text) {
-    return { ok: false, error: 'Base URL 不能为空' };
-  }
-  if (CONTROL_CHARS.test(text)) {
-    return { ok: false, error: 'Base URL 不能包含空格或控制字符' };
-  }
-  if (!/^https:\/\//i.test(text)) {
-    return { ok: false, error: 'Base URL 必须以 https:// 开头（禁止明文 http）' };
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(text);
-  } catch {
-    return { ok: false, error: 'Base URL 不是合法的 URL' };
-  }
-  if (parsed.protocol.toLowerCase() !== 'https:') {
-    return { ok: false, error: 'Base URL 必须以 https:// 开头（禁止明文 http）' };
-  }
-  if (!parsed.hostname) {
-    return { ok: false, error: 'Base URL 缺少主机名' };
-  }
-  return { ok: true };
+  const message = validateBaseUrlCore(baseUrl);
+  return message === null ? { ok: true } : { ok: false, error: message };
 }
 
 export interface ConfigValidationResult {

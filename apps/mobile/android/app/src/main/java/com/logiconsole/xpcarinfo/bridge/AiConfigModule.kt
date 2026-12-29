@@ -3,7 +3,6 @@ package com.logiconsole.xpcarinfo.bridge
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.Uri
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -18,6 +17,190 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 
 /**
+ * 键值存储抽象：生产用 `SharedPreferences`，JVM 单测用内存 `Map`（无需 AndroidKeyStore/Context）。
+ * 仅暴露本模块真正用到的三个能力，避免测试侧重建整个 `SharedPreferences`。
+ */
+internal interface AiKeyValueStore {
+    fun getString(key: String): String?
+    /** `value == null` 表示删除该键。 */
+    fun putString(key: String, value: String?)
+    fun clear()
+}
+
+/** 加解密抽象：生产用 `AiSecretEnvelope` + `AndroidKeyStore`，测试用可控 fake。 */
+internal interface AiCipher {
+    fun seal(plaintext: String): String
+    fun open(envelope: String): String?
+}
+
+/** 原生 SharedPreferences 键名（**落盘**键，与 JS 输入字段名分离，二者不可混用）。 */
+internal object AiConfigPrefKeys {
+    const val PROVIDER = "providerId"
+    const val BASE_URL = "baseUrl"
+    const val MODEL = "model"
+    const val EFFORT = "reasoningEffort"
+    const val API_KEY_ENC = "apiKeyEnc"
+}
+
+/**
+ * JS `saveConfig(config)` 输入字段名（**入参**字段，来自 TypeScript `ai-config-store.ts`）。
+ * 与 [AiConfigPrefKeys] 分离：`apiKey` 是明文入参，`apiKeyEnc` 才是落盘密文键。
+ * 两个键名混用曾导致首次保存时明文 Key 被静默忽略（R1 F1）。
+ */
+internal object AiConfigFieldKeys {
+    const val PROVIDER = "providerId"
+    const val BASE_URL = "baseUrl"
+    const val MODEL = "model"
+    const val EFFORT = "reasoningEffort"
+    const val API_KEY = "apiKey"
+}
+
+internal data class AiConfigInput(
+    val providerId: String?,
+    val baseUrl: String?,
+    val model: String?,
+    val effort: String?,
+    /** JS 入参是否**出现**了 `apiKey` 字段（`undefined` 时字段缺失 → 保留原密文）。 */
+    val apiKeyFieldPresent: Boolean,
+    /** JS 入参 `apiKey` 的值；`null` 表示显式 JSON null（→ 保留原密文）。 */
+    val apiKeyFieldValue: String?,
+)
+
+internal data class AiConfigSnapshot(
+    val configured: Boolean,
+    val providerId: String,
+    val baseUrl: String,
+    val model: String,
+    val effort: String,
+    val hasApiKey: Boolean,
+    val maskedKey: String,
+)
+
+internal sealed class AiSaveResult {
+    data class Ok(val snapshot: AiConfigSnapshot) : AiSaveResult()
+    data class Error(val message: String) : AiSaveResult()
+}
+
+/**
+ * BYOK 配置的**纯逻辑层**（无 Android 依赖，JVM 可单测）：URL 校验、密钥字段四态语义、
+ * 读取摘要与坏密文降级。生产 `AiConfigModule` 仅负责把 `SharedPreferences`/`AndroidKeyStore`
+ * 适配为 [AiKeyValueStore] / [AiCipher] 并转发。
+ */
+internal object AiConfigLogic {
+    const val EFFORT_NONE = "none"
+    val EFFORTS: Set<String> = setOf("none", "low", "medium", "high", "xhigh", "max")
+
+    private val HOST_REGEX = Regex("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+    fun normalizeEffort(raw: String?): String {
+        val value = raw?.trim()?.lowercase() ?: return EFFORT_NONE
+        return if (EFFORTS.contains(value)) value else EFFORT_NONE
+    }
+
+    /** 掩码：短 Key 全掩码；长 Key 留前缀 + `****` + 末 4 位，绝不暴露完整明文。 */
+    fun mask(key: String): String {
+        val text = key.trim()
+        if (text.isEmpty()) return ""
+        if (text.length < 16) return "****"
+        val prefix = if (text.startsWith("sk-")) text.substring(0, 3) else text.substring(0, 4)
+        val suffix = text.substring(text.length - 4)
+        return "$prefix****$suffix"
+    }
+
+    /**
+     * Base URL 校验：**逐条对齐** TypeScript `validateBaseUrlCore`（共用同一有效/无效样例矩阵）。
+     * 规则顺序固定：非空 → 无内部空白/控制字符 → `https://` 前缀 → 主机名 → userinfo →
+     * 端口（1..65535 纯数字）→ host 标签合法。返回中文错误或 `null`。
+     *
+     * `custom` 预设的 `baseUrl: ''` 只是合规空占位（需用户填写），本函数对空串仍判非法。
+     */
+    fun validateBaseUrl(raw: String?): String? {
+        if (raw == null) return "Base URL 必须为字符串"
+        val text = raw.trim()
+        if (text.isEmpty()) return "Base URL 不能为空"
+        if (text.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) {
+            return "Base URL 不能包含空格或控制字符"
+        }
+        if (!text.startsWith("https://", ignoreCase = true)) {
+            return "Base URL 必须以 https:// 开头（禁止明文 http）"
+        }
+        val rest = text.substring("https://".length)
+        val end = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (end < 0) rest else rest.substring(0, end)
+        if (authority.isEmpty()) return "Base URL 缺少主机名"
+        if (authority.contains('@')) return "Base URL 不能包含用户信息（userinfo）"
+        var host = authority
+        val colon = authority.lastIndexOf(':')
+        if (colon >= 0) {
+            host = authority.substring(0, colon)
+            val portStr = authority.substring(colon + 1)
+            if (portStr.isEmpty() || !portStr.all { it.isDigit() }) return "Base URL 的端口非法"
+            val port = portStr.toIntOrNull() ?: return "Base URL 的端口非法"
+            if (port < 1 || port > 65535) return "Base URL 的端口非法"
+        }
+        if (host.isEmpty()) return "Base URL 缺少主机名"
+        if (host.contains("..")) return "Base URL 主机名非法"
+        if (!HOST_REGEX.matches(host)) return "Base URL 主机名非法"
+        return null
+    }
+
+    /** 读取摘要；密文解密/格式失败时**清理坏密文**并降级「未配置」，绝不崩溃。 */
+    fun readSnapshot(store: AiKeyValueStore, cipher: AiCipher): AiConfigSnapshot {
+        val providerId = store.getString(AiConfigPrefKeys.PROVIDER) ?: ""
+        val baseUrl = store.getString(AiConfigPrefKeys.BASE_URL) ?: ""
+        val model = store.getString(AiConfigPrefKeys.MODEL) ?: ""
+        val effort = normalizeEffort(store.getString(AiConfigPrefKeys.EFFORT))
+        var hasApiKey = false
+        var maskedKey = ""
+        val envelope = store.getString(AiConfigPrefKeys.API_KEY_ENC)
+        if (envelope != null) {
+            val plain = try {
+                cipher.open(envelope)
+            } catch (error: Exception) {
+                null
+            }
+            if (plain != null && plain.isNotEmpty()) {
+                hasApiKey = true
+                maskedKey = mask(plain)
+            } else {
+                store.putString(AiConfigPrefKeys.API_KEY_ENC, null)
+            }
+        }
+        val configured = hasApiKey && baseUrl.isNotEmpty() && model.isNotEmpty()
+        return AiConfigSnapshot(configured, providerId, baseUrl, model, effort, hasApiKey, maskedKey)
+    }
+
+    /**
+     * 保存配置。`apiKey` 四态语义（与 TS `ai-config-store.saveConfig` 对齐）：
+     * 1) 字段缺失（JS `undefined`）→ 保留原密文；
+     * 2) 显式 JSON `null` → 保留原密文；
+     * 3) 空串/纯空白 → **显式清空**密文；
+     * 4) 非空字符串 → 覆盖为新密文（保存前 `trim`）。
+     */
+    fun save(store: AiKeyValueStore, cipher: AiCipher, input: AiConfigInput): AiSaveResult {
+        val baseUrl = input.baseUrl?.trim() ?: ""
+        val model = input.model?.trim() ?: ""
+        val urlError = validateBaseUrl(baseUrl)
+        if (urlError != null) return AiSaveResult.Error(urlError)
+        if (model.isEmpty()) return AiSaveResult.Error("模型名不能为空")
+        val effort = normalizeEffort(input.effort)
+        store.putString(AiConfigPrefKeys.PROVIDER, input.providerId ?: "")
+        store.putString(AiConfigPrefKeys.BASE_URL, baseUrl)
+        store.putString(AiConfigPrefKeys.MODEL, model)
+        store.putString(AiConfigPrefKeys.EFFORT, effort)
+        if (input.apiKeyFieldPresent) {
+            val value = input.apiKeyFieldValue
+            when {
+                value == null -> Unit // 显式 null → 保留
+                value.trim().isEmpty() -> store.putString(AiConfigPrefKeys.API_KEY_ENC, null) // 空/空白 → 清空
+                else -> store.putString(AiConfigPrefKeys.API_KEY_ENC, cipher.seal(value.trim()))
+            }
+        }
+        return AiSaveResult.Ok(readSnapshot(store, cipher))
+    }
+}
+
+/**
  * BYOK（自带 API Key）安全配置存储（Issue #35）。
  *
  * 安全边界：
@@ -26,7 +209,7 @@ import android.security.keystore.KeyProperties
  * - `getConfigSummary()` 只回 `{configured,providerId,baseUrl,model,reasoningEffort,hasApiKey,maskedKey}`，
  *   **绝不回传明文 Key**；
  * - 读取/解密失败自动清理密文并降级为「未配置」，不崩溃；
- * - `saveConfig` 校验 HTTPS 与 reasoningEffort（非法回退 `none`），不传新 Key 时保留原密文；
+ * - `saveConfig` 校验 HTTPS 与 reasoningEffort（非法回退 `none`），`apiKey` 四态语义见 [AiConfigLogic.save]；
  * - `getApiKey` 仅供 `core/ai` 请求前内部调用；任何路径都不把 Key 打进日志。
  *
  * 无新增 Android 权限：`isNetworkAvailable` 复用 Manifest 已有的 `ACCESS_NETWORK_STATE`。
@@ -36,6 +219,23 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     override fun getName() = "XpengAiConfig"
 
     private val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** 把 `SharedPreferences` 适配为纯逻辑层可用的键值存储。 */
+    private val store = object : AiKeyValueStore {
+        override fun getString(key: String): String? = prefs.getString(key, null)
+        override fun putString(key: String, value: String?) {
+            val editor = prefs.edit()
+            if (value == null) editor.remove(key) else editor.putString(key, value)
+            editor.apply()
+        }
+        override fun clear() { prefs.edit().clear().apply() }
+    }
+
+    /** 把 `AndroidKeyStore` 支撑的 `AiSecretEnvelope` 适配为纯逻辑层可用的加解密器。 */
+    private val cipher = object : AiCipher {
+        override fun seal(plaintext: String): String = AiSecretEnvelope.seal(plaintext, secretKey())
+        override fun open(envelope: String): String? = AiSecretEnvelope.open(envelope, secretKey())
+    }
 
     private fun keystore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
@@ -67,87 +267,21 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
         }
     }
 
-    private fun normalizeEffort(raw: String?): String {
-        val value = raw?.trim()?.lowercase() ?: return EFFORT_NONE
-        return if (EFFORTS.contains(value)) value else EFFORT_NONE
+    private fun AiConfigSnapshot.toWritableMap(): WritableMap = Arguments.createMap().apply {
+        putBoolean("configured", configured)
+        putString("providerId", providerId)
+        putString("baseUrl", baseUrl)
+        putString("model", model)
+        putString("reasoningEffort", effort)
+        putBoolean("hasApiKey", hasApiKey)
+        putString("maskedKey", maskedKey)
     }
 
-    /** 掩码：短 Key 全掩码；长 Key 留前缀 + `****` + 末 4 位，绝不暴露完整明文。 */
-    private fun mask(key: String): String {
-        val text = key.trim()
-        if (text.isEmpty()) return ""
-        if (text.length < 16) return "****"
-        val prefix = if (text.startsWith("sk-")) text.substring(0, 3) else text.substring(0, 4)
-        val suffix = text.substring(text.length - 4)
-        return "$prefix****$suffix"
-    }
+    private fun emptySummary(): WritableMap =
+        AiConfigSnapshot(false, "", "", "", AiConfigLogic.EFFORT_NONE, false, "").toWritableMap()
 
-    /** 严格校验 Base URL（https、无空白/控制符、有主机名）；返回中文错误或 null。 */
-    private fun validateHttpsUrl(raw: String): String? {
-        val text = raw.trim()
-        if (text.isEmpty()) return "Base URL 不能为空"
-        if (text.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) {
-            return "Base URL 不能包含空格或控制字符"
-        }
-        if (!text.startsWith("https://", ignoreCase = true)) {
-            return "Base URL 必须以 https:// 开头（禁止明文 http）"
-        }
-        val uri = try {
-            Uri.parse(text)
-        } catch (error: Exception) {
-            return "Base URL 不是合法的 URL"
-        }
-        if (uri.scheme?.lowercase() != "https") {
-            return "Base URL 必须以 https:// 开头（禁止明文 http）"
-        }
-        if (uri.host.isNullOrEmpty()) return "Base URL 缺少主机名"
-        return null
-    }
-
-    private fun emptySummary(): WritableMap = Arguments.createMap().apply {
-        putBoolean("configured", false)
-        putString("providerId", "")
-        putString("baseUrl", "")
-        putString("model", "")
-        putString("reasoningEffort", EFFORT_NONE)
-        putBoolean("hasApiKey", false)
-        putString("maskedKey", "")
-    }
-
-    /** 读取摘要；解密失败自动清理密文并降级「未配置」。 */
-    private fun currentSummary(): WritableMap {
-        val providerId = prefs.getString(KEY_PROVIDER, "") ?: ""
-        val baseUrl = prefs.getString(KEY_BASE_URL, "") ?: ""
-        val model = prefs.getString(KEY_MODEL, "") ?: ""
-        val effort = normalizeEffort(prefs.getString(KEY_EFFORT, EFFORT_NONE))
-        var hasApiKey = false
-        var maskedKey = ""
-        val envelope = prefs.getString(KEY_API_KEY, null)
-        if (envelope != null) {
-            val plain = try {
-                AiSecretEnvelope.open(envelope, secretKey())
-            } catch (error: Exception) {
-                null
-            }
-            if (plain != null && plain.isNotEmpty()) {
-                hasApiKey = true
-                maskedKey = mask(plain)
-            } else {
-                // 解密/格式失败：清理坏密文，降级「未配置」。
-                prefs.edit().remove(KEY_API_KEY).apply()
-            }
-        }
-        val configured = hasApiKey && baseUrl.isNotEmpty() && model.isNotEmpty()
-        return Arguments.createMap().apply {
-            putBoolean("configured", configured)
-            putString("providerId", providerId)
-            putString("baseUrl", baseUrl)
-            putString("model", model)
-            putString("reasoningEffort", effort)
-            putBoolean("hasApiKey", hasApiKey)
-            putString("maskedKey", maskedKey)
-        }
-    }
+    private fun currentSummary(): WritableMap =
+        AiConfigLogic.readSnapshot(store, cipher).toWritableMap()
 
     @ReactMethod
     fun getConfigSummary(p: Promise) {
@@ -161,34 +295,19 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     @ReactMethod
     fun saveConfig(config: ReadableMap, p: Promise) {
         try {
-            val providerId = getStringOrNull(config, KEY_PROVIDER) ?: ""
-            val baseUrl = (getStringOrNull(config, KEY_BASE_URL) ?: "").trim()
-            val model = (getStringOrNull(config, KEY_MODEL) ?: "").trim()
-            val effort = normalizeEffort(getStringOrNull(config, KEY_EFFORT))
-            val urlError = validateHttpsUrl(baseUrl)
-            if (urlError != null) {
-                p.reject("E_INVALID_BASE_URL", urlError)
-                return
+            // 关键：读 JS 输入用 FIELD_*（含明文 `apiKey`），与落盘键 PREF_API_KEY_ENC="apiKeyEnc" 严格分离。
+            val input = AiConfigInput(
+                providerId = getStringOrNull(config, AiConfigFieldKeys.PROVIDER),
+                baseUrl = getStringOrNull(config, AiConfigFieldKeys.BASE_URL),
+                model = getStringOrNull(config, AiConfigFieldKeys.MODEL),
+                effort = getStringOrNull(config, AiConfigFieldKeys.EFFORT),
+                apiKeyFieldPresent = config.hasKey(AiConfigFieldKeys.API_KEY),
+                apiKeyFieldValue = getStringOrNull(config, AiConfigFieldKeys.API_KEY),
+            )
+            when (val result = AiConfigLogic.save(store, cipher, input)) {
+                is AiSaveResult.Ok -> p.resolve(result.snapshot.toWritableMap())
+                is AiSaveResult.Error -> p.reject("E_INVALID_CONFIG", result.message)
             }
-            if (model.isEmpty()) {
-                p.reject("E_INVALID_MODEL", "模型名不能为空")
-                return
-            }
-            val editor = prefs.edit()
-            editor.putString(KEY_PROVIDER, providerId)
-            editor.putString(KEY_BASE_URL, baseUrl)
-            editor.putString(KEY_MODEL, model)
-            editor.putString(KEY_EFFORT, effort)
-            if (config.hasKey(KEY_API_KEY)) {
-                val apiKey = getStringOrNull(config, KEY_API_KEY) ?: ""
-                if (apiKey.isEmpty()) {
-                    editor.remove(KEY_API_KEY)
-                } else {
-                    editor.putString(KEY_API_KEY, AiSecretEnvelope.seal(apiKey, secretKey()))
-                }
-            }
-            editor.apply()
-            p.resolve(currentSummary())
         } catch (error: Exception) {
             p.reject("E_SAVE_FAILED", error.message ?: "保存配置失败")
         }
@@ -197,7 +316,7 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     @ReactMethod
     fun clearConfig(p: Promise) {
         try {
-            prefs.edit().clear().apply()
+            store.clear()
             try {
                 keystore().deleteEntry(KEY_ALIAS)
             } catch (error: Exception) {
@@ -213,14 +332,14 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     @ReactMethod
     fun getApiKey(p: Promise) {
         try {
-            val envelope = prefs.getString(KEY_API_KEY, null)
+            val envelope = store.getString(AiConfigPrefKeys.API_KEY_ENC)
             if (envelope == null) {
                 p.resolve(null)
                 return
             }
             val plain = AiSecretEnvelope.open(envelope, secretKey())
             if (plain == null || plain.isEmpty()) {
-                prefs.edit().remove(KEY_API_KEY).apply()
+                store.putString(AiConfigPrefKeys.API_KEY_ENC, null)
                 p.resolve(null)
                 return
             }
@@ -251,14 +370,5 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
         private const val PREFS_NAME = "xpeng_ai"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "xpeng.ai.v1"
-
-        private const val KEY_PROVIDER = "providerId"
-        private const val KEY_BASE_URL = "baseUrl"
-        private const val KEY_MODEL = "model"
-        private const val KEY_EFFORT = "reasoningEffort"
-        private const val KEY_API_KEY = "apiKeyEnc"
-
-        private const val EFFORT_NONE = "none"
-        private val EFFORTS = setOf("none", "low", "medium", "high", "xhigh", "max")
     }
 }

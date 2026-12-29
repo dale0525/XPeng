@@ -38,15 +38,27 @@ function num(source: unknown, path: readonly string[]): number | null {
   return typeof cursor === 'number' && Number.isFinite(cursor) ? cursor : null;
 }
 
-/** 深路径取 0/1 布尔；缺失返回 null。 */
-function flag(source: unknown, path: readonly string[]): boolean | null {
+/**
+ * 深路径取三态布尔：严格区分 `0 → false`、`1 → true`、其它值（`-1` / 未同步 / `null` /
+ * `undefined` / 非 0|1）→ `null`（未知/未同步）。**严禁**把 `-1` 或缺失值误报为 true/false。
+ */
+function tri(source: unknown, path: readonly string[]): boolean | null {
   const value = num(source, path);
-  return value === null ? null : value !== 0;
+  if (value === null) return null;
+  if (value === 0) return false;
+  if (value === 1) return true;
+  return null;
 }
 
-/** 深路径取 0/1 布尔，缺失按 false（用于「闸门/开合」类字段的稳定默认）。 */
-function opened(source: unknown, path: readonly string[]): boolean {
-  return flag(source, path) === true;
+/**
+ * 充电判定：沿用仓库既有已验证口径（`widget-bridge`）——以剩余充电分钟数 `> 0` 判定充电中。
+ * `> 0 → true`，`=== 0 → false`，缺失/负数/`-1` → `null`。**不**用 `charging_state` 布尔化。
+ */
+function chargeFromRemainingMinutes(minutes: number | null): boolean | null {
+  if (minutes === null) return null;
+  if (minutes > 0) return true;
+  if (minutes === 0) return false;
+  return null;
 }
 
 /**
@@ -128,8 +140,10 @@ export function projectLlmVehicleSnapshot(input: LlmVehicleSnapshotInput = {}): 
     battery: {
       soc: num(inst, ['charge', 'battery_soc']),
       rangeKm: num(inst, ['odometer', 'avalible_driving_distance']),
-      charging: flag(inst, ['charge', 'charging_state']),
-      chargingState: num(inst, ['charge', 'charging_state']),
+      // 充电判定沿用仓库既有已验证口径（widget-bridge）：time_to_complete_charge_min > 0 → true；
+      // === 0 → false；缺失/负数/-1 → null。charging_state 语义未实证，仅作原始值保留。
+      charging: chargeFromRemainingMinutes(num(inst, ['charge', 'time_to_complete_charge_min'])),
+      rawChargingState: num(inst, ['charge', 'charging_state']),
       chargeGunStatus: num(inst, ['charge', 'charge_gun_status']),
       timeToCompleteChargeMin: num(inst, ['charge', 'time_to_complete_charge_min']),
     },
@@ -138,17 +152,17 @@ export function projectLlmVehicleSnapshot(input: LlmVehicleSnapshotInput = {}): 
       fr: num(inst, ['tpms', 'tpms_pressure_fr']),
       rl: num(inst, ['tpms', 'tpms_pressure_rl']),
       rr: num(inst, ['tpms', 'tpms_pressure_rr']),
-      flWarn: flag(inst, ['tpms', 'tpms_pressure_fl_warn']) === true,
-      frWarn: flag(inst, ['tpms', 'tpms_pressure_fr_warn']) === true,
-      rlWarn: flag(inst, ['tpms', 'tpms_pressure_rl_warn']) === true,
-      rrWarn: flag(inst, ['tpms', 'tpms_pressure_rr_warn']) === true,
+      flWarn: tri(inst, ['tpms', 'tpms_pressure_fl_warn']),
+      frWarn: tri(inst, ['tpms', 'tpms_pressure_fr_warn']),
+      rlWarn: tri(inst, ['tpms', 'tpms_pressure_rl_warn']),
+      rrWarn: tri(inst, ['tpms', 'tpms_pressure_rr_warn']),
     },
     doors: {
-      locked: flag(inst, ['door', 'driver_door_lock_st']),
-      driverAjar: opened(inst, ['door', 'driver_door_ajar_st']),
-      passengerAjar: opened(inst, ['door', 'passenger_door_ajar_st']),
-      rearLeftAjar: opened(inst, ['door', 'rear_left_door_ajar_st']),
-      rearRightAjar: opened(inst, ['door', 'rear_right_door_ajar_st']),
+      locked: tri(inst, ['door', 'driver_door_lock_st']),
+      driverAjar: tri(inst, ['door', 'driver_door_ajar_st']),
+      passengerAjar: tri(inst, ['door', 'passenger_door_ajar_st']),
+      rearLeftAjar: tri(inst, ['door', 'rear_left_door_ajar_st']),
+      rearRightAjar: tri(inst, ['door', 'rear_right_door_ajar_st']),
     },
     windows: {
       frontLeft: num(inst, ['window', 'front_left_window_position']),
@@ -157,20 +171,20 @@ export function projectLlmVehicleSnapshot(input: LlmVehicleSnapshotInput = {}): 
       rearRight: num(inst, ['window', 'rear_right_window_position']),
       sunshade: num(inst, ['window', 'sky_sun_shade_position']),
     },
-    trunk: { ajar: flag(inst, ['door', 'trunk_ajar_st']) },
+    trunk: { ajar: tri(inst, ['door', 'trunk_ajar_st']) },
     sentinel: {
-      enabled: flag(inst, ['ext', 'soldier_camera_status']),
+      enabled: tri(inst, ['ext', 'soldier_camera_status']),
       sensitivity: num(inst, ['ext', 'sentinel_mode_sensitivity']),
       recorderStatus: num(inst, ['ext', 'soldier_camera_status']),
     },
     hvac: {
-      on: flag(inst, ['hvac', 'hvac_on']),
+      on: tri(inst, ['hvac', 'hvac_on']),
       temp: num(inst, ['hvac', 'hvac_temp']),
       innerTemp: num(inst, ['hvac', 'hvac_inner_temp']),
       windSpeed: num(inst, ['hvac', 'hvac_wind_speed']),
-      defrost: flag(inst, ['hvac', 'hvac_defrost']),
-      quickCool: flag(inst, ['hvac', 'hvac_quick_cool_mode']),
-      quickWarm: flag(inst, ['hvac', 'hvac_quick_warm_mode']),
+      defrost: tri(inst, ['hvac', 'hvac_defrost']),
+      quickCool: tri(inst, ['hvac', 'hvac_quick_cool_mode']),
+      quickWarm: tri(inst, ['hvac', 'hvac_quick_warm_mode']),
     },
     seats: {
       driverHeat: num(inst, ['seat', 'driver_seat_heat']),
@@ -184,6 +198,6 @@ export function projectLlmVehicleSnapshot(input: LlmVehicleSnapshotInput = {}): 
     },
     steeringWheelHeat: num(inst, ['hvac', 'steering_heat']),
     mirrorHeat: num(inst, ['hvac', 'mirror_heat']),
-    remoteStart: flag(inst, ['power', 'remote_start_status']),
+    remoteStart: tri(inst, ['power', 'remote_start_status']),
   };
 }

@@ -17,7 +17,8 @@ import { sessionStore } from './session';
 import { BlePreconditionError, connectPreparedBle, type BleConnectPermissions } from './ble-connect';
 import { blePrepareLogLine } from '@xpeng/protocol/src/diagnostic-log';
 import { diagLog, redactor, setDiagDetail, diagBleCapability, diagBleFallback, diagBleCommand } from './diag';
-import { authorizedBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
 import { bleKeyEnabledKey, expRangingKey, parseExpEnabled } from './storage-keys';
 import { captureNativeBleTrace, recordRangingSummary } from './health-snapshot-store';
@@ -49,6 +50,8 @@ interface BleNative {
   ): Promise<void>;
   dumpServices(mac: string): Promise<Array<{ service: string; characteristics: Array<{ uuid: string; handle: number; properties: number }> }>>;
   write(mac: string, hex: string): Promise<void>;
+  /** AI agent 写帧的 origin 通道（可选：旧原生壳/旧 mock 无此方法）。 */
+  writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
   disconnect(mac: string): Promise<void>;
   startKeepAlive(text: string): Promise<void>;
   updateKeepAlive(text: string): Promise<void>;
@@ -88,16 +91,19 @@ const wifiBridge = NativeModules.XpengWifiLocation as WifiLocationNative;
 class NativeBleTransport implements BleTransport {
   private mac = '';
   private emitter = new NativeEventEmitter(NativeModules.XpengBle);
+  /** 本次 BLE 操作的控制来源；缺省 human（零行为回归）。由 executeV2 根据 options.auth 写入。 */
+  private controlAuth?: ControlAuthContext;
   /** 累计发出的写帧数；executeV2 用它判断「本次操作是否一帧都没发出去」。 */
   writesSent = 0;
+  setControlAuth(auth: ControlAuthContext | undefined) { this.controlAuth = auth; }
   async connect(mac: string) {
     this.mac = mac.toUpperCase();
     await connectPreparedBle(bridge, mac);
   }
   write(data: Uint8Array) {
     this.writesSent += 1;
-    // 统一 BLE 写帧安全出口：human 直通，agent 需一次性允许标记（见 ai-control-gate）。
-    return authorizedBleWrite({ channel: 'ble-v2' }, () => bridge.write(this.mac, toHex(data)));
+    // 统一 BLE 写帧安全出口：human 走既有 write，agent 走 writeWithOrigin（见 ai-control-gate）。
+    return performBleWrite({ channel: 'ble-v2', bridge, mac: this.mac, hex: toHex(data), auth: this.controlAuth });
   }
   disconnect() { return bridge.disconnect(this.mac); }
   onData(callback: (data: Uint8Array) => void) {
@@ -125,6 +131,8 @@ export interface BleV2CommandOptions {
   timeoutMs?: number;
   /** Wait for the car's 0x0070 control ACK. RPA activation (0x03) has none, so it passes false. */
   expectCommandAck?: boolean;
+  /** 控制来源：缺省 human（零行为回归）；agent 时写帧经 writeWithOrigin。 */
+  auth?: ControlAuthContext;
 }
 
 /**
@@ -512,6 +520,7 @@ async function executeV2(options: BleV2CommandOptions) {
   operationError = undefined;
   operationStage = undefined;
   operationActive = true;
+  transport.setControlAuth(options.auth);
   const controller = new AbortController();
   operationAbort = controller;
   const generation = accountGeneration;

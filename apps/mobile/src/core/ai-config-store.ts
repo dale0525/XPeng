@@ -10,14 +10,18 @@
  */
 import { NativeModules } from 'react-native';
 import type { AiConfigSummary, AiReasoningEffort } from '@xpeng/protocol/src/ai-contracts';
+import { normalizeAiReasoningEffort } from '@xpeng/protocol/src/ai-config';
 
 /** 保存配置入参。 */
 export interface AiSaveConfigInput {
   providerId: string;
   baseUrl: string;
   model: string;
-  reasoningEffort: AiReasoningEffort | string;
-  /** `undefined` = 保留已有密文；空串 = 显式清除；非空 = 加密覆盖。 */
+  reasoningEffort: AiReasoningEffort;
+  /**
+   * `undefined`/`null` = 保留已有密文；空串或纯空白 = 显式清除；非空 = 加密覆盖。
+   * （`null` 原样传给原生，原生按「字段出现且为 null」处理为保留，见 `AiConfigLogic.save`。）
+   */
   apiKey?: string | null;
 }
 
@@ -42,15 +46,11 @@ const UNSET_SUMMARY: AiConfigSummary = {
   maskedKey: '',
 };
 
-const EFFORT_SET: ReadonlySet<string> = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-
 /** 把原生返回值收敛成严格摘要，并对任何意外字段做白名单过滤（防明文 Key 误带出）。 */
 function sanitizeSummary(raw: unknown): AiConfigSummary {
   if (!raw || typeof raw !== 'object') return { ...UNSET_SUMMARY };
   const record = raw as Record<string, unknown>;
-  const effort = typeof record.reasoningEffort === 'string' && EFFORT_SET.has(record.reasoningEffort)
-    ? (record.reasoningEffort as AiReasoningEffort)
-    : 'none';
+  const effort = normalizeAiReasoningEffort(record.reasoningEffort);
   const maskedKey = typeof record.maskedKey === 'string' ? record.maskedKey : '';
   return {
     configured: record.configured === true,
@@ -95,10 +95,10 @@ export const aiConfigStore: AiConfigStore = {
       providerId: input.providerId,
       baseUrl: input.baseUrl,
       model: input.model,
-      reasoningEffort: input.reasoningEffort,
+      reasoningEffort: normalizeAiReasoningEffort(input.reasoningEffort),
     };
-    // 只有显式提供 apiKey 才传给原生（undefined = 保留原密文）。
-    if (input.apiKey !== undefined) payload.apiKey = input.apiKey ?? '';
+    // 字段缺失(`undefined`)=保留原密文；显式 `null` 原样传（原生也按保留处理）；空串/空白=清除。
+    if (input.apiKey !== undefined) payload.apiKey = input.apiKey;
     return sanitizeSummary(await native.saveConfig(payload));
   },
 

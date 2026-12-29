@@ -19,6 +19,7 @@ import {
   consumeBleWriteNonce,
   issueBleWriteNonce,
   issueConfirmationTicket,
+  performBleWrite,
   resetControlGate,
 } from '../packages/protocol/src/ai-control-gate.ts';
 import type { AgentControlAuth, ControlAuthContext } from '../packages/protocol/src/ai-contracts.ts';
@@ -163,106 +164,136 @@ test('canonicalArgsHash 键序无关、值归一化', () => {
 });
 
 // ── BLE 写帧安全出口 ──────────────────────────────────────────────────────
+// 以下按「四个适配器（ble-v2 / summon / pile / ble-v3）统一调用的原生桥出口」
+// `performBleWrite` 做离线记录型假桥测试，等价于真实适配器路径（不依赖真车/原生）。
 
-test('BLE human 对所有渠道直通（零行为回归）', async () => {
+interface RecordedCall { method: 'write' | 'writeWithOrigin'; mac: string; hex: string; origin?: string; allowance?: string | null }
+
+function recordingBridge() {
+  const calls: RecordedCall[] = [];
+  const consumed = new Set<string>();
+  return {
+    calls,
+    write: async (mac: string, hex: string) => { calls.push({ method: 'write', mac, hex }); },
+    writeWithOrigin: async (mac: string, hex: string, origin: string, allowance: string | null) => {
+      // 复刻原生契约：空白/重复标记拒绝（纵深防御）。
+      if (allowance === null || allowance.trim().length === 0) throw new Error('native: blank allowance');
+      if (consumed.has(allowance)) throw new Error('native: replay');
+      consumed.add(allowance);
+      calls.push({ method: 'writeWithOrigin', mac, hex, origin, allowance });
+    },
+  };
+}
+
+const MAC = 'AA:BB:CC:DD:EE:FF';
+const HEX = '01020304';
+
+test('performBleWrite human 对四渠道直通既有 write，不调 writeWithOrigin（零行为回归）', async () => {
   for (const channel of ['ble-v2', 'summon', 'pile', 'ble-v3'] as const) {
-    let called = 0;
-    const result = await authorizedBleWrite({ channel }, async () => {
-      called += 1;
-      return 'ok';
-    });
-    assert.equal(result, 'ok');
-    assert.equal(called, 1);
+    const bridge = recordingBridge();
+    await performBleWrite({ channel, bridge, mac: MAC, hex: HEX });
+    assert.deepEqual(bridge.calls, [{ method: 'write', mac: MAC, hex: HEX }], `${channel} human 应只走 write`);
   }
 });
 
-test('BLE agent：summon / pile / 三代渠道硬拒，且绝不调用 write', async () => {
+test('performBleWrite agent：summon / pile / 三代渠道硬拒，零原生桥调用', async () => {
   resetControlGate();
   for (const channel of ['summon', 'pile', 'ble-v3'] as const) {
-    let called = 0;
+    const bridge = recordingBridge();
     await assert.rejects(
-      authorizedBleWrite({ channel, auth: agent() }, async () => {
-        called += 1;
-      }),
+      performBleWrite({ channel, bridge, mac: MAC, hex: HEX, auth: agent() }),
       (error: unknown) => {
         assert.ok(error instanceof ControlGateError);
         assert.equal(error.code, 'forbidden');
         return true;
       },
     );
-    assert.equal(called, 0, `${channel} 渠道不应写帧`);
+    assert.equal(bridge.calls.length, 0, `${channel} 渠道 agent 不应产生任何原生桥调用`);
   }
 });
 
-test('BLE agent v2：缺一次性标记被拒；有效标记单次消费；重复/过期被拒', async () => {
+test('performBleWrite agent v2：走 writeWithOrigin(agent, 一次性标记)，token 每次不同', async () => {
   resetControlGate();
-  // 缺标记。
-  await assert.rejects(
-    authorizedBleWrite({ channel: 'ble-v2', auth: agent() }, async () => undefined),
-    (error: unknown) => {
-      assert.ok(error instanceof ControlGateError);
-      assert.equal(error.code, 'confirmation_required');
-      return true;
-    },
-  );
-
-  // 有效标记（经 auth.writeNonce）→ 写一次成功。
-  const nonce = issueBleWriteNonce(0);
-  let called = 0;
-  await authorizedBleWrite({ channel: 'ble-v2', auth: agent({ writeNonce: nonce }), now: 1000 }, async () => {
-    called += 1;
-  });
-  assert.equal(called, 1);
-  // 重复消费同一标记被拒。
-  await assert.rejects(
-    authorizedBleWrite({ channel: 'ble-v2', auth: agent({ writeNonce: nonce }), now: 1500 }, async () => undefined),
-    (error: unknown) => {
-      assert.ok(error instanceof ControlGateError);
-      assert.equal(error.code, 'confirmation_required');
-      return true;
-    },
-  );
-
-  // 过期标记被拒。
-  const expiring = issueBleWriteNonce(0);
-  await assert.rejects(
-    authorizedBleWrite({ channel: 'ble-v2', auth: agent({ writeNonce: expiring }), now: BLE_WRITE_NONCE_TTL_MS }, async () => undefined),
-    (error: unknown) => {
-      assert.ok(error instanceof ControlGateError);
-      assert.equal(error.code, 'confirmation_expired');
-      return true;
-    },
-  );
+  const bridge = recordingBridge();
+  await performBleWrite({ channel: 'ble-v2', bridge, mac: MAC, hex: HEX, auth: agent(), now: 10 });
+  await performBleWrite({ channel: 'ble-v2', bridge, mac: MAC, hex: HEX, auth: agent(), now: 20 });
+  assert.equal(bridge.calls.length, 2);
+  for (const call of bridge.calls) {
+    assert.equal(call.method, 'writeWithOrigin');
+    assert.equal(call.origin, 'agent');
+    assert.ok(call.allowance && call.allowance.length > 0, 'allowance 非空');
+    assert.ok(!String(call.allowance).includes(HEX), 'allowance 不含帧明文');
+  }
+  assert.notEqual(bridge.calls[0]!.allowance, bridge.calls[1]!.allowance, '每次写帧应使用新的一次性标记');
 });
 
-test('BLE agent v2 带敏感 commandId 时须同时持凭证与标记', async () => {
+test('performBleWrite agent v2 敏感动作无票：拒绝且零原生桥调用（无票即拦）', async () => {
   resetControlGate();
-  const nonce = issueBleWriteNonce(0);
-  // 有 nonce、有 commandId（敏感）但无票 → confirmation_required。
+  const bridge = recordingBridge();
   await assert.rejects(
-    authorizedBleWrite(
-      { channel: 'ble-v2', auth: agent({ writeNonce: nonce }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 },
-      async () => undefined,
-    ),
+    performBleWrite({ channel: 'ble-v2', bridge, mac: MAC, hex: HEX, auth: agent(), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 }),
     (error: unknown) => {
       assert.ok(error instanceof ControlGateError);
       assert.equal(error.code, 'confirmation_required');
       return true;
     },
   );
+  assert.equal(bridge.calls.length, 0);
+});
 
-  // 补上凭证后可写。
+test('performBleWrite agent v2 敏感动作持票：写帧成功', async () => {
   resetControlGate();
-  const nonce2 = issueBleWriteNonce(0);
   const ticket = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
-  let called = 0;
-  await authorizedBleWrite(
-    { channel: 'ble-v2', auth: agent({ writeNonce: nonce2, ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 },
-    async () => {
-      called += 1;
+  const bridge = recordingBridge();
+  await performBleWrite({
+    channel: 'ble-v2', bridge, mac: MAC, hex: HEX,
+    auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1,
+  });
+  assert.equal(bridge.calls.length, 1);
+  assert.equal(bridge.calls[0]!.method, 'writeWithOrigin');
+  assert.equal(bridge.calls[0]!.origin, 'agent');
+});
+
+test('performBleWrite agent v2 标记重放：重复同一 allowance 被拒', async () => {
+  resetControlGate();
+  const nonce = issueBleWriteNonce(0);
+  const bridge = recordingBridge();
+  await performBleWrite({ channel: 'ble-v2', bridge, mac: MAC, hex: HEX, auth: agent(), writeNonce: nonce, now: 1 });
+  const before = bridge.calls.length;
+  await assert.rejects(
+    performBleWrite({ channel: 'ble-v2', bridge, mac: MAC, hex: HEX, auth: agent(), writeNonce: nonce, now: 2 }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlGateError);
+      assert.equal(error.code, 'confirmation_required');
+      return true;
     },
   );
-  assert.equal(called, 1);
+  assert.equal(bridge.calls.length, before, '重放请求不得产生新的原生桥调用');
+});
+
+test('performBleWrite agent v2：旧桥无 writeWithOrigin 时拒绝，不退化直写', async () => {
+  resetControlGate();
+  let wrote = 0;
+  const legacy = { write: async () => { wrote += 1; } };
+  await assert.rejects(
+    performBleWrite({ channel: 'ble-v2', bridge: legacy, mac: MAC, hex: HEX, auth: agent(), now: 1 }),
+    (error: unknown) => {
+      assert.ok(error instanceof ControlGateError);
+      assert.equal(error.code, 'blocked');
+      return true;
+    },
+  );
+  assert.equal(wrote, 0);
+});
+
+test('authorizedBleWrite 直接出口：human 传 null，agent v2 传非空 allowance', async () => {
+  resetControlGate();
+  let humanAllowance: string | null | undefined = 'sentinel';
+  await authorizedBleWrite({ channel: 'ble-v2' }, async (allowance) => { humanAllowance = allowance; });
+  assert.equal(humanAllowance, null);
+  let agentAllowance: string | null | undefined = null;
+  await authorizedBleWrite({ channel: 'ble-v2', auth: agent(), now: 1 }, async (allowance) => { agentAllowance = allowance; });
+  assert.ok(typeof agentAllowance === 'string' && agentAllowance.length > 0);
 });
 
 test('consumeBleWriteNonce 直接消费单次语义', () => {
