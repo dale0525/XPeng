@@ -160,6 +160,8 @@ let nonceSeq = 0;
 export function resetControlGate(): void {
   activeTickets.clear();
   activeNonces.clear();
+  for (const state of activeGrantStates) state.active = false;
+  activeGrantStates.clear();
   ticketSeq = 0;
   nonceSeq = 0;
 }
@@ -402,4 +404,194 @@ export async function performBleWrite(request: PerformBleWriteRequest): Promise<
       await bridge.writeWithOrigin(mac, hex, 'agent', allowance);
     },
   );
+}
+
+/**
+ * BLE 操作授权生命周期上限（ms）。一次命令确认只覆盖「一次操作」，过期即失效，
+ * 防止确认卡被无限期复用。帧级原生标记仍各自短期（`BLE_WRITE_NONCE_TTL_MS`）。
+ */
+export const BLE_OPERATION_TTL_MS = 30_000;
+
+/** 开始一次 BLE 操作所需的上下文。 */
+export interface BeginBleOperationRequest {
+  channel: BleWriteChannel;
+  auth?: ControlAuthContext | null;
+  /** 稳定命令 id（agent 必填；human 忽略）。风险分级与凭证绑定的键。 */
+  commandId?: string;
+  vin?: string | null;
+  args?: Record<string, unknown>;
+  now?: number;
+  /** 该操作允许的最大写帧数；`0`/缺省 = 不限（仅受 TTL 约束）。 */
+  maxFrames?: number;
+  /** grant 生命周期；缺省 `BLE_OPERATION_TTL_MS`。 */
+  ttlMs?: number;
+}
+
+interface BleGrantState {
+  active: boolean;
+  frames: number;
+  expiresAt: number;
+  /** 0 = 不限。 */
+  maxFrames: number;
+}
+
+const activeGrantStates = new Set<BleGrantState>();
+
+/**
+ * 操作级 BLE 授权句柄。
+ *
+ * - `human`（缺省）：无状态直通句柄（`isAgent === false`），所有帧由既有 `write` 直写；
+ * - `agent`：句柄在**操作启动前**已过 `assertControlAllowed`（`forbidden` 硬拒、敏感动作
+ *   一次性凭证在启动时即消费、强绑定 uid+vin+commandId+canonicalArgsHash）；生命周期受
+ *   TTL 与可选帧预算约束。每帧经 [`nextFrameAllowance`] 领取一个新的、绑定本句柄的
+ *   一次性原生标记；`finish()` / `revoke()` / 过期 / 超预算后，任何后续帧一律硬拒。
+ */
+export interface BleOperationGrant {
+  readonly origin: ControlOrigin;
+  readonly channel: BleWriteChannel;
+  readonly isAgent: boolean;
+  /** 领取下一帧的一次性原生标记；human 返回 `null`。失效/超预算抛错。 */
+  nextFrameAllowance(now?: number): string | null;
+  /** 正常结束：此后帧级授权立即失效。 */
+  finish(): void;
+  /** 取消/异常：立即失效（与 `finish` 等效，语义更明确）。 */
+  revoke(): void;
+  /** 当前是否仍有效（未结束、未过期）。 */
+  isActive(now?: number): boolean;
+}
+
+/**
+ * 开启一次 BLE 操作，返回操作级授权句柄。
+ *
+ * 语义（对齐 Issue #35 命令级验收）：
+ * - `human`（缺省）：直通无开销，返回无状态句柄；
+ * - `agent` + 非 `ble-v2` 渠道（summon / pile / ble-v3）：**操作启动前**即抛 `forbidden`，
+ *   适配器据此在激活/写帧之前零原生调用地拒绝；
+ * - `agent` + `ble-v2`：`assertControlAllowed` 在启动前一次性核验（敏感动作消费凭证）；
+ *   通过后签发绑定 TTL/帧预算的 `grant`，一次确认覆盖本次操作的全部帧。
+ */
+export function beginBleOperation(request: BeginBleOperationRequest): BleOperationGrant {
+  const auth = request.auth ?? undefined;
+  const origin: ControlOrigin = auth?.origin ?? 'human';
+  const channel = request.channel;
+
+  if (origin === 'human') {
+    return {
+      origin,
+      channel,
+      isAgent: false,
+      nextFrameAllowance: () => null,
+      finish: () => {},
+      revoke: () => {},
+      isActive: () => true,
+    };
+  }
+
+  if (channel !== 'ble-v2') {
+    throw new ControlGateError('forbidden', `AI 不可通过 ${channel} 渠道发起操作`);
+  }
+
+  const agentAuth = auth as AgentControlAuth;
+  const now = request.now ?? Date.now();
+  // 启动前一次性核验：forbidden 硬拒、敏感动作消费凭证、强绑定校验（含 canonicalArgsHash）。
+  assertControlAllowed(agentAuth, request.commandId ?? '', request.vin ?? null, now, {
+    uid: agentAuth.uid,
+    args: request.args,
+  });
+
+  const state: BleGrantState = {
+    active: true,
+    frames: 0,
+    expiresAt: now + (request.ttlMs ?? BLE_OPERATION_TTL_MS),
+    maxFrames: request.maxFrames && request.maxFrames > 0 ? request.maxFrames : 0,
+  };
+  activeGrantStates.add(state);
+
+  return {
+    origin,
+    channel,
+    isAgent: true,
+    nextFrameAllowance(at?: number): string | null {
+      const time = at ?? Date.now();
+      if (!state.active) throw new ControlGateError('cancelled', 'BLE 操作授权已结束或撤销');
+      if (time >= state.expiresAt) {
+        state.active = false;
+        throw new ControlGateError('confirmation_expired', 'BLE 操作授权已过期');
+      }
+      if (state.maxFrames > 0 && state.frames >= state.maxFrames) {
+        state.active = false;
+        throw new ControlGateError('blocked', 'BLE 操作超出授权帧预算');
+      }
+      state.frames += 1;
+      const allowance = issueBleWriteNonce(time);
+      // 本端即刻单次消费，原生侧再有独立去重作纵深防御。
+      consumeBleWriteNonce(allowance, time);
+      return allowance;
+    },
+    finish(): void {
+      state.active = false;
+      activeGrantStates.delete(state);
+    },
+    revoke(): void {
+      state.active = false;
+      activeGrantStates.delete(state);
+    },
+    isActive(at?: number): boolean {
+      return state.active && (at ?? Date.now()) < state.expiresAt;
+    },
+  };
+}
+
+/**
+ * 经操作授权句柄写一帧：human → 既有 `bridge.write`；agent → 校验句柄有效后领新的一次性
+ * 标记并调 `bridge.writeWithOrigin(mac, hex, 'agent', allowance)`。句柄失效直接硬拒。
+ */
+export async function writeBleOperationFrame(
+  bridge: BleWriteBridge,
+  mac: string,
+  hex: string,
+  grant: BleOperationGrant,
+  now?: number,
+): Promise<void> {
+  if (!grant.isAgent) {
+    await bridge.write(mac, hex);
+    return;
+  }
+  // 由 grant 统一判定：已结束/撤销 → cancelled，过期 → confirmation_expired，超预算 → blocked。
+  const allowance = grant.nextFrameAllowance(now);
+  if (!bridge.writeWithOrigin) {
+    throw new ControlGateError('blocked', '原生 BLE 桥缺少 writeWithOrigin，拒绝 agent 写帧');
+  }
+  await bridge.writeWithOrigin(mac, hex, 'agent', allowance);
+}
+
+/** 一次完整多帧 BLE 操作的驱动参数（供适配器与离线假桥测试复用同一执行路径）。 */
+export interface RunBleOperationRequest extends BeginBleOperationRequest {
+  bridge: BleWriteBridge;
+  mac: string;
+  frames: readonly string[];
+  /** 逐帧注入时刻（用于确定性测试过期/超预算）。返回 `undefined` 时用 `now`。 */
+  nowPerFrame?: (index: number) => number | undefined;
+}
+
+/**
+ * 驱动一次多帧 BLE 操作：统一 `begin → 逐帧写 → finish`，任何一帧抛错即 `revoke`。
+ * 这是四个适配器共享的执行路径（`ble.ts` 使用同一 grant；`summon/pile/ble-v3` 在
+ * 操作入口 `beginBleOperation` 即拦 agent）。
+ */
+export async function runBleOperationFrames(request: RunBleOperationRequest): Promise<{ frames: number }> {
+  const grant = beginBleOperation(request);
+  let count = 0;
+  try {
+    for (let i = 0; i < request.frames.length; i += 1) {
+      const at = request.nowPerFrame ? request.nowPerFrame(i) : request.now;
+      await writeBleOperationFrame(request.bridge, request.mac, request.frames[i]!, grant, at);
+      count += 1;
+    }
+    grant.finish();
+    return { frames: count };
+  } catch (error) {
+    grant.revoke();
+    throw error;
+  }
 }

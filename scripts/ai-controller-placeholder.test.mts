@@ -63,3 +63,18 @@ test('clearConversation 后在途异步摘要结果被丢弃（generation 防陈
   assert.equal(state.status, 'idle');
   assert.equal(state.configSummary.configured, false, '陈旧摘要也不得覆盖重置后的默认摘要');
 });
+
+test('stop() 后在途异步摘要结果被丢弃（不会把 stopped 覆盖成 done、不写消息）', async () => {
+  let release!: (value: AiConfigSummary) => void;
+  const gate = new Promise<AiConfigSummary>((resolve) => { release = resolve; });
+  const controller = createAiController({ getConfigSummary: () => gate });
+  const inFlight = controller.sendMessage('hi');
+  // 在途期间用户点停止 → 同步递增 generation。
+  controller.stop();
+  assert.equal(controller.getState().status, 'stopped');
+  release(summary());
+  await inFlight;
+  const state = controller.getState();
+  assert.equal(state.status, 'stopped', 'stop 后的在途结果不得把状态改写为 done');
+  assert.equal(state.messages.length, 0, 'stop 后的在途结果不得写入消息');
+});

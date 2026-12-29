@@ -12,7 +12,8 @@
 
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes';
-import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
+import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import type { PileTransport } from '@xpeng/protocol/src/pile-session';
 import { PileSession, generateHandshakeMaterial } from '@xpeng/protocol/src/pile-session';
@@ -46,7 +47,7 @@ const bridge = NativeModules.XpengBle as PileNative;
 /** Transport that routes frames through the native GATT bridge. */
 class PileNativeTransport implements PileTransport {
   private mac = '';
-  private auth?: ControlAuthContext;
+  private grant?: BleOperationGrant;
   private readonly emitter = new NativeEventEmitter(NativeModules.XpengBle);
   private queue: Uint8Array[] = [];
   private waiters: Array<{ resolve: (value: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
@@ -79,11 +80,13 @@ class PileNativeTransport implements PileTransport {
     return () => { this.dropListeners.delete(listener); };
   }
 
-  /** 设置本次桩写帧的控制来源（缺省 human）；agent 桩用被闸门硬拒。 */
-  setControlAuth(auth: ControlAuthContext | undefined) { this.auth = auth; }
+  /** 绑定本次桩操作的授权句柄（human 无状态直通，agent 为有效 grant）。 */
+  setGrant(grant: BleOperationGrant | undefined) { this.grant = grant; }
 
   write(frame: Uint8Array): Promise<void> {
-    return performBleWrite({ channel: 'pile', bridge, mac: this.mac, hex: toHex(frame), auth: this.auth });
+    const grant = this.grant;
+    if (grant) return writeBleOperationFrame(bridge, this.mac, toHex(frame), grant);
+    return bridge.write(this.mac, toHex(frame));
   }
 
   nextNotification(timeoutMs = 5000): Promise<Uint8Array> {
@@ -99,6 +102,8 @@ class PileNativeTransport implements PileTransport {
   }
 
   async disconnect(): Promise<void> {
+    this.grant?.finish();
+    this.grant = undefined;
     this.failWaiters(new Error('pile transport closed'));
     this.subscription?.remove();
     this.subscription = null;
@@ -144,8 +149,10 @@ export async function connectPile(
   stopCharging: () => Promise<unknown>;
 }> {
   const timeoutMs = options.timeoutMs ?? 15000;
+  // 操作级授权：agent 在此即被硬拒（pile 属 forbidden 渠道），零建链/零写帧。
+  const grant = beginBleOperation({ channel: 'pile', auth: options.auth, commandId: 'pile.connect' });
   const transport = new PileNativeTransport();
-  transport.setControlAuth(options.auth);
+  transport.setGrant(grant);
   try {
     await transport.connect(mac, timeoutMs);
     const session = new PileSession(transport);
@@ -157,6 +164,7 @@ export async function connectPile(
       stopCharging: () => session.stopCharging(),
     };
   } catch (error) {
+    grant.revoke();
     await transport.disconnect().catch(() => {});
     throw error;
   }

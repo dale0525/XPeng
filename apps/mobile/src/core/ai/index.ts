@@ -131,6 +131,8 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
     },
 
     stop(): void {
+      // 递增 generation：使在途异步（如读取配置摘要）返回后被丢弃，不会把 stopped 覆盖回 done。
+      generation += 1;
       state.status = 'stopped';
       emit();
     },

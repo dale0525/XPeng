@@ -102,7 +102,7 @@ test('连接/标定/发令入口全部被采集模式短路', () => {
     'startCalibration 缺少采集短路守卫',
   );
   // 手动车控入口同样零发令。
-  const prepared = extractFunction(ble, 'async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true)');
+  const prepared = extractFunction(ble, 'async function executePreparedV2(vin: string, commandCode: number, expectCommandAck = true, auth?: ControlAuthContext, commandId?: string)');
   assert.match(prepared, /\{\s*if \(rangingCollectorOnly\) throw new Error\('ranging-collector: no command'\);/);
 });
 

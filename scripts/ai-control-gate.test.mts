@@ -7,12 +7,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BLE_OPERATION_TTL_MS,
   BLE_WRITE_NONCE_TTL_MS,
   CONFIRMATION_TICKET_TTL_MS,
   ControlGateError,
   SENSITIVE_COMMAND_IDS,
   assertControlAllowed,
   authorizedBleWrite,
+  beginBleOperation,
   canonicalArgsHash,
   canonicalizeArgs,
   classifyCommandRisk,
@@ -21,7 +23,10 @@ import {
   issueConfirmationTicket,
   performBleWrite,
   resetControlGate,
+  runBleOperationFrames,
+  writeBleOperationFrame,
 } from '../packages/protocol/src/ai-control-gate.ts';
+import { createV3NativeTransport } from '../apps/mobile/src/core/ble-v3-transport.ts';
 import type { AgentControlAuth, ControlAuthContext } from '../packages/protocol/src/ai-contracts.ts';
 
 const UID = 'uid-1001';
@@ -308,4 +313,159 @@ test('ControlAuthContext 类型别名可用（防止契约漂移）', () => {
   const ai: ControlAuthContext = { origin: 'agent', uid: UID, vin: VIN };
   assert.equal(human.origin, 'human');
   assert.equal(ai.origin, 'agent');
+});
+
+// ── 操作级 BLE 授权（R2 P1-1）：一次确认覆盖一次操作的全部帧 ──────────────────
+
+const ALL_CHANNELS = ['ble-v2', 'summon', 'pile', 'ble-v3'] as const;
+
+test('操作级 human：四渠道均经既有 write 直通（零行为回归）', async () => {
+  for (const channel of ALL_CHANNELS) {
+    const bridge = recordingBridge();
+    const result = await runBleOperationFrames({ channel, bridge, mac: MAC, frames: ['aa', 'bb'] });
+    assert.equal(result.frames, 2);
+    assert.deepEqual(bridge.calls.map((c) => c.method), ['write', 'write']);
+  }
+});
+
+test('操作级 agent：summon / pile / ble-v3 在操作启动前硬拒，零原生桥调用', async () => {
+  resetControlGate();
+  for (const channel of ['summon', 'pile', 'ble-v3'] as const) {
+    const bridge = recordingBridge();
+    await assert.rejects(
+      runBleOperationFrames({ channel, bridge, mac: MAC, frames: ['aa'], auth: agent() }),
+      (error: unknown) => {
+        assert.ok(error instanceof ControlGateError);
+        assert.equal(error.code, 'forbidden');
+        return true;
+      },
+    );
+    assert.equal(bridge.calls.length, 0, `${channel} agent 不得产生任何桥调用`);
+  }
+});
+
+test('真实适配器 ble-v3：agent connect 在建链前被拒，假桥 0 调用；human 直通建链+写帧', async () => {
+  resetControlGate();
+  const calls = { connect: 0, write: 0, disconnect: 0 };
+  const fakeV3 = {
+    connectV3: async () => { calls.connect += 1; return { matched: true, topology: { services: [], negotiatedMtu: 185 } }; },
+    write: async () => { calls.write += 1; },
+    disconnect: async () => { calls.disconnect += 1; },
+    dumpV3Topology: async () => ({ services: [] }),
+    onData: () => () => {},
+  } as never;
+
+  const agentTransport = createV3NativeTransport(fakeV3, agent());
+  await assert.rejects(agentTransport.connect({ mac: MAC } as never), (error: unknown) => {
+    assert.ok(error instanceof ControlGateError);
+    assert.equal(error.code, 'forbidden');
+    return true;
+  });
+  assert.equal(calls.connect, 0, 'agent 不得触发 connectV3');
+  assert.equal(calls.write, 0, 'agent 不得写帧');
+
+  const humanTransport = createV3NativeTransport(fakeV3);
+  await humanTransport.connect({ mac: MAC } as never);
+  await humanTransport.write('01');
+  await humanTransport.write('02');
+  assert.equal(calls.connect, 1);
+  assert.equal(calls.write, 2, 'human 写帧应直通原生 write');
+});
+
+test('操作级 agent 二代多帧敏感操作：一张凭证完成全部帧，每帧不同 allowance', async () => {
+  resetControlGate();
+  const ticket = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
+  const bridge = recordingBridge();
+  const result = await runBleOperationFrames({
+    channel: 'ble-v2', bridge, mac: MAC, frames: ['01', '02', '03'],
+    auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1,
+  });
+  assert.equal(result.frames, 3);
+  assert.equal(bridge.calls.length, 3);
+  const allowances = new Set<string>();
+  for (const call of bridge.calls) {
+    assert.equal(call.method, 'writeWithOrigin');
+    assert.equal(call.origin, 'agent');
+    assert.ok(call.allowance && call.allowance.length > 0);
+    allowances.add(call.allowance!);
+  }
+  assert.equal(allowances.size, 3, '每帧应使用不同的一次性 allowance');
+});
+
+test('操作级 grant：finish 后不能再写帧，且同一凭证不能开第二次操作', async () => {
+  resetControlGate();
+  const ticket = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
+  const bridge = recordingBridge();
+  const grant = beginBleOperation({ channel: 'ble-v2', auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 });
+  await writeBleOperationFrame(bridge, MAC, '01', grant, 2);
+  grant.finish();
+  await assert.rejects(writeBleOperationFrame(bridge, MAC, '02', grant, 3), (error: unknown) => {
+    assert.ok(error instanceof ControlGateError);
+    assert.equal(error.code, 'cancelled');
+    return true;
+  });
+  // 同一张一次性凭证已被 begin 消费，不能再开第二次操作。
+  expectSyncGateError(
+    () => beginBleOperation({ channel: 'ble-v2', auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 4 }),
+    'confirmation_required',
+  );
+});
+
+test('操作级 grant：revoke / 过期 / 超帧预算后帧一律硬拒', async () => {
+  resetControlGate();
+  const ticket = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
+  const bridge = recordingBridge();
+
+  // revoke
+  const g1 = beginBleOperation({ channel: 'ble-v2', auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 });
+  await writeBleOperationFrame(bridge, MAC, '01', g1, 2);
+  g1.revoke();
+  await assert.rejects(writeBleOperationFrame(bridge, MAC, '02', g1, 3), (e: unknown) => (e as ControlGateError).code === 'cancelled');
+
+  // 过期
+  resetControlGate();
+  const ticket2 = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
+  const g2 = beginBleOperation({ channel: 'ble-v2', auth: agent({ ticket: ticket2 }), commandId: 'door.unlock', vin: VIN, args: {}, now: 0, ttlMs: 1000 });
+  await writeBleOperationFrame(bridge, MAC, '03', g2, 500);
+  await assert.rejects(writeBleOperationFrame(bridge, MAC, '04', g2, 1000), (e: unknown) => (e as ControlGateError).code === 'confirmation_expired');
+
+  // 超帧预算
+  resetControlGate();
+  const ticket3 = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: {}, now: 0 });
+  const g3 = beginBleOperation({ channel: 'ble-v2', auth: agent({ ticket: ticket3 }), commandId: 'door.unlock', vin: VIN, args: {}, now: 0, maxFrames: 2 });
+  await writeBleOperationFrame(bridge, MAC, '05', g3, 1);
+  await writeBleOperationFrame(bridge, MAC, '06', g3, 2);
+  await assert.rejects(writeBleOperationFrame(bridge, MAC, '07', g3, 3), (e: unknown) => (e as ControlGateError).code === 'blocked');
+});
+
+test('操作级 agent 二代：无票 / 错参操作均确认拒绝且零桥调用', async () => {
+  resetControlGate();
+  // 无票
+  const noTicket = recordingBridge();
+  await assert.rejects(
+    runBleOperationFrames({ channel: 'ble-v2', bridge: noTicket, mac: MAC, frames: ['01'], auth: agent(), commandId: 'door.unlock', vin: VIN, args: {}, now: 1 }),
+    (e: unknown) => (e as ControlGateError).code === 'confirmation_required',
+  );
+  assert.equal(noTicket.calls.length, 0, '无票时不得调用原生桥');
+
+  // 错参：凭证绑定 args={level:1}，操作用 {level:2}
+  const ticket = issueConfirmationTicket({ uid: UID, vin: VIN, commandId: 'door.unlock', args: { level: 1 }, now: 0 });
+  const wrongArgs = recordingBridge();
+  await assert.rejects(
+    runBleOperationFrames({ channel: 'ble-v2', bridge: wrongArgs, mac: MAC, frames: ['01'], auth: agent({ ticket }), commandId: 'door.unlock', vin: VIN, args: { level: 2 }, now: 1 }),
+    (e: unknown) => (e as ControlGateError).code === 'confirmation_required',
+  );
+  assert.equal(wrongArgs.calls.length, 0, '参数篡改时不得调用原生桥');
+});
+
+test('操作级 agent 二代：低风险动作无需凭证也能在一张 grant 下完成多帧', async () => {
+  resetControlGate();
+  const bridge = recordingBridge();
+  const result = await runBleOperationFrames({
+    channel: 'ble-v2', bridge, mac: MAC, frames: ['01', '02'],
+    auth: agent(), commandId: 'door.lock', vin: VIN, args: {}, now: 1,
+  });
+  assert.equal(result.frames, 2);
+  assert.equal(bridge.calls.length, 2);
+  assert.ok(BLE_OPERATION_TTL_MS > 0);
 });

@@ -13,7 +13,8 @@
  */
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes.ts';
 import { unpackV3Message } from '@xpeng/protocol/src/ble-v3-codec.ts';
-import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate.ts';
+import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate.ts';
+import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate.ts';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import type { V3Peripheral } from '@xpeng/protocol/src/ble-v3-types.ts';
 import type { V3LinkService } from '@xpeng/protocol/src/health-ranging-types.ts';
@@ -122,6 +123,7 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
   let currentMac = '';
   let currentMatched = false;
   let currentTopology: GattTopology | null = null;
+  let currentGrant: BleOperationGrant | undefined;
   const listeners = new Set<(hex: string) => void>();
   let bridgeSub: (() => void) | null = null;
 
@@ -134,6 +136,8 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
   };
 
   const disconnect = async (): Promise<void> => {
+    currentGrant?.finish();
+    currentGrant = undefined;
     const mac = currentMac;
     currentMac = '';
     currentMatched = false;
@@ -167,6 +171,8 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
       const mac = typeof opts.mac === 'string' ? opts.mac.trim().toUpperCase() : '';
       if (!mac) throw new Error('v3_invalid_mac');
       if (currentMac && currentMac !== mac) await disconnect();
+      // 操作级授权：agent 在此即被硬拒（ble-v3 属 forbidden 渠道），零建链/零写帧。
+      currentGrant = beginBleOperation({ channel: 'ble-v3', auth, commandId: 'ble-v3.connect' });
       const result = await bridge.connectV3({ ...opts, mac });
       currentMac = mac;
       currentMatched = result.matched === true;
@@ -181,7 +187,8 @@ export function createV3NativeTransport(bridge: V3BleBridge, auth?: ControlAuthC
       const bytes = fromHex(hex);
       const mtu = currentTopology?.negotiatedMtu;
       if (!frameFitsNegotiatedMtu(bytes.length, mtu)) throw new V3MtuTooSmallError();
-      await performBleWrite({ channel: 'ble-v3', bridge, mac: currentMac, hex, auth });
+      if (!currentGrant) throw new Error('v3_not_connected');
+      await writeBleOperationFrame(bridge, currentMac, hex, currentGrant);
     },
     onData(cb: (hex: string) => void): () => void {
       listeners.add(cb);

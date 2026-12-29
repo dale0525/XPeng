@@ -80,6 +80,10 @@ const INVALID_BASE_URLS = [
   'https://a..b.com', // 连续点
   'https://-x.com', // 主机名首字符非法
   'https://bad_host.com', // 主机名非法字符
+  'https://a.-b.com', // 中间标签首字符连字符
+  'https://a.b-.com', // 中间标签末尾连字符
+  'https://.a.com', // 空标签（前导点）
+  'https://example.com:٤٤٣', // 阿拉伯数字端口（非 ASCII）
 ];
 
 test('validateAiBaseUrl 共用矩阵：合法/非法清单两端一致（含 userinfo/端口/主机名）', () => {
@@ -95,6 +99,9 @@ test('validateAiBaseUrl 共用矩阵：合法/非法清单两端一致（含 use
   assert.match(validateAiBaseUrl('https://user@example.com').error!, /userinfo/);
   assert.match(validateAiBaseUrl('https://api.deepseek.com:70000').error!, /端口/);
   assert.match(validateAiBaseUrl('https://a..b.com').error!, /主机名/);
+  assert.match(validateAiBaseUrl('https://a.-b.com').error!, /主机名/);
+  assert.match(validateAiBaseUrl('https://a.b-.com').error!, /主机名/);
+  assert.match(validateAiBaseUrl('https://example.com:٤٤٣').error!, /端口/);
 });
 
 test('validateAiProviderConfig：Base URL 非 https、空模型名报错；reasoningEffort 归一回退', () => {

@@ -17,9 +17,16 @@ class AiConfigLogicTest {
 
     private class FakeStore : AiKeyValueStore {
         val map = mutableMapOf<String, String>()
+        var batchCalls = 0
         override fun getString(key: String): String? = map[key]
         override fun putString(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
+        }
+        override fun applyBatch(updates: Map<String, String?>) {
+            batchCalls += 1
+            for ((key, value) in updates) {
+                if (value == null) map.remove(key) else map[key] = value
+            }
         }
         override fun clear() = map.clear()
     }
@@ -177,6 +184,10 @@ class AiConfigLogicTest {
             "https://a..b.com",
             "https://-x.com",
             "https://bad_host.com",
+            "https://a.-b.com",
+            "https://a.b-.com",
+            "https://.a.com",
+            "https://example.com:٤٤٣",
         )
         for (url in valid) assertNull("$url 应合法", AiConfigLogic.validateBaseUrl(url))
         for (url in invalid) assertTrue("$url 应非法", AiConfigLogic.validateBaseUrl(url) != null)
@@ -185,5 +196,67 @@ class AiConfigLogicTest {
         assertEquals("Base URL 的端口非法", AiConfigLogic.validateBaseUrl("https://api.deepseek.com:70000"))
         assertEquals("Base URL 主机名非法", AiConfigLogic.validateBaseUrl("https://a..b.com"))
         assertEquals("Base URL 必须为字符串", AiConfigLogic.validateBaseUrl(null))
+    }
+
+    @Test
+    fun saveEncryptionFailureKeepsAllOldFieldsUnchanged() {
+        val store = FakeStore()
+        val cipher = FakeCipher()
+        // 先写入一份完整旧配置。
+        AiConfigLogic.save(store, cipher, input(
+            providerId = "deepseek",
+            baseUrl = "https://api.deepseek.com",
+            model = "deepseek-chat",
+            effort = "high",
+            apiKeyPresent = true,
+            apiKeyValue = "oldkey0123456789",
+        ))
+        val oldSnapshot = store.map.toMap()
+        val oldBatchCalls = store.batchCalls
+
+        // 换服务商 + 换地址 + 换密钥，但加密必然抛错。
+        val throwing = object : AiCipher {
+            override fun seal(plaintext: String): String = throw IllegalStateException("keystore seal failed")
+            override fun open(envelope: String): String? = cipher.open(envelope)
+        }
+        var threw = false
+        try {
+            AiConfigLogic.save(store, throwing, input(
+                providerId = "openai",
+                baseUrl = "https://api.openai.com/v1",
+                model = "gpt-4o",
+                effort = "low",
+                apiKeyPresent = true,
+                apiKeyValue = "newkey9876543210",
+            ))
+        } catch (error: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("加密失败应抛出", threw)
+        // 零部分写入：所有旧字段（含旧密文）原样保留，且没有发生批量提交。
+        assertEquals(oldSnapshot, store.map)
+        assertEquals(oldBatchCalls, store.batchCalls)
+    }
+
+    @Test
+    fun corruptCiphertextExceptionClearsBothReadSnapshotAndGetApiKey() {
+        val store = FakeStore()
+        store.map[AiConfigPrefKeys.PROVIDER] = "deepseek"
+        store.map[AiConfigPrefKeys.BASE_URL] = "https://api.deepseek.com"
+        store.map[AiConfigPrefKeys.MODEL] = "deepseek-chat"
+        store.map[AiConfigPrefKeys.API_KEY_ENC] = "enc:whatever"
+        val throwing = object : AiCipher {
+            override fun seal(plaintext: String): String = throw IllegalStateException("no")
+            override fun open(envelope: String): String? = throw IllegalStateException("keystore open failed")
+        }
+        // getApiKey 入口（复用 decryptStoredKeyOrClear）与 readSnapshot 结果一致：清理并返回 null。
+        assertNull("getApiKey 异常应返回 null", AiConfigLogic.decryptStoredKeyOrClear(store, throwing))
+        assertNull("坏密文应被清理", store.map[AiConfigPrefKeys.API_KEY_ENC])
+        // 再放一个坏密文验证 readSnapshot 同样清理。
+        store.map[AiConfigPrefKeys.API_KEY_ENC] = "enc:again"
+        val snapshot = AiConfigLogic.readSnapshot(store, throwing)
+        assertFalse(snapshot.hasApiKey)
+        assertEquals("", snapshot.maskedKey)
+        assertNull(store.map[AiConfigPrefKeys.API_KEY_ENC])
     }
 }

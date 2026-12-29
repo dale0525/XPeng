@@ -117,6 +117,15 @@ export interface UrlValidationResult {
  * 本函数对空串仍判非法；保存时必须填合法 `https://` 地址。TS 侧与原生侧均先 `trim()`
  * 再严检，不做「静默放过内含空白/控制字符/userinfo」的宽松处理。
  */
+/** 单个 DNS 标签：ASCII 字母/数字开头结尾，中间仅允许 ASCII 字母/数字/连字符；单字符亦合法。 */
+const LABEL_REGEX = /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/;
+
+/** 逐点分标签校验主机名；空标签（`a..b` / `.a` / `a.`）与标签首尾连字符一律拒绝。 */
+export function isValidHost(host: string): boolean {
+  if (!host) return false;
+  return host.split('.').every((label) => label.length > 0 && LABEL_REGEX.test(label));
+}
+
 export function validateBaseUrlCore(raw: unknown): string | null {
   if (typeof raw !== 'string') return 'Base URL 必须为字符串';
   const text = raw.trim();
@@ -133,13 +142,13 @@ export function validateBaseUrlCore(raw: unknown): string | null {
   if (colon >= 0) {
     host = authority.slice(0, colon);
     const portStr = authority.slice(colon + 1);
-    if (!portStr || !/^\d+$/.test(portStr)) return 'Base URL 的端口非法';
+    // 端口仅允许 ASCII 数字 '0'..'9'（与 Kotlin `c in '0'..'9'` 一致）。
+    if (!portStr || !/^[0-9]+$/.test(portStr)) return 'Base URL 的端口非法';
     const port = Number(portStr);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return 'Base URL 的端口非法';
   }
   if (!host) return 'Base URL 缺少主机名';
-  if (host.includes('..')) return 'Base URL 主机名非法';
-  if (!/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)) return 'Base URL 主机名非法';
+  if (!isValidHost(host)) return 'Base URL 主机名非法';
   return null;
 }
 

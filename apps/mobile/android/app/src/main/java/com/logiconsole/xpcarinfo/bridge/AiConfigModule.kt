@@ -24,6 +24,11 @@ internal interface AiKeyValueStore {
     fun getString(key: String): String?
     /** `value == null` 表示删除该键。 */
     fun putString(key: String, value: String?)
+    /**
+     * 单次**原子**批量提交：一次事务内写入/删除全部字段（`null` = 删除），末尾仅一次 `apply()`。
+     * 保证保存要么整体生效、要么整体不生效，杜绝加密失败时的部分写入。
+     */
+    fun applyBatch(updates: Map<String, String?>)
     fun clear()
 }
 
@@ -90,7 +95,14 @@ internal object AiConfigLogic {
     const val EFFORT_NONE = "none"
     val EFFORTS: Set<String> = setOf("none", "low", "medium", "high", "xhigh", "max")
 
-    private val HOST_REGEX = Regex("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+    /** 单个 DNS 标签：ASCII 字母/数字开头结尾，中间仅允许 ASCII 字母/数字/连字符；单字符亦合法。 */
+    private val LABEL_REGEX = Regex("^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$")
+
+    /** 逐点分标签校验主机名；空标签（`a..b`/`.a`/`a.`）与标签首尾连字符一律拒绝。 */
+    internal fun isValidHost(host: String): Boolean {
+        if (host.isEmpty()) return false
+        return host.split('.').all { it.isNotEmpty() && LABEL_REGEX.matches(it) }
+    }
 
     fun normalizeEffort(raw: String?): String {
         val value = raw?.trim()?.lowercase() ?: return EFFORT_NONE
@@ -134,14 +146,32 @@ internal object AiConfigLogic {
         if (colon >= 0) {
             host = authority.substring(0, colon)
             val portStr = authority.substring(colon + 1)
-            if (portStr.isEmpty() || !portStr.all { it.isDigit() }) return "Base URL 的端口非法"
+            if (portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return "Base URL 的端口非法"
             val port = portStr.toIntOrNull() ?: return "Base URL 的端口非法"
             if (port < 1 || port > 65535) return "Base URL 的端口非法"
         }
         if (host.isEmpty()) return "Base URL 缺少主机名"
-        if (host.contains("..")) return "Base URL 主机名非法"
-        if (!HOST_REGEX.matches(host)) return "Base URL 主机名非法"
+        if (!isValidHost(host)) return "Base URL 主机名非法"
         return null
+    }
+
+    /**
+     * 统一解密并清理坏密文：`cipher.open` 返回 `null`、返回空串、或**抛异常**（如 Keystore 取键失败）
+     * 时，一律立即清除 `KEY_API_KEY_ENC` 并返回 `null`。`readSnapshot` 与 `getApiKey` 必须共用此函数，
+     * 保证两入口对损坏密文/异常的行为 100% 一致。
+     */
+    fun decryptStoredKeyOrClear(store: AiKeyValueStore, cipher: AiCipher): String? {
+        val envelope = store.getString(AiConfigPrefKeys.API_KEY_ENC) ?: return null
+        val plain = try {
+            cipher.open(envelope)
+        } catch (error: Exception) {
+            null
+        }
+        if (plain == null || plain.isEmpty()) {
+            store.putString(AiConfigPrefKeys.API_KEY_ENC, null)
+            return null
+        }
+        return plain
     }
 
     /** 读取摘要；密文解密/格式失败时**清理坏密文**并降级「未配置」，绝不崩溃。 */
@@ -150,22 +180,9 @@ internal object AiConfigLogic {
         val baseUrl = store.getString(AiConfigPrefKeys.BASE_URL) ?: ""
         val model = store.getString(AiConfigPrefKeys.MODEL) ?: ""
         val effort = normalizeEffort(store.getString(AiConfigPrefKeys.EFFORT))
-        var hasApiKey = false
-        var maskedKey = ""
-        val envelope = store.getString(AiConfigPrefKeys.API_KEY_ENC)
-        if (envelope != null) {
-            val plain = try {
-                cipher.open(envelope)
-            } catch (error: Exception) {
-                null
-            }
-            if (plain != null && plain.isNotEmpty()) {
-                hasApiKey = true
-                maskedKey = mask(plain)
-            } else {
-                store.putString(AiConfigPrefKeys.API_KEY_ENC, null)
-            }
-        }
+        val plain = decryptStoredKeyOrClear(store, cipher)
+        val hasApiKey = plain != null
+        val maskedKey = if (plain != null) mask(plain) else ""
         val configured = hasApiKey && baseUrl.isNotEmpty() && model.isNotEmpty()
         return AiConfigSnapshot(configured, providerId, baseUrl, model, effort, hasApiKey, maskedKey)
     }
@@ -184,18 +201,22 @@ internal object AiConfigLogic {
         if (urlError != null) return AiSaveResult.Error(urlError)
         if (model.isEmpty()) return AiSaveResult.Error("模型名不能为空")
         val effort = normalizeEffort(input.effort)
-        store.putString(AiConfigPrefKeys.PROVIDER, input.providerId ?: "")
-        store.putString(AiConfigPrefKeys.BASE_URL, baseUrl)
-        store.putString(AiConfigPrefKeys.MODEL, model)
-        store.putString(AiConfigPrefKeys.EFFORT, effort)
+        // 先在内存中算好全部目标值并完成 apiKey 加密（可能抛错）；任何一步失败都**尚未写入**。
+        val updates = LinkedHashMap<String, String?>()
+        updates[AiConfigPrefKeys.PROVIDER] = input.providerId ?: ""
+        updates[AiConfigPrefKeys.BASE_URL] = baseUrl
+        updates[AiConfigPrefKeys.MODEL] = model
+        updates[AiConfigPrefKeys.EFFORT] = effort
         if (input.apiKeyFieldPresent) {
             val value = input.apiKeyFieldValue
             when {
-                value == null -> Unit // 显式 null → 保留
-                value.trim().isEmpty() -> store.putString(AiConfigPrefKeys.API_KEY_ENC, null) // 空/空白 → 清空
-                else -> store.putString(AiConfigPrefKeys.API_KEY_ENC, cipher.seal(value.trim()))
+                value == null -> Unit // 显式 null → 保留原密文（不加入 updates）
+                value.trim().isEmpty() -> updates[AiConfigPrefKeys.API_KEY_ENC] = null // 空/空白 → 清空
+                else -> updates[AiConfigPrefKeys.API_KEY_ENC] = cipher.seal(value.trim()) // 加密失败即抛出
             }
         }
+        // 单次原子提交：仅一次 edit()/apply()，保证旧配置全字段要么全保留、要么全更新。
+        store.applyBatch(updates)
         return AiSaveResult.Ok(readSnapshot(store, cipher))
     }
 }
@@ -226,6 +247,14 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
         override fun putString(key: String, value: String?) {
             val editor = prefs.edit()
             if (value == null) editor.remove(key) else editor.putString(key, value)
+            editor.apply()
+        }
+        override fun applyBatch(updates: Map<String, String?>) {
+            // 单事务：一个 editor 写/删全部字段，末尾仅一次 apply。
+            val editor = prefs.edit()
+            for ((key, value) in updates) {
+                if (value == null) editor.remove(key) else editor.putString(key, value)
+            }
             editor.apply()
         }
         override fun clear() { prefs.edit().clear().apply() }
@@ -332,18 +361,8 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     @ReactMethod
     fun getApiKey(p: Promise) {
         try {
-            val envelope = store.getString(AiConfigPrefKeys.API_KEY_ENC)
-            if (envelope == null) {
-                p.resolve(null)
-                return
-            }
-            val plain = AiSecretEnvelope.open(envelope, secretKey())
-            if (plain == null || plain.isEmpty()) {
-                store.putString(AiConfigPrefKeys.API_KEY_ENC, null)
-                p.resolve(null)
-                return
-            }
-            p.resolve(plain)
+            // 与 readSnapshot 复用同一解密+坏密文清理逻辑（返回 null/空/抛异常均清理并返回 null）。
+            p.resolve(AiConfigLogic.decryptStoredKeyOrClear(store, cipher))
         } catch (error: Exception) {
             p.resolve(null)
         }

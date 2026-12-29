@@ -16,7 +16,8 @@
 import { NativeModules } from 'react-native';
 import { toHex } from '@xpeng/protocol/src/bytes';
 import { straightSummonSupported } from '@xpeng/protocol/src/vehicle-capability';
-import { performBleWrite } from '@xpeng/protocol/src/ai-control-gate';
+import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
+import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { RpaSession, type SummonDirection } from './summon-session';
 import { bleLink } from './ble';
@@ -45,13 +46,8 @@ const bridge = NativeModules.XpengBle as BleWriteBridge | undefined;
 
 let onInterrupt: ((message: string) => void) | null = null;
 
-/** 召唤写帧的控制来源：缺省 human（零行为回归）；进入召唤时可由上层通过 `enterSummon(..., auth)` 指定。 */
-let summonControlAuth: ControlAuthContext | undefined;
-
-/** 显式设置召唤写帧的控制来源（供 agent 召唤/上层引擎调用；不设即 human）。 */
-export function setSummonControlAuth(auth: ControlAuthContext | undefined) {
-  summonControlAuth = auth;
-}
+/** 本次召唤会话的操作级授权句柄；进入时按 `enterSummon(..., auth)` 建立（缺省 human）。 */
+let summonGrant: BleOperationGrant | undefined;
 
 const session = new RpaSession({
   async activate() {
@@ -64,7 +60,8 @@ const session = new RpaSession({
     if (!bridge) throw new Error('未找到原生 BLE 模块（NativeModules.XpengBle 为空）');
     const mac = bleLink.currentMac();
     if (!mac) throw new Error('没有已准备的车辆：蓝牙钥匙尚未就绪');
-    await performBleWrite({ channel: 'summon', bridge, mac, hex: toHex(frame), auth: summonControlAuth });
+    if (!summonGrant) throw new Error('召唤操作未授权：缺少操作级授权句柄');
+    await writeBleOperationFrame(bridge, mac, toHex(frame), summonGrant);
   },
   startTicker(everyMs, tick) {
     const id = setInterval(tick, everyMs);
@@ -103,12 +100,15 @@ export async function enterSummon(
   auth?: ControlAuthContext,
 ): Promise<SummonResult> {
   onInterrupt = onInterrupted;
-  summonControlAuth = auth;
   try {
     assertSummonSupported();
+    // 操作级授权：agent 在**激活前**即硬拒（summon 属 forbidden 渠道），零建链/零写帧。
+    summonGrant = beginBleOperation({ channel: 'summon', auth, commandId: 'summon.start', vin: bleLink.currentVin() });
     await session.enter();
     return { ok: true, activated: true };
   } catch (error) {
+    summonGrant?.revoke();
+    summonGrant = undefined;
     return {
       ok: false,
       activated: false,
@@ -142,7 +142,8 @@ export async function exitSummon(): Promise<void> {
   // 车型防御：只有支持直线召唤的车型才存在有效的召唤会话，其余（含切车后新车）直接返回。
   if (!straightSummonSupported(bleLink.currentTypeCode() ?? '')) return;
   onInterrupt = null;
-  summonControlAuth = undefined;
   await session.exit();
+  summonGrant?.finish();
+  summonGrant = undefined;
 }
 
