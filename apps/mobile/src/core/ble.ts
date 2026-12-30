@@ -89,6 +89,11 @@ interface WifiLocationNative {
    * 直接使用会把"15 天前的位置"当成当前位置。
    */
   currentLocation(maxAgeMs: number, timeoutMs: number): Promise<{ lat: number; lon: number; timeMs?: number; accuracyM?: number } | null>;
+  /** 二期只读设备感知（可选：旧原生壳没有这些方法时调用侧安全降级）。 */
+  deviceBattery?(): Promise<{ level?: number | null; percent?: number | null; isCharging?: boolean | null; charging?: boolean | null } | null>;
+  networkTransport?(): Promise<string | null>;
+  isIgnoringBatteryOptimizations?(): Promise<boolean | null>;
+  reverseGeocode?(lat: number, lon: number, timeoutMs?: number): Promise<string | null>;
 }
 const wifiBridge = NativeModules.XpengWifiLocation as WifiLocationNative;
 
@@ -503,6 +508,26 @@ function vehicleChainStale(vehicleGen: number, accountGen: number): boolean {
   return vehicleGen !== vehicleGeneration || accountGen !== accountGeneration;
 }
 
+/**
+ * BLE 异步写回代次守卫（原 #49 纯函数模块内联回 ble.ts，保持工单 8 改 + 4 新白名单）。
+ * 切车/切号/改抑制规则后，旧链迟到结果不得写入新车状态或当作 clear 放行。
+ */
+function isProximityWriteStale(
+  scope: { vehicleGeneration: number; accountGeneration: number; suppressionGeneration?: number },
+  current: { vehicleGeneration: number; accountGeneration: number; suppressionGeneration: number },
+  options: { checkSuppression?: boolean } = {},
+): boolean {
+  if (scope.vehicleGeneration !== current.vehicleGeneration) return true;
+  if (scope.accountGeneration !== current.accountGeneration) return true;
+  if (
+    options.checkSuppression === true &&
+    scope.suppressionGeneration !== current.suppressionGeneration
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** 扫描链路的过期判定：除代次外还要求目标仍是当前这辆车、开关还开着。 */
 function scanChainStale(vehicleGen: number, accountGen: number, mac: string): boolean {
   if (vehicleChainStale(vehicleGen, accountGen)) return true;
@@ -829,17 +854,25 @@ async function prepareV2(vin: string) {
     setContextState({ kind: 'ready', vin });
     // 命中抑制（WiFi/地点）或已由判距两态机接管时，不再抢先 holdLink，
     // 避免凌晨在家续期或前台抑制态下强行建连（2026-12-03 04:41 实测连吃 9 次 GATT 133）。
-    const suppressedNow = await isSuppressed();
+    let suppressedNow = await isSuppressed();
     if (vehicleChainStale(vehicleGen, generation)) {
       throw new Error('BLE V2 vehicle switched during preparation');
     }
+    if (suppressedNow === 'stale') suppressedNow = await isSuppressed();
+    if (vehicleChainStale(vehicleGen, generation)) {
+      throw new Error('BLE V2 vehicle switched during preparation');
+    }
+    if (suppressedNow === 'stale') {
+      throw new Error('BLE V2 suppression changed during preparation');
+    }
+    const suppressedReason = suppressedNow === 'clear' ? null : suppressedNow;
     // P1-1：只有已实车验证（verified/DF）在准备阶段主动常驻；理论车型（含 DG）交给
     // 近场两态机按需建连，其余理论车型单次命令一次性连接（BleSession finally 必断）。
     const holdEligible = bleTier(currentVehicleTypeCode ?? '') === 'verified';
     if (holdEligible && shouldHoldLinkAfterPrepare({
       proximityEnabled,
       foreground: appForeground,
-      suppressed: suppressedNow !== null,
+      suppressed: suppressedReason !== null,
     })) {
       await holdLink(context.mac);
       // holdLink 自己会识别过期并放掉链路；这里再拦一道，确保过期的上下文不继续往
@@ -847,8 +880,8 @@ async function prepareV2(vin: string) {
       if (vehicleChainStale(vehicleGen, generation)) {
         throw new Error('BLE V2 vehicle switched during preparation');
       }
-    } else if (suppressedNow !== null) {
-      void bridge.logProximity(`prepare: suppressed by ${suppressedNow}, not linking`);
+    } else if (suppressedReason !== null) {
+      void bridge.logProximity(`prepare: suppressed by ${suppressedReason}, not linking`);
     }
     // 开关可能在物料就绪之前就打开了（设置页先拨、车辆列表后到），这里补拉起扫描。
     // 拉起扫描会写 `proximityVin/proximityMac`：必须确认这一次准备仍属于当前车辆，
@@ -969,7 +1002,10 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   calibration = null;
   suppression = DEFAULT_SUPPRESSION;
   suppressionGeneration += 1;
+  lastSuppressionReason = null;
+  lastRssi = null;
   preciseLocationKnown = null;
+  permissionCheckGeneration += 1;
   vehicleMoving = null;
   vehicleMovingFlippedAt = null;
   vehicleNotInPark = null;
@@ -1149,6 +1185,12 @@ let calibration: ProximityCalibration | null = null;
 let suppression: ProximitySuppression = DEFAULT_SUPPRESSION;
 /** 例外规则代次：规则/定位权限变化即递增，最终写前同步复核据此拒绝旧快照。 */
 let suppressionGeneration = 0;
+/** 权限检查代次：权限缓存失效/新探测启动即递增，旧探测结果不得回写缓存。 */
+let permissionCheckGeneration = 0;
+/** 最近一次自动解闭锁抑制原因（wifi/place/unknown/in_car_locked）；无抑制为 null。 */
+let lastSuppressionReason: string | null = null;
+/** 最近一次扫描/连接态 RSSI 读数；未知为 null。 */
+let lastRssi: number | null = null;
 let proximityEnabled = false;
 /**
  * 二代「只测距采集」实验模式运行态：与 proximityEnabled 相互独立。
@@ -1378,7 +1420,8 @@ async function proximitySafetyBlocker(ctx: AutoActionContext): Promise<string | 
   const sync = proximitySafetySyncBlocker(ctx);
   if (sync) return sync;
   const suppressed = await isSuppressed();
-  if (suppressed !== null) return `suppressed_${suppressed}`;
+  if (suppressed === 'stale') return 'suppressed_stale';
+  if (suppressed !== 'clear') return `suppressed_${suppressed}`;
   return proximitySafetySyncBlocker(ctx, Date.now());
 }
 
@@ -1575,40 +1618,91 @@ function parseMoving(speed: unknown): boolean | null {
 /** 缓存精确权限结果，避免每 20 秒的复查都跨桥问一次原生。 */
 let preciseLocationKnown: boolean | null = null;
 
-async function lacksPreciseLocation(): Promise<boolean> {
+async function lacksPreciseLocation(): Promise<boolean | 'stale'> {
   if (preciseLocationKnown !== null) return !preciseLocationKnown;
+  const accountGen = accountGeneration;
+  const suppressionGen = suppressionGeneration;
+  const checkGen = ++permissionCheckGeneration;
+  let known: boolean;
   try {
     const status = await wifiBridge.permissionStatus();
     // 老版本原生模块没有 precise 字段：退回"只要授权了就算有"，保持向后兼容。
-    preciseLocationKnown = status.precise ?? status.granted;
+    const value = status.precise ?? status.granted;
+    known = value === true;
   } catch {
-    preciseLocationKnown = false;
+    known = false;
   }
-  return !preciseLocationKnown;
+  // 权限等待期间切号/改规则/发起更新的权限探测：旧结果直接丢弃，绝不覆盖新缓存。
+  if (
+    accountGen !== accountGeneration ||
+    suppressionGen !== suppressionGeneration ||
+    checkGen !== permissionCheckGeneration
+  ) {
+    return 'stale';
+  }
+  preciseLocationKnown = known;
+  return !known;
 }
 
-async function isSuppressed(): Promise<'wifi' | 'place' | 'unknown' | null> {
+type SuppressionProbeResult = 'clear' | 'stale' | 'wifi' | 'place' | 'unknown';
+
+async function isSuppressed(): Promise<SuppressionProbeResult> {
+  const vehicleGen = vehicleGeneration;
+  const accountGen = accountGeneration;
+  const suppressionGen = suppressionGeneration;
+  const stillCurrent = (): boolean =>
+    !isProximityWriteStale(
+      {
+        vehicleGeneration: vehicleGen,
+        accountGeneration: accountGen,
+        suppressionGeneration: suppressionGen,
+      },
+      {
+        vehicleGeneration,
+        accountGeneration,
+        suppressionGeneration,
+      },
+      { checkSuppression: true },
+    );
+  const writeReason = (reason: Exclude<SuppressionProbeResult, 'stale'>): typeof reason => {
+    if (stillCurrent()) lastSuppressionReason = reason === 'clear' ? null : reason;
+    return reason;
+  };
   const plan = suppressionPlan(suppression);
-  if (!plan.probeWifi) return null;
+  if (!plan.probeWifi) {
+    return writeReason('clear');
+  }
   // 没有精确定位时抑制整体不可用：读不到 SSID、坐标误差 1~3 km。此时**放行**
   // （当作没配规则），而不是当成"在禁区里"——后者会让功能永久不解锁，
   // 而前者最坏只是在该挡的地方没挡，用户仍能手动解闭锁。
-  if (await lacksPreciseLocation()) {
+  const lacks = await lacksPreciseLocation();
+  if (lacks === 'stale' || !stillCurrent()) return 'stale';
+  if (lacks) {
+    writeReason('clear');
     void bridge.logProximity('suppression skipped: no precise location');
-    return null;
+    return 'clear';
   }
   let ssid: string | null = null;
   try { ssid = await wifiBridge.currentSsid(); } catch { ssid = null; }
-  if (suppressReason({ rules: suppression, ssid, location: null }) === 'wifi') return 'wifi';
-  if (!plan.probeLocation) return null;
+  if (!stillCurrent()) return 'stale';
+  if (suppressReason({ rules: suppression, ssid, location: null }) === 'wifi') {
+    return writeReason('wifi');
+  }
+  if (!plan.probeLocation) {
+    return writeReason('clear');
+  }
   let location: GeoPoint | null = null;
   try {
     const fix = await wifiBridge.currentLocation(120_000, 6_000);
     if (fix && Number.isFinite(fix.lat) && Number.isFinite(fix.lon)) location = { lat: fix.lat, lon: fix.lon };
   } catch { location = null; }
+  if (!stillCurrent()) return 'stale';
   // 有坐标规则却拿不到位置：不能证明自己在禁区外，按抑制处理。
-  if (location === null) return 'unknown';
-  return suppressReason({ rules: suppression, ssid: null, location });
+  if (location === null) {
+    return writeReason('unknown');
+  }
+  const reason = suppressReason({ rules: suppression, ssid: null, location });
+  return writeReason(reason ?? 'clear');
 }
 
 /** 停扫后的统一恢复入口：任何早退/异常/取消都必须按现有条件安全恢复扫描。 */
@@ -2172,6 +2266,7 @@ async function refreshVehicleStateIfStale(): Promise<void> {
 }
 
 function feedProximity(rssi: number | null, scanHits?: number): void {
+  if (typeof rssi === 'number' && Number.isFinite(rssi)) lastRssi = rssi;
   if (calibrating) return;
   // 每轮判距前检查状态新鲜度，快过期就补一次真实状态。
   //
@@ -2270,6 +2365,7 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
         : vehicleSeated === null ? 'seat unknown'
           : seatNow - vehicleSeated.at > SEAT_STATE_TTL_MS ? 'seat stale'
             : 'seat just flipped';
+      lastSuppressionReason = 'in_car_locked';
       void bridge.logProximity(`unlock suppressed: in-car locked (${why}) rssi=${rssi}`);
     } else {
       logProximityTrigger(action, rssi);
@@ -2464,14 +2560,20 @@ async function releaseLinkIfSuppressed(): Promise<void> {
   const accountGen = accountGeneration;
   const suppressed = await isSuppressed();
   if (vehicleChainStale(vehicleGen, accountGen)) return;
-  const action = decideLinkUnderSuppression({ suppressed, connected: link.connected });
-  void bridge.logProximity(`link suppression check: ${suppressed ?? 'clear'} -> ${action}`);
+  if (suppressed === 'stale') {
+    // 探测期间规则/账号代次变化：不能当作 clear 放行，等待下一次复查重新探测。
+    await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
+    return;
+  }
+  const suppressedReason = suppressed === 'clear' ? null : suppressed;
+  const action = decideLinkUnderSuppression({ suppressed: suppressedReason, connected: link.connected });
+  void bridge.logProximity(`link suppression check: ${suppressedReason ?? 'clear'} -> ${action}`);
   if (action !== 'release') return;
   await link.release().catch(() => {});
   if (vehicleChainStale(vehicleGen, accountGen)) return;
   await bridge.startKeepAlive(
-    suppressed === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
-      : suppressed === 'place' ? '在指定地点附近，暂不自动解闭锁'
+    suppressedReason === 'wifi' ? '已连接指定 WiFi，暂不自动解闭锁'
+      : suppressedReason === 'place' ? '在指定地点附近，暂不自动解闭锁'
         : '无法获取位置，暂不自动解闭锁',
   ).catch((error) => logKeepAliveFailure('suppression-hold', error));
   if (vehicleChainStale(vehicleGen, accountGen)) return;
@@ -2667,10 +2769,14 @@ async function setProximityEnabled(
  * 扫不到（车不广播、人离得远）时**不播种**：保持默认"不在附近"，这样真正走近时
  * 仍会正常触发解锁。只有确实扫到、且强度足以判断远近时才写入状态。
  */
-async function seedProximityState(mac: string): Promise<void> {
+async function seedProximityState(mac: string, isStale: () => boolean): Promise<void> {
   try {
     const result = await bridge.scanTarget(mac, 1500);
     if (!result.targetSeen || typeof result.rssi !== 'number') return;
+    // 1.5 s 播种扫描可能跨切车/切号/改规则：旧链返回不得写入新车状态。
+    if (isStale()) return;
+    if (Number.isFinite(result.rssi)) lastRssi = result.rssi;
+    if (isStale()) return;
     proximityTracker.seed(result.rssi);
     void bridge.logProximity(`seeded rssi=${result.rssi} unlocked=${proximityTracker.isUnlocked}`);
   } catch {
@@ -2687,6 +2793,7 @@ async function startScanUnlessSuppressed(): Promise<void> {
   const run = ++scanStartRun;
   const vehicleGen = vehicleGeneration;
   const accountGen = accountGeneration;
+  const suppressionGen = suppressionGeneration;
   try {
     const mac = proximityMac;
     if (!mac) return;
@@ -2715,8 +2822,14 @@ async function startScanUnlessSuppressed(): Promise<void> {
       await rollbackStaleScan(mac);
       return;
     }
-    void bridge.logProximity(`suppression check: ${suppressed ?? 'clear'}`);
-    if (suppressed !== null) {
+    if (suppressed === 'stale') {
+      // 规则/权限探测期间代次失效：本轮起扫作废并安排复查，绝不能当 clear 放行。
+      scanRunning = false;
+      await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
+      return;
+    }
+    void bridge.logProximity(`suppression check: ${suppressed}`);
+    if (suppressed !== 'clear') {
       scanRunning = false;
       void bridge.logProximity(`scan held by ${suppressed}`);
       // 服务仍要拉起：它是复查定时器与后续扫描的载体，也是用户在通知条上看到
@@ -2754,10 +2867,20 @@ async function startScanUnlessSuppressed(): Promise<void> {
       await rollbackStaleScan(mac);
       return;
     }
-    await seedProximityState(mac);
-    // 播种要扫 1.5 s：切车可能就发生在这段里。旧车的 RSSI 已写进判距器，但扫描绝不能启动。
-    if (scanChainStale(vehicleGen, accountGen, mac)) {
+    await seedProximityState(
+      mac,
+      () =>
+        scanChainStale(vehicleGen, accountGen, mac) ||
+        suppressionGen !== suppressionGeneration,
+    );
+    // 播种要扫 1.5 s：切车/切号/改规则都可能发生在这段里。旧车的 RSSI 已写进判距器，
+    // 但扫描绝不能启动；规则代次变化须撤销本轮起扫并安排复查，绝不在新例外地点误起扫。
+    if (
+      scanChainStale(vehicleGen, accountGen, mac) ||
+      suppressionGen !== suppressionGeneration
+    ) {
       await rollbackStaleScan(mac);
+      await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
       return;
     }
     try {
@@ -2831,7 +2954,11 @@ async function setForeground(foreground: boolean): Promise<void> {
       // 又接回去，形成每 20 秒"断开→重连"的抖动。车控本身会退回云端，不依赖这条链路。
       const suppressedNow = await isSuppressed();
       if (vehicleChainStale(vehicleGen, accountGen)) return;
-      if (suppressedNow !== null) {
+      if (suppressedNow === 'stale') {
+        await bridge.scheduleSuppressionTimer(SUPPRESSION_RECHECK_MS).catch(() => {});
+        return;
+      }
+      if (suppressedNow !== 'clear') {
         void bridge.logProximity(`foreground: suppressed by ${suppressedNow}, not linking`);
         await link.release().catch(() => {});
         if (vehicleChainStale(vehicleGen, accountGen)) return;
@@ -3290,15 +3417,97 @@ export const bleLink = {
     suppression = next;
     suppressionGeneration += 1;
     preciseLocationKnown = null;
+    permissionCheckGeneration += 1;
   },
   get suppression() { return suppression; },
   currentWifiSsid: () => wifiBridge.currentSsid(),
+  /** 二期只读设备感知：原生缺失/抛错一律安全降级，不弹权限框。 */
+  deviceBattery: async (): Promise<{ level: number | null; isCharging: boolean | null }> => {
+    try {
+      if (!wifiBridge || typeof wifiBridge.deviceBattery !== 'function') {
+        return { level: null, isCharging: null };
+      }
+      const raw = await wifiBridge.deviceBattery();
+      if (!raw || typeof raw !== 'object') return { level: null, isCharging: null };
+      const candidate = raw.level ?? raw.percent;
+      const level =
+        typeof candidate === 'number' && Number.isFinite(candidate)
+          ? Math.max(0, Math.min(100, Math.round(candidate * 100) / 100))
+          : null;
+      const charging =
+        typeof raw.isCharging === 'boolean'
+          ? raw.isCharging
+          : typeof raw.charging === 'boolean'
+            ? raw.charging
+            : null;
+      return { level, isCharging: charging };
+    } catch {
+      return { level: null, isCharging: null };
+    }
+  },
+  networkTransport: async (): Promise<'wifi' | 'cellular' | 'none'> => {
+    try {
+      if (!wifiBridge || typeof wifiBridge.networkTransport !== 'function') return 'none';
+      const raw = await wifiBridge.networkTransport();
+      return raw === 'wifi' || raw === 'cellular' ? raw : 'none';
+    } catch {
+      return 'none';
+    }
+  },
+  isIgnoringBatteryOptimizations: async (): Promise<boolean | null> => {
+    try {
+      if (!wifiBridge || typeof wifiBridge.isIgnoringBatteryOptimizations !== 'function') return null;
+      const raw = await wifiBridge.isIgnoringBatteryOptimizations();
+      return typeof raw === 'boolean' ? raw : null;
+    } catch {
+      return null;
+    }
+  },
+  reverseGeocode: async (lat: number, lon: number, timeoutMs = 3500): Promise<string | null> => {
+    if (
+      typeof lat !== 'number' ||
+      typeof lon !== 'number' ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      lat < -90 ||
+      lat > 90 ||
+      lon < -180 ||
+      lon > 180
+    ) {
+      return null;
+    }
+    try {
+      if (!wifiBridge || typeof wifiBridge.reverseGeocode !== 'function') return null;
+      const timeout =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? timeoutMs
+          : 3500;
+      const raw = await wifiBridge.reverseGeocode(lat, lon, timeout);
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      return trimmed ? trimmed : null;
+    } catch {
+      return null;
+    }
+  },
+  bluetoothEnabled: async (): Promise<boolean | null> => {
+    try {
+      const status = await bridge.permissionStatus();
+      if (!status || status.granted !== true) return null;
+      return typeof status.bluetoothEnabled === 'boolean' ? status.bluetoothEnabled : null;
+    } catch {
+      return null;
+    }
+  },
+  get lastSuppressionReason(): string | null { return lastSuppressionReason; },
+  get lastRssi(): number | null { return lastRssi; },
   locationPermission: () => wifiBridge.permissionStatus(),
   // 授权结果会变（用户随时可能收回精确权限），每次请求后清掉缓存。
   requestLocationPermission: async () => {
     const status = await wifiBridge.requestPermissions();
     preciseLocationKnown = null;
     suppressionGeneration += 1;
+    permissionCheckGeneration += 1;
     return status;
   },
   currentLocation: (maxAgeMs = 120_000, timeoutMs = 8_000) => wifiBridge.currentLocation(maxAgeMs, timeoutMs),

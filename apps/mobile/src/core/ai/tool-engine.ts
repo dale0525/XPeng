@@ -18,6 +18,7 @@ import type {
   AiControllerState,
   AiErrorCode,
   AiMessage,
+  AiPrivacySettings,
   AiStepStatus,
   AiToolName,
   ConfirmationTicket,
@@ -46,6 +47,14 @@ import {
   type ToolRegistry,
 } from './tool-registry.ts';
 import {
+  executeContextTool,
+  isContextToolAllowed,
+  isContextToolName,
+  readRealtimePrivacy,
+  type ContextToolDeps,
+  type ContextToolName,
+} from './context-tools.ts';
+import {
   executeReadOnlyTool,
   executeVehicleAction,
   formatSnapshotSummary,
@@ -66,6 +75,8 @@ const DEFAULT_SYSTEM_PROMPT = [
   '只能依据工具返回的脱敏车况与能力目录回答，禁止编造车辆状态或夸大已执行动作。',
   '车控动作必须通过 control_vehicle 工具发起；当前车型未配备的功能要明确说明不支持，可调用 report_unsupported。',
   '敏感动作（解锁、开尾门、车窗通风、鸣笛、临停、远程启动、远程查看）会自动弹出确认卡，严禁伪造用户确认或绕过确认。',
+  '只读感知工具分工：get_app_and_device_context 读取本地时间、网络类型、电量、蓝牙/MQTT/BLE 状态与脱敏多车列表（零敏感常驻）；get_location_context 读取车/手机位置、人车距离、常用地点与中文地址；get_wifi_context 读取当前 Wi-Fi 名称及例外命中；get_weather_context 查询室外温度、体感、天气现象、湿度、降水概率与风速。',
+  '当用户询问位置、Wi-Fi 或室外温度/天气但对应隐私工具当前不可用或开关未开启时，要清晰说明原因（例如未授权位置/Wi-Fi 信息共享），并引导用户前往「助手设置 → 信息共享与隐私权限」开启后再试；严禁猜测或编造位置、SSID 与天气。',
   '单轮最多执行 5 步工具调用；达到上限后应停止继续调用，并清晰说明当前进展。',
 ].join('\n');
 
@@ -90,6 +101,15 @@ export interface ToolEngineDeps {
   vehicleContext?: () => Promise<NormalizedVehicleContext | null>;
   getVehicleStatus?: () => VehicleStatus | null;
   subscribeVehicleStatus?: (listener: (status: VehicleStatus) => void) => () => void;
+  /** 实时隐私开关读取（每次构建工具可见列表与执行感知工具前都会重新读取）。 */
+  getPrivacySettings?: () => AiPrivacySettings | Partial<AiPrivacySettings> | null | Promise<AiPrivacySettings | Partial<AiPrivacySettings> | null>;
+  /** 只读感知工具运行依赖（设备感知、位置、Wi-Fi、天气客户端等）。 */
+  contextTools?: Omit<ContextToolDeps, 'getVehicleLocation'> & {
+    getVehicleLocation?: ContextToolDeps['getVehicleLocation'];
+  };
+  /** 最新车况接收时间/远程启动剩余秒数：按需刷新快照元数据。 */
+  getLastStatusAt?: () => number | null;
+  getRemoteStartRemainingSec?: () => number | null;
   sendCommand?: VehicleCommandAdapter;
   bleWrite?: BleWriteAdapter;
   executePreparedV2?: (
@@ -361,11 +381,420 @@ function asAiToolName(name: string): AiToolName | null {
     name === 'get_vehicle_capabilities' ||
     name === 'control_vehicle' ||
     name === 'request_confirmation' ||
-    name === 'report_unsupported'
+    name === 'report_unsupported' ||
+    isContextToolName(name)
   ) {
     return name;
   }
   return null;
+}
+
+const PRIVACY_BLOCKED_TOOL_RESULT = '{"ok":false,"blocked":true,"reason":"privacy_disabled"}';
+const PRIVACY_REDACTED_ASSISTANT_TEXT = '[部分历史回复因相关隐私权限已关闭已隐藏]';
+const PRIVACY_REDACTED_TOOL_ARGUMENTS = '{"redacted":true,"reason":"privacy_disabled"}';
+
+/** 位置类敏感工具：受 allowLocation 门控（定义工具清单见 tool-registry.ts）。 */
+const PRIVACY_LOCATION_TOOL_NAMES = new Set(['get_location_context', 'get_weather_context']);
+/** Wi-Fi 类敏感工具：受 allowWifi 门控。 */
+const PRIVACY_WIFI_TOOL_NAMES = new Set(['get_wifi_context']);
+/**
+ * 第 3 类：确定性本地只读投影工具（逐个核对 tool-registry.ts / vehicle-tools.ts / context-tools.ts）。
+ * 均不接收 LLM 自由文本参数、只投影本地白名单字段，结果不包含坐标、SSID、地址或自由回显：
+ * - get_vehicle_snapshot：projectSnapshot 脱敏车况投影；
+ * - get_vehicle_capabilities：当前车型能力/动作目录；
+ * - get_app_and_device_context：时间/电量/网络/链路/脱敏多车等本地设备投影。
+ */
+const DETERMINISTIC_LOCAL_READONLY_TOOL_NAMES = new Set([
+  'get_vehicle_snapshot',
+  'get_vehicle_capabilities',
+  'get_app_and_device_context',
+]);
+
+type PrivacyCategory = 'location' | 'wifi';
+type StructuredToolClass =
+  | 'closed_privacy'
+  | 'allowed_privacy'
+  | 'local_readonly'
+  | 'free_text_or_unknown';
+
+function privacyCategoryForTool(name: string | undefined): PrivacyCategory | null {
+  if (typeof name !== 'string') return null;
+  if (PRIVACY_LOCATION_TOOL_NAMES.has(name)) return 'location';
+  if (PRIVACY_WIFI_TOOL_NAMES.has(name)) return 'wifi';
+  return null;
+}
+
+function isPrivacyCategoryEnabled(category: PrivacyCategory, privacy: AiPrivacySettings): boolean {
+  return category === 'location' ? privacy.allowLocation === true : privacy.allowWifi === true;
+}
+
+function classifyToolName(
+  name: string | undefined,
+  privacy: AiPrivacySettings,
+): StructuredToolClass {
+  const category = privacyCategoryForTool(name);
+  if (category !== null) {
+    return isPrivacyCategoryEnabled(category, privacy) ? 'allowed_privacy' : 'closed_privacy';
+  }
+  if (typeof name === 'string' && DETERMINISTIC_LOCAL_READONLY_TOOL_NAMES.has(name)) {
+    return 'local_readonly';
+  }
+  // 其他所有工具（report_unsupported / control_vehicle / request_confirmation / 未知工具）
+  // 默认可能携带自由文本参数或回显，按第 4 类保守处理。
+  return 'free_text_or_unknown';
+}
+
+function isBlockedToolResultContent(content: string | null | undefined): boolean {
+  if (typeof content !== 'string' || !content.trim()) return false;
+  try {
+    const parsed = JSON.parse(content);
+    return (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      (parsed as { blocked?: unknown }).blocked === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isNonEmptyAssistantContent(content: string | null | undefined): boolean {
+  return typeof content === 'string' && content.trim().length > 0;
+}
+
+function normalizeCallId(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * 入历史前强制为每个 toolCall 分配批内及历史内唯一非空 id：
+ * 空串/重复 id 均重编号，调用方须使用返回的新 calls 写入 assistant 与后续 tool 消息。
+ */
+function ensureUniqueToolCallIds(
+  calls: readonly ToolCall[],
+  conversation: readonly OpenAiChatMessage[],
+  preserveReusedHistoryId?: (call: ToolCall) => boolean,
+): ToolCall[] {
+  const historyUsed = new Set<string>();
+  for (const message of conversation) {
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) {
+        const id = normalizeCallId(call.id);
+        if (id) historyUsed.add(id);
+      }
+    } else if (message.role === 'tool') {
+      const id = normalizeCallId(message.tool_call_id);
+      if (id) historyUsed.add(id);
+    }
+  }
+  const used = new Set(historyUsed);
+  const batchUsed = new Set<string>();
+  let serial = 1;
+  const nextUniqueId = (): string => {
+    let candidate = `call_${serial}`;
+    while (used.has(candidate) || batchUsed.has(candidate)) {
+      serial += 1;
+      candidate = `call_${serial}`;
+    }
+    serial += 1;
+    used.add(candidate);
+    batchUsed.add(candidate);
+    return candidate;
+  };
+  return calls.map((call) => {
+    const raw = normalizeCallId(call.id);
+    if (raw && !batchUsed.has(raw) && (!historyUsed.has(raw) || preserveReusedHistoryId?.(call))) {
+      used.add(raw);
+      batchUsed.add(raw);
+      if (raw === call.id) return call;
+      return { ...call, id: raw };
+    }
+    return { ...call, id: nextUniqueId() };
+  });
+}
+
+function classifyToolMessage(
+  message: OpenAiChatMessage,
+  privacy: AiPrivacySettings,
+): { toolClass: StructuredToolClass; isSensitive: boolean } {
+  return {
+    toolClass: classifyToolName(message.name, privacy),
+    isSensitive: privacyCategoryForTool(message.name) !== null,
+  };
+}
+
+/** tainted 后无参工具参数不再做值猜测：第3类/隐私类规范化为 '{}'，第4类整体 redacted。 */
+function sanitizeToolCallArgs(
+  call: ToolCall,
+  tainted: boolean,
+  privacy: AiPrivacySettings,
+): { call: ToolCall; changed: boolean } {
+  if (!tainted) return { call, changed: false };
+  const callClass = classifyToolName(call.function?.name, privacy);
+  const args = callClass === 'free_text_or_unknown' ? PRIVACY_REDACTED_TOOL_ARGUMENTS : '{}';
+  if (call.function?.arguments === args) return { call, changed: false };
+  return {
+    call: {
+      ...call,
+      function: { ...call.function, arguments: args },
+    },
+    changed: true,
+  };
+}
+
+/** 歧义/空/重复 ID 批次重建合法批内唯一非空 id；生成的 id 避开全会话已出现 id。 */
+function repairBatchCallIds(
+  calls: readonly ToolCall[],
+  allUsedIds: Set<string>,
+): ToolCall[] {
+  const batchUsed = new Set<string>();
+  let serial = 1;
+  const nextUniqueId = (): string => {
+    let candidate = `call_${serial}`;
+    while (allUsedIds.has(candidate) || batchUsed.has(candidate)) {
+      serial += 1;
+      candidate = `call_${serial}`;
+    }
+    serial += 1;
+    allUsedIds.add(candidate);
+    batchUsed.add(candidate);
+    return candidate;
+  };
+  return calls.map((call) => {
+    const raw = normalizeCallId(call.id);
+    if (raw && !batchUsed.has(raw)) {
+      batchUsed.add(raw);
+      if (raw === call.id) return call;
+      return { ...call, id: raw };
+    }
+    return { ...call, id: nextUniqueId() };
+  });
+}
+
+/**
+ * R3/R4 结构化确定性历史裁剪（只读原 conversation，绝不修改原对象，零字符串/数字猜测）：
+ * - 工具分四类：位置隐私 / Wi-Fi 隐私 / 确定性本地只读投影白名单 / 其他自由文本或未知工具；
+ * - 仅当 assistant(tool_calls) 与紧随 tool 块满足严格 1:1 配对（非空批内唯一 id、数量一致、
+ *   按调用顺序 id 命中、存在的 tool.name 与对应调用 name 一致）才按 ID 处理；
+ * - 任何乱序/错配/缺回复/多余回复/空或重复 id/name 冲突批次均保守 taint，按 tool_calls 顺序
+ *   重建一一对应 blocked 回复（修复非法 id、丢弃无主项），绝不按位置给本地只读豁免；
+ * - 严格配对批次中敏感类别关闭且原结果非 blocked 时阻断结果并置 tainted=true；
+ * - tainted 后跨 user 不重置：user 原样保留；非空 assistant.content 换固定占位；
+ *   第 3 类/隐私类无参 arguments 统一 '{}'，第 4 类 arguments 换 redacted；
+ *   第 3 类确定性 tool 结果原值原类型保留；第 4 类 tool 回显换 blocked；
+ * - 独立出现的无主孤立 tool 消息直接丢弃，避免违反 OpenAI 消息配对协议。
+ */
+export function sanitizeConversationForPrivacy(
+  conversation: readonly OpenAiChatMessage[],
+  privacy: AiPrivacySettings,
+): OpenAiChatMessage[] {
+  let taintActive = false;
+  const sanitized: OpenAiChatMessage[] = [];
+  const allUsedIds = new Set<string>();
+  for (const message of conversation) {
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) {
+        const id = normalizeCallId(call.id);
+        if (id) allUsedIds.add(id);
+      }
+    } else if (message.role === 'tool') {
+      const id = normalizeCallId(message.tool_call_id);
+      if (id) allUsedIds.add(id);
+    }
+  }
+
+  const sanitizeAssistantMessage = (
+    message: OpenAiChatMessage,
+    tainted: boolean,
+    callsOverride?: ToolCall[],
+    forceCalls = false,
+  ): OpenAiChatMessage => {
+    const contentChanged = tainted && isNonEmptyAssistantContent(message.content);
+    let callsChanged = forceCalls || callsOverride !== undefined;
+    const sourceCalls = callsOverride ?? message.tool_calls;
+    let nextCalls: ToolCall[] | undefined;
+    if (Array.isArray(sourceCalls)) {
+      nextCalls = sourceCalls.map((call) => {
+        const sanitizedCall = sanitizeToolCallArgs(call, tainted, privacy);
+        if (sanitizedCall.changed) callsChanged = true;
+        return sanitizedCall.call;
+      });
+    }
+    if (!contentChanged && !callsChanged) return { ...message };
+    return {
+      ...message,
+      ...(contentChanged ? { content: PRIVACY_REDACTED_ASSISTANT_TEXT } : {}),
+      ...(callsChanged && nextCalls ? { tool_calls: nextCalls } : {}),
+    };
+  };
+
+  for (let i = 0; i < conversation.length; i += 1) {
+    const message = conversation[i]!;
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+      const calls = message.tool_calls;
+      let j = i + 1;
+      while (j < conversation.length && conversation[j]!.role === 'tool') {
+        j += 1;
+      }
+      const block = conversation.slice(i + 1, j);
+      const rawCallIds = calls.map((call) => (typeof call.id === 'string' ? call.id : ''));
+      const callIdsStrict =
+        rawCallIds.every((id) => id.length > 0 && id === id.trim()) &&
+        new Set(rawCallIds).size === calls.length;
+      const strictPairing =
+        callIdsStrict &&
+        block.length === calls.length &&
+        block.every((tool, index) => {
+          const rawToolId = typeof tool.tool_call_id === 'string' ? tool.tool_call_id : '';
+          if (!rawToolId || rawToolId !== rawCallIds[index]) return false;
+          const toolNameKnown = typeof tool.name === 'string' && tool.name.length > 0;
+          if (toolNameKnown) {
+            const callName =
+              typeof calls[index]!.function?.name === 'string' ? calls[index]!.function!.name : '';
+            if (tool.name !== callName) return false;
+          }
+          return true;
+        });
+
+      if (!strictPairing) {
+        // 乱序/错配/缺回复/多余回复/空或重复 ID/name 冲突：整批保守 taint 并重建合法应答。
+        taintActive = true;
+        const repairedCalls = repairBatchCallIds(calls, allUsedIds);
+        sanitized.push(sanitizeAssistantMessage(message, true, repairedCalls, true));
+        for (const call of repairedCalls) {
+          const callName = typeof call.function?.name === 'string' ? call.function.name : '';
+          sanitized.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            ...(callName ? { name: callName } : {}),
+            content: PRIVACY_BLOCKED_TOOL_RESULT,
+          });
+        }
+        i = j - 1;
+        continue;
+      }
+
+      let triggersTaint = false;
+      for (let b = 0; b < calls.length; b += 1) {
+        const call = calls[b]!;
+        const tool = block[b]!;
+        const callClass = classifyToolName(call.function?.name, privacy);
+        const toolNameKnown = typeof tool.name === 'string' && tool.name.length > 0;
+        const toolClass = toolNameKnown ? classifyToolName(tool.name, privacy) : callClass;
+        const closedSensitive =
+          callClass === 'closed_privacy' || toolClass === 'closed_privacy';
+        if (closedSensitive && !isBlockedToolResultContent(tool.content)) {
+          triggersTaint = true;
+        }
+      }
+      if (triggersTaint) taintActive = true;
+      const batchTainted = taintActive;
+
+      sanitized.push(sanitizeAssistantMessage(message, batchTainted));
+
+      for (let b = 0; b < calls.length; b += 1) {
+        const call = calls[b]!;
+        const tool = block[b]!;
+        const callClass = classifyToolName(call.function?.name, privacy);
+        const toolNameKnown = typeof tool.name === 'string' && tool.name.length > 0;
+        const toolClass = toolNameKnown ? classifyToolName(tool.name, privacy) : callClass;
+        if (callClass === 'closed_privacy' || toolClass === 'closed_privacy') {
+          sanitized.push({ ...tool, content: PRIVACY_BLOCKED_TOOL_RESULT });
+          continue;
+        }
+        if (!batchTainted) {
+          sanitized.push({ ...tool });
+          continue;
+        }
+        const keepOriginal =
+          (callClass === 'local_readonly' && (!toolNameKnown || toolClass === 'local_readonly')) ||
+          (callClass === 'allowed_privacy' && (!toolNameKnown || toolClass === 'allowed_privacy'));
+        sanitized.push(
+          keepOriginal ? { ...tool } : { ...tool, content: PRIVACY_BLOCKED_TOOL_RESULT },
+        );
+      }
+      i = j - 1;
+      continue;
+    }
+
+    if (message.role === 'assistant') {
+      sanitized.push(sanitizeAssistantMessage(message, taintActive));
+      continue;
+    }
+    if (message.role === 'tool') {
+      // 独立出现的无主孤立 tool 消息无法确定归属：直接丢弃，避免破坏配对协议。
+      const { toolClass, isSensitive } = classifyToolMessage(message, privacy);
+      if (isSensitive || taintActive || !message.name || toolClass === 'free_text_or_unknown') {
+        taintActive = true;
+      }
+      continue;
+    }
+    // user / system：user 原文保留不变；其他非工具消息仅浅拷贝，绝不修改原对象。
+    sanitized.push({ ...message });
+  }
+  return sanitized;
+}
+
+/** 轻量布尔：只判断 drive 对象存在与 coordValid，判权前不读取精确经纬度数值。 */
+function hasStatusDrive(status: VehicleStatus | null | undefined): boolean {
+  const drive = (status as { interval?: { drive?: unknown } } | null | undefined)?.interval?.drive;
+  return Boolean(drive) && typeof drive === 'object';
+}
+
+export function statusLocationAvailableLight(status: VehicleStatus | null | undefined): boolean {
+  if (!hasStatusDrive(status)) return false;
+  const drive = (status as { interval?: { drive?: Record<string, unknown> } }).interval!.drive!;
+  if (typeof drive.coordValid === 'number' && drive.coordValid === 0) return false;
+  return true;
+}
+
+/** 只在已通过隐私授权后按需调用：从最新状态帧校验并提取车辆位置。 */
+function extractStatusLocation(status: VehicleStatus | null | undefined): {
+  hasDrive: boolean;
+  location: { lat: number; lon: number; headingDeg: number | null } | null;
+} {
+  const drive = (status as { interval?: { drive?: Record<string, unknown> } } | null | undefined)
+    ?.interval?.drive;
+  if (!drive || typeof drive !== 'object') return { hasDrive: false, location: null };
+  const hasDrive =
+    'latitude' in drive ||
+    'longitude' in drive ||
+    'lat' in drive ||
+    'lon' in drive ||
+    'coordValid' in drive;
+  if (!hasDrive) return { hasDrive: false, location: null };
+  if (typeof drive.coordValid === 'number' && drive.coordValid === 0) {
+    return { hasDrive: true, location: null };
+  }
+  const lat = typeof drive.latitude === 'number' ? drive.latitude : drive.lat;
+  const lon = typeof drive.longitude === 'number' ? drive.longitude : drive.lon;
+  if (
+    typeof lat !== 'number' ||
+    typeof lon !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return { hasDrive: true, location: null };
+  }
+  const headingRaw =
+    typeof drive.angle === 'number'
+      ? drive.angle
+      : typeof drive.headingDeg === 'number'
+        ? drive.headingDeg
+        : null;
+  return {
+    hasDrive: true,
+    location: {
+      lat,
+      lon,
+      headingDeg: headingRaw !== null && Number.isFinite(headingRaw) ? headingRaw : null,
+    },
+  };
 }
 
 interface TurnConfigSnapshot {
@@ -446,6 +875,8 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
   const confirmationTtlMs = deps.confirmationTtlMs ?? CONFIRMATION_TICKET_TTL_MS;
   const pendingWindowMs = deps.pendingWindowMs ?? PENDING_WINDOW_MS;
   const systemPrompt = deps.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+  const readLivePrivacy = (): Promise<AiPrivacySettings> =>
+    readRealtimePrivacy({ ...(deps.getPrivacySettings ? { getPrivacySettings: deps.getPrivacySettings } : {}) });
 
   const state: AiControllerState = {
     status: 'idle',
@@ -660,9 +1091,51 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     getContext: () => {
       const ctx = turn.ctx;
       if (!ctx) return null;
-      const latestStatus = deps.getVehicleStatus ? deps.getVehicleStatus() ?? ctx.status : ctx.status;
-      if (latestStatus === ctx.status) return ctx;
-      return { ...ctx, status: latestStatus };
+      const statusGetter = deps.getVehicleStatus;
+      let latestStatus: VehicleStatus | null = ctx.status ?? null;
+      if (typeof statusGetter === 'function') {
+        try {
+          const value = statusGetter();
+          latestStatus = value ?? null;
+        } catch {
+          latestStatus = ctx.status ?? null;
+        }
+      }
+      const hasStatus = latestStatus !== null && latestStatus !== undefined;
+      let changed = latestStatus !== (ctx.status ?? null);
+      let statusReceivedAt = hasStatus ? ctx.statusReceivedAt ?? null : null;
+      if (typeof deps.getLastStatusAt === 'function') {
+        try {
+          const value = deps.getLastStatusAt();
+          statusReceivedAt =
+            hasStatus && typeof value === 'number' && Number.isFinite(value) ? value : null;
+        } catch {
+          statusReceivedAt = hasStatus ? ctx.statusReceivedAt ?? null : null;
+        }
+      }
+      if (statusReceivedAt !== (ctx.statusReceivedAt ?? null)) changed = true;
+      let remoteStartRemainingSec = hasStatus ? ctx.remoteStartRemainingSec ?? null : null;
+      if (typeof deps.getRemoteStartRemainingSec === 'function') {
+        try {
+          const value = deps.getRemoteStartRemainingSec();
+          remoteStartRemainingSec =
+            hasStatus && typeof value === 'number' && Number.isFinite(value) ? value : null;
+        } catch {
+          remoteStartRemainingSec = hasStatus ? ctx.remoteStartRemainingSec ?? null : null;
+        }
+      }
+      if (remoteStartRemainingSec !== (ctx.remoteStartRemainingSec ?? null)) changed = true;
+      const locationAvailable = hasStatus ? statusLocationAvailableLight(latestStatus) : false;
+      if (locationAvailable !== (ctx.locationAvailable ?? null)) changed = true;
+      if (!changed) return ctx;
+      return {
+        ...ctx,
+        status: latestStatus ?? null,
+        ...(hasStatus ? {} : { location: null }),
+        statusReceivedAt,
+        remoteStartRemainingSec,
+        locationAvailable,
+      };
     },
     sendCommand: deps.sendCommand,
     bleWrite: deps.bleWrite,
@@ -676,7 +1149,8 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
 
   const registryFromContext = (
     ctx: NormalizedVehicleContext | null,
-    binding: AiSessionBinding,
+    _binding: AiSessionBinding,
+    privacy: AiPrivacySettings,
   ): ToolRegistry =>
     buildToolRegistry({
       vehicle: ctx
@@ -690,7 +1164,38 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
         : null,
       isOwner: ctx?.isOwner ?? false,
       now: clock(),
+      privacy,
     });
+
+  const contextToolDepsFor = (turn: TurnState): ContextToolDeps => {
+    const base = deps.contextTools ?? {};
+    const readVehicleLocation = (): ReturnType<
+      NonNullable<ContextToolDeps['getVehicleLocation']>
+    > => {
+      const latest = turn.runtime.getContext();
+      // 授权后按需从最新状态帧读取车位置；coordValid=0/非法时不回退旧坐标。
+      const fromStatus = extractStatusLocation(latest?.status);
+      if (fromStatus.hasDrive) return fromStatus.location;
+      // 异步 fallback 原样返回 Promise，由 resolveVehicleLocation await + catch，绝不丢弃。
+      if (base.getVehicleLocation) return base.getVehicleLocation();
+      // 最新状态帧存在但缺 drive/非法：绝不回退旧 ctx.location 坐标。
+      if (latest?.status) return null;
+      if (!latest?.location) return null;
+      return {
+        lat: latest.location.lat ?? null,
+        lon: latest.location.lon ?? null,
+        headingDeg: latest.location.headingDeg ?? null,
+      };
+    };
+    return {
+      ...base,
+      now: base.now ?? clock,
+      getPrivacySettings: base.getPrivacySettings ?? (() => readLivePrivacy()),
+      isAborted: () =>
+        !isTurnAlive(turn) || (typeof base.isAborted === 'function' ? base.isAborted() === true : false),
+      getVehicleLocation: readVehicleLocation as ContextToolDeps['getVehicleLocation'],
+    };
+  };
 
   const ensureAssistantMessage = (turn: TurnState): AiMessage => {
     if (turn.assistantMessageId) {
@@ -748,7 +1253,6 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
 
   const callModel = async (
     turn: TurnState,
-    registry: ToolRegistry,
     round: number,
     opts: { noTools?: boolean } = {},
   ): Promise<
@@ -793,6 +1297,10 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     if (!isTurnAlive(turn)) {
       return { ok: false, errorCode: 'cancelled', errorMessage: '请求已取消', content: '' };
     }
+    const livePrivacy = await readLivePrivacy();
+    if (!isTurnAlive(turn)) {
+      return { ok: false, errorCode: 'cancelled', errorMessage: '请求已取消', content: '' };
+    }
     const apiKey = config.apiKey;
     if (state.status !== 'thinking') {
       state.status = 'thinking';
@@ -801,12 +1309,15 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     const requestId = newId('req');
     turn.currentRequestId = requestId;
     turn.assistantMessageId = null;
+    // 同一份实时隐私快照同时驱动工具列表与历史裁剪，禁止两边使用不同代次的权限。
+    const liveRegistry = registryFromContext(turn.ctx, turn.binding, livePrivacy);
+    turn.registry = liveRegistry;
     const messages: OpenAiChatMessage[] = [
       { role: 'system', content: systemPrompt },
-      ...conversation,
+      ...sanitizeConversationForPrivacy(conversation, livePrivacy),
     ];
     // 收尾调用显式 `tools: []`，让模型只总结、不再继续发起工具调用。
-    const tools = opts.noTools ? [] : registry.openAiTools;
+    const tools = opts.noTools ? [] : liveRegistry.openAiTools;
     let result: Awaited<ReturnType<OpenAiClient['streamChat']>>;
     try {
       result = await client.streamChat({
@@ -1041,7 +1552,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       issuedAt: now,
       expiresAt,
     };
-    const snapshot = projectSnapshot(turn.ctx);
+    const snapshot = projectSnapshot(turn.runtime.getContext());
     const summary = `${call.action.label}（敏感操作，需用户确认；当前车况：${formatSnapshotSummary(snapshot)}）`;
     const pending: PendingConfirmation = {
       ticket: placeholderTicket,
@@ -1369,7 +1880,9 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       configSnapshot.apiKey,
     ].join('\u0000');
 
-    const registry = registryFromContext(ctx, binding);
+    // 初始仅用于车型能力阻断检查；真正的工具目录由每次 callModel 的同一份实时隐私快照构建。
+    let registry = registryFromContext(ctx, binding, { allowLocation: false, allowWifi: false });
+    if (turnId !== turnSeq) return;
     if (ctx && registry.blocked) {
       // 老款 MONA / 无远程控制权限：不进入模型调用，直接给车主明确能力边界说明。
       state.messages.push({
@@ -1417,7 +1930,9 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     while (true) {
       if (!isTurnAlive(turn)) return;
       round += 1;
-      const modelResult = await callModel(turn, registry, round);
+      const modelResult = await callModel(turn, round);
+      if (!isTurnAlive(turn)) return;
+      registry = turn.registry;
       redactAssistantDraft(turn);
       if (!isTurnAlive(turn)) return;
       if (!modelResult.ok) {
@@ -1442,14 +1957,27 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
 
       const finalContent = modelResult.content;
       finalizeAssistantMessage(turn, finalContent);
-      if (finalContent || modelResult.toolCalls.length > 0) {
+      // 入历史前强制分配批内/历史内唯一非空 tool_call_id，并同步用于 assistant 与 tool 结果；
+      // 待人工确认的敏感车控调用保留模型原始 id（既有中断确认链路按原 id 记录 cancelled）。
+      const normalizedToolCalls = ensureUniqueToolCallIds(
+        modelResult.toolCalls,
+        conversation,
+        (call) => {
+          if (call.function.name !== 'control_vehicle') return false;
+          const parsed = parseToolArguments(call.function.arguments);
+          if (!parsed) return false;
+          const resolved = registry.resolveControlAction(parsed);
+          return resolved.ok && resolved.action.requiresConfirmation;
+        },
+      );
+      if (finalContent || normalizedToolCalls.length > 0) {
         const assistantMessage: OpenAiChatMessage = {
           role: 'assistant',
           content: finalContent || null,
-          ...(modelResult.toolCalls.length > 0 ? { tool_calls: modelResult.toolCalls } : {}),
+          ...(normalizedToolCalls.length > 0 ? { tool_calls: normalizedToolCalls } : {}),
         };
         conversation.push(assistantMessage);
-        if (modelResult.toolCalls.length > 0) {
+        if (normalizedToolCalls.length > 0) {
           const batch = new Map<string, string>();
           turn.currentToolBatch = batch;
           turn.completedToolBatches.set(assistantMessage, batch);
@@ -1457,7 +1985,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
           turn.currentToolBatch = null;
         }
       }
-      if (modelResult.toolCalls.length === 0) {
+      if (normalizedToolCalls.length === 0) {
         if (!finalContent) {
           // 合法 200 JSON 但空正文/空工具：同样闭合孤立 user，避免下轮 system,user,user。
           closeInterruptedConversation('', turn.completedToolBatches);
@@ -1471,7 +1999,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       state.status = 'tool_running';
       emit();
       const remaining = Math.max(0, maxToolSteps - toolStepCount);
-      const calls = modelResult.toolCalls;
+      const calls = normalizedToolCalls;
       const executable = calls.slice(0, remaining);
       const skipped = calls.slice(remaining);
       toolStepCount += executable.length;
@@ -1525,6 +2053,51 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
           continue;
         }
 
+        if (isContextToolName(toolName)) {
+          const contextName = toolName as ContextToolName;
+          // 执行分发前二次校验实时隐私开关硬拦截（不依赖模型自律/注册快照）。
+          const livePrivacy = await readLivePrivacy();
+          if (!isTurnAlive(turn)) return;
+          if (!isContextToolAllowed(contextName, livePrivacy)) {
+            const blockedResult = {
+              ok: false,
+              blocked: true,
+              reason: 'privacy_disabled',
+              message: '用户未开启对应的信息共享与隐私权限，无法调用该只读感知工具',
+              tool: contextName,
+            };
+            results.set(
+              i,
+              recordToolResult(turn, stepId, call.id, rawName, toolName, blockedResult, {
+                status: 'error',
+                errorCode: 'blocked',
+              }),
+            );
+            continue;
+          }
+          let contextResult: Record<string, unknown>;
+          try {
+            const executed = await executeContextTool(contextName, contextToolDepsFor(turn));
+            if (!isTurnAlive(turn)) return;
+            contextResult = { ...executed } as Record<string, unknown>;
+          } catch {
+            contextResult = {
+              ok: false,
+              tool: contextName,
+              reason: 'unavailable',
+              message: '读取上下文失败',
+            };
+          }
+          const okFlag = contextResult.ok === true;
+          results.set(
+            i,
+            recordToolResult(turn, stepId, call.id, rawName, toolName, contextResult, {
+              status: okFlag ? 'done' : 'error',
+              ...(okFlag ? {} : { errorCode: 'blocked' }),
+            }),
+          );
+          continue;
+        }
         if (toolName === 'get_vehicle_snapshot' || toolName === 'get_vehicle_capabilities') {
           if (registry.blocked) {
             const result = { ok: false, reason: registry.blockReason ?? '当前车型不支持' };
@@ -1710,7 +2283,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
           return;
         }
         // 合法跑满 5 步后，额外允许一次 `tools: []` 收尾模型调用，只总结不再执行工具。
-        const closing = await callModel(turn, registry, round + 1, { noTools: true });
+        const closing = await callModel(turn, round + 1, { noTools: true });
         const closingDraftId = turn.assistantMessageId;
         redactAssistantDraft(turn);
         if (!isTurnAlive(turn)) return;

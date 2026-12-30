@@ -68,8 +68,12 @@ export interface NormalizedVehicleContext {
   permissions: ToolRegistryVehicle['permissions'];
   status: VehicleStatus | null;
   isOwner: boolean;
-  location: { lat?: number | null; lon?: number | null } | null;
+  location: { lat?: number | null; lon?: number | null; headingDeg?: number | null } | null;
   locationAvailable: boolean | null;
+  /** 最近一次车况接收时间（ms）；供车况快照投影 statusReceivedAt。 */
+  statusReceivedAt?: number | null;
+  /** 远程启动本地剩余倒计时（秒）；供车况快照投影 remoteStartRemainingSec。 */
+  remoteStartRemainingSec?: number | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -116,6 +120,18 @@ export function normalizeVehicleContext(
   const uidRaw = root.uid ?? root.accountUid ?? fallbackUid;
   const uid = uidRaw === null || uidRaw === undefined ? '' : String(uidRaw);
   const location = asRecord(root.location) ?? asRecord(raw.location);
+  const statusReceivedAt =
+    typeof root.statusReceivedAt === 'number' && Number.isFinite(root.statusReceivedAt)
+      ? root.statusReceivedAt
+      : typeof raw.statusReceivedAt === 'number' && Number.isFinite(raw.statusReceivedAt)
+        ? raw.statusReceivedAt
+        : null;
+  const remoteStartRemainingSec =
+    typeof root.remoteStartRemainingSec === 'number' && Number.isFinite(root.remoteStartRemainingSec)
+      ? root.remoteStartRemainingSec
+      : typeof raw.remoteStartRemainingSec === 'number' && Number.isFinite(raw.remoteStartRemainingSec)
+        ? raw.remoteStartRemainingSec
+        : null;
   return {
     uid,
     vin,
@@ -130,6 +146,9 @@ export function normalizeVehicleContext(
       ? {
           lat: typeof location.lat === 'number' ? location.lat : null,
           lon: typeof location.lon === 'number' ? location.lon : null,
+          ...(typeof location.headingDeg === 'number' && Number.isFinite(location.headingDeg)
+            ? { headingDeg: location.headingDeg }
+            : {}),
         }
       : null,
     locationAvailable:
@@ -138,6 +157,8 @@ export function normalizeVehicleContext(
         : typeof raw.locationAvailable === 'boolean'
           ? raw.locationAvailable
           : null,
+    statusReceivedAt,
+    remoteStartRemainingSec,
   };
 }
 
@@ -157,6 +178,8 @@ export function projectSnapshot(ctx: NormalizedVehicleContext | null): LlmVehicl
     vin: ctx?.vin ?? '',
     location: ctx?.location ?? null,
     locationAvailable: ctx?.locationAvailable ?? null,
+    statusReceivedAt: ctx?.statusReceivedAt ?? null,
+    remoteStartRemainingSec: ctx?.remoteStartRemainingSec ?? null,
   });
 }
 

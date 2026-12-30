@@ -2,15 +2,30 @@ package com.logiconsole.xpcarinfo.bridge
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.Address
+import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import java.util.Locale
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -40,6 +55,28 @@ class XpengWifiLocationModule(private val ctx: ReactApplicationContext) :
 
     private val handler = Handler(Looper.getMainLooper())
     private var permissionPromise: Promise? = null
+
+    private class GeocodeEntry(val promise: Promise) {
+        val settled = AtomicBoolean(false)
+        var timeoutRunnable: Runnable? = null
+        var ownsBusy: Boolean = false
+    }
+
+    private val geocodeLock = Any()
+    private val geocodeBusy = AtomicBoolean(false)
+    private val geocodeInvalidated = AtomicBoolean(false)
+    private val pendingGeocodeFinishes = mutableSetOf<GeocodeEntry>()
+    /** 无队列单线程：busy 时新请求直接 settle(null)，绝不排队囤积坐标/闭包/Promise。 */
+    private val geocodeExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        0,
+        1,
+        60L,
+        TimeUnit.SECONDS,
+        SynchronousQueue<Runnable>(),
+        ThreadFactory { runnable ->
+            Thread(runnable, "xpeng-reverse-geocode").apply { isDaemon = true }
+        },
+    )
 
     @ReactMethod fun addListener(name: String) = Unit
     @ReactMethod fun removeListeners(count: Double) = Unit
@@ -228,6 +265,226 @@ class XpengWifiLocationModule(private val ctx: ReactApplicationContext) :
         }
         if (listeners.isEmpty()) { done(null); return }
         handler.postDelayed(timeout, timeoutMs)
+    }
+
+    /**
+     * 手机电量与充电态：只用粘性广播 `ACTION_BATTERY_CHANGED`，无需任何权限，
+     * 不弹窗、不持有监听；异常时回 null 由 JS 侧降级为未知。
+     */
+    @ReactMethod fun deviceBattery(p: Promise) {
+        try {
+            val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (intent == null) { p.resolve(null); return }
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val out = Arguments.createMap()
+            if (level >= 0 && scale > 0) {
+                out.putDouble("level", ((level * 100.0) / scale).coerceIn(0.0, 100.0))
+            } else {
+                out.putNull("level")
+            }
+            if (status == -1) {
+                out.putNull("isCharging")
+            } else {
+                out.putBoolean(
+                    "isCharging",
+                    status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL,
+                )
+            }
+            p.resolve(out)
+        } catch (_: Exception) {
+            p.resolve(null)
+        }
+    }
+
+    /** 当前网络传输类型：wifi / cellular / none（只读系统状态，无危险权限，不阻塞主线程）。 */
+    @ReactMethod fun networkTransport(p: Promise) {
+        try {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            val network = cm?.activeNetwork
+            val caps = if (network != null) cm?.getNetworkCapabilities(network) else null
+            val transport = when {
+                caps == null -> "none"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                else -> "none"
+            }
+            p.resolve(transport)
+        } catch (_: Exception) {
+            p.resolve("none")
+        }
+    }
+
+    /** 是否已忽略电池优化（API 23+ 兼容保护；低版本/异常回 false，不弹系统设置页）。 */
+    @ReactMethod fun isIgnoringBatteryOptimizations(p: Promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                val pm = ctx.getSystemService(PowerManager::class.java)
+                p.resolve(pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true)
+            } else {
+                p.resolve(false)
+            }
+        } catch (_: Exception) {
+            p.resolve(false)
+        }
+    }
+
+    /** 逆地理地址中文格式化；任何失败返回 null（绝不记录坐标或地址原文）。 */
+    private fun formatAddress(addresses: List<Address>?): String? {
+        val first = addresses?.firstOrNull() ?: return null
+        val line = try { first.getAddressLine(0)?.trim() } catch (_: Exception) { null }
+        if (!line.isNullOrEmpty()) return line
+        val parts = listOfNotNull(first.locality, first.subLocality, first.thoroughfare, first.subThoroughfare)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return if (parts.isEmpty()) null else parts.joinToString("")
+    }
+
+    /**
+     * 模块销毁：同一把 geocodeLock 串行化置 invalidated，并通过 entry.settled CAS 原子夺取
+     * 全部 pending 的结算权；成功夺取的条目在锁外执行 removeCallbacks + promise.resolve(null)，
+     * 随后 shutdownNow/super.invalidate，确保销毁后成功回调无法抢先把地址回传给 JS。
+     */
+    override fun invalidate() {
+        val grabbed = mutableListOf<Pair<GeocodeEntry, Runnable?>>()
+        synchronized(geocodeLock) {
+            geocodeInvalidated.set(true)
+            for (entry in pendingGeocodeFinishes) {
+                if (entry.settled.compareAndSet(false, true)) {
+                    val timeout = entry.timeoutRunnable
+                    entry.timeoutRunnable = null
+                    entry.ownsBusy = false
+                    grabbed.add(entry to timeout)
+                }
+            }
+            pendingGeocodeFinishes.clear()
+            geocodeBusy.set(false)
+        }
+        for ((entry, timeout) in grabbed) {
+            timeout?.let { handler.removeCallbacks(it) }
+            runCatching { entry.promise.resolve(null) }
+        }
+        runCatching { geocodeExecutor.shutdownNow() }
+        super.invalidate()
+    }
+
+    /**
+     * 可选逆地理编码：校验坐标合法性后按系统版本走 API 33+ 异步回调或低版本后台线程同步调用。
+     * 独立超时（默认 5s、上限 8s）与全异常捕获：无 Geocoder/GMS/国产 ROM 无服务、超时或异常一律
+     * 静默 resolve(null)，绝不 reject 阻断其余位置信息；所有路径统一走 finish，锁内 CAS 保证
+     * Promise 至多 resolve 一次并移除超时回调；低版本使用无队列单线程 + busy 拒绝并发。
+     * 检查 invalidated → 注册 pending → postDelayed → 发起 API 33/提交执行器全部在同一把
+     * geocodeLock 内串行化；invalidate 抢先完成后绝不 postDelayed、调用 Geocoder 或回传地址。
+     */
+    @ReactMethod fun reverseGeocode(lat: Double, lon: Double, timeoutMs: Double, p: Promise) {
+        val entry = GeocodeEntry(p)
+        fun finish(rawResult: String?) {
+            var claimed = false
+            synchronized(geocodeLock) {
+                pendingGeocodeFinishes.remove(entry)
+                if (entry.settled.compareAndSet(false, true)) {
+                    claimed = true
+                    if (entry.ownsBusy) {
+                        entry.ownsBusy = false
+                        geocodeBusy.set(false)
+                    }
+                }
+            }
+            if (!claimed) return
+            if (Thread.holdsLock(geocodeLock)) {
+                // 极端同步回调发生在注册锁内时，延后到锁外通过 deliver 清理/结算 Promise。
+                handler.post { deliver(entry, rawResult) }
+            } else {
+                deliver(entry, rawResult)
+            }
+        }
+
+        var resolveNull = false
+        synchronized(geocodeLock) {
+            if (geocodeInvalidated.get()) {
+                resolveNull = true
+            } else if (!lat.isFinite() || !lon.isFinite() || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+                resolveNull = true
+            } else {
+                val geocoderPresent = try {
+                    Geocoder.isPresent()
+                } catch (_: Exception) {
+                    false
+                }
+                if (!geocoderPresent) {
+                    resolveNull = true
+                } else if (!geocodeBusy.compareAndSet(false, true)) {
+                    resolveNull = true
+                } else {
+                    entry.ownsBusy = true
+                    try {
+                        val geocoder = Geocoder(ctx, Locale.SIMPLIFIED_CHINESE)
+                        val timeout = if (timeoutMs.isFinite() && timeoutMs > 0) {
+                            timeoutMs.toLong().coerceIn(500L, 8_000L)
+                        } else {
+                            5_000L
+                        }
+                        val timeoutTask = Runnable { finish(null) }
+                        entry.timeoutRunnable = timeoutTask
+                        pendingGeocodeFinishes.add(entry)
+                        handler.postDelayed(timeoutTask, timeout)
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            geocoder.getFromLocation(lat, lon, 1, object : Geocoder.GeocodeListener {
+                                override fun onGeocode(addresses: MutableList<Address>) {
+                                    val formatted = try {
+                                        formatAddress(addresses)
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    finish(formatted)
+                                }
+
+                                override fun onError(errorMessage: String?) {
+                                    finish(null)
+                                }
+                            })
+                        } else {
+                            try {
+                                geocodeExecutor.execute {
+                                    synchronized(geocodeLock) {
+                                        if (geocodeInvalidated.get() || entry.settled.get()) return@execute
+                                    }
+                                    val result = try {
+                                        @Suppress("DEPRECATION")
+                                        formatAddress(geocoder.getFromLocation(lat, lon, 1))
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    finish(result)
+                                }
+                            } catch (_: RejectedExecutionException) {
+                                resolveNull = true
+                            }
+                        }
+                    } catch (_: Exception) {
+                        resolveNull = true
+                    }
+                }
+            }
+        }
+        if (resolveNull) {
+            finish(null)
+        }
+    }
+
+    /**
+     * 统一结算入口：先摘除超时回调，再在 geocodeLock 内按 invalidated 决定结果并直接 resolve；
+     * 检查与 resolve 处于同一临界区，消除投递/清理期间 invalidate 插入导致销毁后回传地址的间隙。
+     */
+    private fun deliver(entry: GeocodeEntry, rawResult: String?) {
+        entry.timeoutRunnable?.let { handler.removeCallbacks(it) }
+        synchronized(geocodeLock) {
+            entry.timeoutRunnable = null
+            val finalResult = if (geocodeInvalidated.get()) null else rawResult
+            entry.promise.resolve(finalResult)
+        }
     }
 
     /** 去掉系统给 SSID 加的双引号；`<unknown ssid>`、空串一律当作"读不到"。 */

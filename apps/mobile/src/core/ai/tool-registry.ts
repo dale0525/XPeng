@@ -8,9 +8,11 @@
  * - 远程查看需要 `equipment.camera360 === true` 且 `isOwner === true`；
  * - 直线召唤 / 私桩 / 三代高危动作（summon.* / pile.* / v3.*）永不注册。
  */
-import type {
-  ActionRiskLevel,
-  AiToolName,
+import {
+  normalizeAiPrivacySettings,
+  type ActionRiskLevel,
+  type AiPrivacySettings,
+  type AiToolName,
 } from '../../../../../packages/protocol/src/ai-contracts.ts';
 import { classifyCommandRisk } from '../../../../../packages/protocol/src/ai-control-gate.ts';
 import { COMMANDS, type CommandDef } from '../../../../../packages/protocol/src/commands.ts';
@@ -44,6 +46,8 @@ export interface ToolRegistryInput {
   /** 当前账号是否车主本人（远程查看门禁）。 */
   isOwner?: boolean;
   now?: number;
+  /** 实时隐私开关：决定受控只读工具是否对模型可见（缺省 fail-closed 全关）。 */
+  privacy?: Partial<AiPrivacySettings> | null;
 }
 
 export interface RegisteredAction {
@@ -161,19 +165,22 @@ export function buildToolRegistry(input: ToolRegistryInput): ToolRegistry;
 export function buildToolRegistry(
   vehicle: ToolRegistryVehicle | null | undefined,
   permissions?: ToolRegistryPermission | null,
-  options?: { isOwner?: boolean; now?: number },
+  options?: { isOwner?: boolean; now?: number; privacy?: Partial<AiPrivacySettings> | null },
 ): ToolRegistry;
 export function buildToolRegistry(
   inputOrVehicle: ToolRegistryInput | ToolRegistryVehicle | null | undefined,
   permissionsArg?: ToolRegistryPermission | null,
-  optionsArg?: { isOwner?: boolean; now?: number },
+  optionsArg?: { isOwner?: boolean; now?: number; privacy?: Partial<AiPrivacySettings> | null },
 ): ToolRegistry {
   const input: ToolRegistryInput =
     inputOrVehicle &&
     typeof inputOrVehicle === 'object' &&
     ('vehicle' in inputOrVehicle ||
       (!('vehicleTypeCode' in inputOrVehicle) &&
-        ('isOwner' in inputOrVehicle || 'now' in inputOrVehicle || 'permissions' in inputOrVehicle)))
+        ('isOwner' in inputOrVehicle ||
+          'now' in inputOrVehicle ||
+          'permissions' in inputOrVehicle ||
+          'privacy' in inputOrVehicle)))
       ? (inputOrVehicle as ToolRegistryInput)
       : {
           vehicle: inputOrVehicle as ToolRegistryVehicle | null | undefined,
@@ -185,6 +192,7 @@ export function buildToolRegistry(
   const now = input.now ?? Date.now();
   const permissions = input.permissions ?? vehicle?.permissions ?? null;
   const isOwner = input.isOwner === true;
+  const privacy = normalizeAiPrivacySettings(input.privacy);
 
   const blockedRegistry = (blockReason: string): ToolRegistry => {
     const registry: ToolRegistry = {
@@ -384,6 +392,42 @@ export function buildToolRegistry(
       { type: 'object', properties: { feature: { type: 'string' } } },
     ),
   );
+  // 二期只读感知工具：注册层按实时隐私开关裁剪（关闭时模型根本看不到受控工具）。
+  // `get_app_and_device_context` 零敏感常驻；位置/天气受 allowLocation 门控，Wi-Fi 受 allowWifi 门控。
+  tools.push(
+    toolDef(
+      'get_app_and_device_context',
+      '读取本地时间/日期/时区、网络类型（wifi/cellular/none）、手机电量与充电态、蓝牙开关、MQTT 链路与延迟、App 版本与前后台、忽略电池优化状态、BLE 连接态/RSSI/自动解闭锁开关与抑制原因、脱敏多车列表。不含坐标、SSID、地点名、完整 VIN 或令牌。',
+      'readonly',
+      { type: 'object', properties: {}, additionalProperties: false },
+    ),
+  );
+  if (privacy.allowLocation) {
+    tools.push(
+      toolDef(
+        'get_location_context',
+        '读取车辆位置（GCJ-02）与航向、手机位置（WGS-84）、纠偏后的人车距离、命中的常用地点（名称+距离）与可选中文逆地理地址；缺权限/关定位会如实说明原因且绝不弹权限框。',
+        'readonly',
+        { type: 'object', properties: {}, additionalProperties: false },
+      ),
+      toolDef(
+        'get_weather_context',
+        '查询当前所在位置的室外天气（优先手机位置，缺失时回退车辆位置并保持公里级模糊）：温度、体感温度、中文天气现象、湿度、降水概率、风速与观测时间。仅使用公开免密钥天气服务，不携带任何小鹏鉴权信息。',
+        'readonly',
+        { type: 'object', properties: {}, additionalProperties: false },
+      ),
+    );
+  }
+  if (privacy.allowWifi) {
+    tools.push(
+      toolDef(
+        'get_wifi_context',
+        '读取手机当前连接的 Wi-Fi 名称及是否命中靠近自动解闭锁例外 Wi-Fi 名单；未授精确定位或系统定位关闭时如实返回原因且绝不弹权限框。',
+        'readonly',
+        { type: 'object', properties: {}, additionalProperties: false },
+      ),
+    );
+  }
 
   const openAiTools: OpenAiToolDefinition[] = tools.map((tool) => ({
     type: 'function',

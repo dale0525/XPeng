@@ -104,7 +104,7 @@ class CarLink {
   /** 自动重连到期时刻（ms）；用于防止断线退避把更早的切网重连推迟。 */
   private reconnectDueAt = 0;
   /** 连续断线重连次数（0 起始）；连上或切网时清零。 */
-  private reconnectAttempt = 0;
+  private reconnectCount = 0;
   /** 系统当前是否有可用默认网络；无网时暂停退避，等 onAvailable 立刻拉起。 */
   private networkAvailable = true;
   /** `connecting` 途中发生了切网/恢复，等本次建连落地后立刻在新网络上补连。 */
@@ -139,6 +139,16 @@ class CarLink {
   /** 最近一次读状态的往返耗时（毫秒）。 */
   get latencyMs(): number | null {
     return this.runtime.rtt;
+  }
+
+  /** 最近一次本地采纳车况状态的时间（ms）；未采纳/切车后为 null。 */
+  get lastStatusAt(): number | null {
+    return typeof this.runtime.lastStatusAt === 'number' ? this.runtime.lastStatusAt : null;
+  }
+
+  /** 当前连续断线重连尝试次数（0 起始）；连上或切网时清零。 */
+  get reconnectAttempt(): number {
+    return this.reconnectCount;
   }
 
   /** MQTT 凭据到期时间（毫秒时间戳）；未连过则为 null。 */
@@ -200,7 +210,7 @@ class CarLink {
         return;
       }
       if (decision === 'reconnect-now') {
-        this.reconnectAttempt = 0;
+        this.reconnectCount = 0;
         this.scheduleReconnect(NETWORK_SWITCH_DEBOUNCE_MS, 'network-change');
       }
     });
@@ -228,9 +238,9 @@ class CarLink {
       return;
     }
     if (!this.runtime.vin || sessionStore.current.kind !== 'active') return;
-    const delayMs = nextMqttReconnectDelay(this.reconnectAttempt);
-    this.reconnectAttempt += 1;
-    this.scheduleReconnect(delayMs, `${trigger}#${this.reconnectAttempt}`);
+    const delayMs = nextMqttReconnectDelay(this.reconnectCount);
+    this.reconnectCount += 1;
+    this.scheduleReconnect(delayMs, `${trigger}#${this.reconnectCount}`);
   }
 
   private async closeSocket(): Promise<void> {
@@ -327,7 +337,7 @@ class CarLink {
         return;
       }
       xpLog('mqtt', `connect ok host=${host} topics=${Object.keys(topics).length}`);
-      this.reconnectAttempt = 0;
+      this.reconnectCount = 0;
       // 先上线，再补诊断：SUBACK 取值是可选原生方法，绝不能阻塞连接状态机
       // （旧原生壳没有该方法；新原生异常/挂起时也只是这条诊断缺失，sub=none）。
       this.setState('online');
@@ -380,7 +390,7 @@ class CarLink {
   private finishConnectWithRetry(reason: string) {
     if (this.pendingNetworkReconnect) {
       this.pendingNetworkReconnect = false;
-      this.reconnectAttempt = 0;
+      this.reconnectCount = 0;
       this.scheduleReconnect(NETWORK_SWITCH_DEBOUNCE_MS, 'deferred-network-switch');
       return;
     }
@@ -390,7 +400,7 @@ class CarLink {
   async disconnect(): Promise<void> {
     this.clearReconnectTimer();
     this.pendingNetworkReconnect = false;
-    this.reconnectAttempt = 0;
+    this.reconnectCount = 0;
     // 代次递增并清空 vin/uid/状态在同一个纯函数里完成：递增之后，任何在途回调都不再
     // 可能写进已清空的状态。
     resetForDisconnect(this.runtime);
@@ -421,7 +431,7 @@ class CarLink {
     // （`reconnectDueAt` 不清就是一颗定时炸弹）。计数器一并复位，否则新车接手的是旧车的
     // 退避档位，第一次断线就要等 30 秒。
     this.clearReconnectTimer();
-    this.reconnectAttempt = 0;
+    this.reconnectCount = 0;
     this.pendingNetworkReconnect = false;
     // 一次调用清完全部按车状态并取到新代次（见 vehicle-runtime 的 resetForSwitch）。
     const gen = resetForSwitch(this.runtime, target, String(uid));
@@ -451,7 +461,7 @@ class CarLink {
     }
     if (this.state === 'connecting') return;
     this.clearReconnectTimer();
-    this.reconnectAttempt = 0;
+    this.reconnectCount = 0;
     xpLog('mqtt', `resume, previous=${this.state}`);
     await this.connect(this.runtime.vin, Number(this.runtime.uid));
   }
@@ -665,6 +675,7 @@ class CarLink {
       }
       const status = mergeStatus(this.runtime.lastStatus, content as VehicleStatus);
       this.runtime.lastStatus = status;
+      this.runtime.lastStatusAt = Date.now();
       // 状态链路事实：到过几帧（体检报告的 frames/at 来自这条 statusadopt 诊断行）。
       this.runtime.statusFrames += 1;
       diagLog(`statusadopt frames=${this.runtime.statusFrames}`);
