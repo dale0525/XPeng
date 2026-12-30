@@ -372,3 +372,231 @@ test('6 份定稿设计 HTML 已归档 docs/design/', () => {
     assert.ok(existsSync(join(ROOT, 'docs/design', `${id}.html`)), `缺少设计稿 ${id}.html`);
   }
 });
+
+test('AiConfigSheet 信息共享与隐私权限分组：双 HardwareSwitch 独立绑定、串行落盘与确认值回滚', () => {
+  const src = read(AI_CONFIG);
+  assert.match(src, /03 \/\/ 信息共享与隐私权限/, '缺少「信息共享与隐私权限」独立分组');
+  assert.match(src, /import \{[^}]*\bHardwareSwitch\b[^}]*\} from '\.\/components'/, '未复用 components 的 HardwareSwitch');
+  assert.match(src, /共享位置与室外天气/, '缺少位置与天气共享开关标题');
+  assert.match(src, /开启后助手可查看车辆与手机位置、人车距离、常用地点，并按需以公里级粗略区域查询室外温度与天气；关闭时底层直接阻断/);
+  assert.match(src, /共享当前 Wi-Fi 名称/, '缺少 Wi-Fi 名称共享开关标题');
+  assert.match(src, /开启后助手可查看当前连接的 Wi-Fi 名称及是否命中自动解闭锁例外规则；受系统限制需已开启精确定位与定位开关/);
+
+  // 两个 HardwareSwitch 必须分别绑定不同隐私键（allowLocation / allowWifi）及各自回调。
+  const switchBlocks = src.match(/<HardwareSwitch[\s\S]*?\/>/g) ?? [];
+  assert.equal(switchBlocks.length, 2, `两个隐私开关必须复用 HardwareSwitch（实际 ${switchBlocks.length}）`);
+  const locationSwitch = switchBlocks.find((block) => /value=\{privacy\.allowLocation\}/.test(block));
+  const wifiSwitch = switchBlocks.find((block) => /value=\{privacy\.allowWifi\}/.test(block));
+  assert.ok(locationSwitch, '缺少绑定 allowLocation 的 HardwareSwitch');
+  assert.ok(wifiSwitch, '缺少绑定 allowWifi 的 HardwareSwitch');
+  assert.match(locationSwitch, /togglePrivacy\('allowLocation', next\)/, '位置开关未绑定 allowLocation 回调');
+  assert.match(wifiSwitch, /togglePrivacy\('allowWifi', next\)/, 'Wi-Fi 开关未绑定 allowWifi 回调');
+  assert.ok(!/allowWifi/.test(locationSwitch), '位置开关不得绑定 Wi-Fi 隐私键');
+  assert.ok(!/allowLocation/.test(wifiSwitch), 'Wi-Fi 开关不得绑定位置隐私键');
+  for (const [name, block] of [['位置开关', locationSwitch], ['Wi-Fi 开关', wifiSwitch]] as const) {
+    assert.match(block, /disabled=\{!privacyReady \|\| privacyBusy\}/, `${name} 未在初读/写入期间禁用`);
+  }
+
+  // 两枚开关的实际可点击节点是外层单层 Pressable（48dp 热区），内层 HardwareSwitch 仅视觉并从无障碍树隐藏。
+  const groupStart = src.indexOf('03 // 信息共享与隐私权限');
+  const groupEnd = src.indexOf('04 // 安全与隐私说明', groupStart);
+  assert.ok(groupStart > 0 && groupEnd > groupStart, '缺少「信息共享与隐私权限」分组源码区间');
+  const groupSrc = src.slice(groupStart, groupEnd);
+  const switchPressables = groupSrc.match(/<Pressable[\s\S]*?accessibilityRole="switch"[\s\S]*?<\/Pressable>/g) ?? [];
+  assert.equal(switchPressables.length, 2, `隐私分组必须有且仅有 2 个外层 switch 可点击节点（实际 ${switchPressables.length}）`);
+  const locationTarget = switchPressables.find(
+    (block) => /allowLocation/.test(block) && /共享位置与室外天气/.test(block),
+  );
+  const wifiTarget = switchPressables.find(
+    (block) => /allowWifi/.test(block) && /共享当前 Wi-Fi 名称/.test(block),
+  );
+  assert.ok(locationTarget, '缺少绑定 allowLocation 的外层 switch Pressable');
+  assert.ok(wifiTarget, '缺少绑定 allowWifi 的外层 switch Pressable');
+  for (const [name, block, key, label] of [
+    ['位置开关', locationTarget, 'allowLocation', '共享位置与室外天气'],
+    ['Wi-Fi 开关', wifiTarget, 'allowWifi', '共享当前 Wi-Fi 名称'],
+  ] as const) {
+    assert.equal(
+      (block.match(/accessibilityRole="switch"/g) ?? []).length,
+      1,
+      `${name} 外层节点必须只有一个 switch 无障碍角色`,
+    );
+    assert.match(block, /accessibilityState=\{\{ checked: privacy\.(allowLocation|allowWifi), disabled: !privacyReady \|\| privacyBusy \}\}/, `${name} 缺少完整 switch 状态`);
+    assert.match(block, /disabled=\{!privacyReady \|\| privacyBusy\}/, `${name} 外层节点未同步禁用态`);
+    assert.match(block, /style=\{\{ minHeight: 48, minWidth: 56, justifyContent: 'center' \}\}/, `${name} 可点击节点热区未达到 48dp`);
+    assert.ok(
+      block.includes(`void togglePrivacy('${key}', !privacy.${key})`),
+      `${name} onPress 未触发同一切换回调`,
+    );
+    assert.match(block, new RegExp(`accessibilityLabel="${label}"`), `${name} 缺少无障碍标签`);
+    assert.match(block, /<View pointerEvents="none" importantForAccessibility="no-hide-descendants">/, `${name} 内层视觉开关未从无障碍树隐藏`);
+    assert.match(block, /<HardwareSwitch/, `${name} 未复用 HardwareSwitch 作为视觉呈现`);
+  }
+
+  const toggleStart = src.indexOf('const togglePrivacy');
+  const toggleEnd = src.indexOf('const anyPrivacyEnabled', toggleStart);
+  assert.ok(toggleStart > 0 && toggleEnd > toggleStart, '缺少 togglePrivacy 处理');
+  const toggleBlock = src.slice(toggleStart, toggleEnd);
+  assert.match(toggleBlock, /aiConfigStore\.setPrivacySettings\(/, '隐私开关未即时调用 setPrivacySettings');
+  assert.match(toggleBlock, /if \(privacyWriteInFlightRef\.current \|\| !privacyReadyRef\.current\) return;/, '缺少同步写入锁与初读完成守卫');
+  assert.match(toggleBlock, /privacyWriteInFlightRef\.current = true;/, '写入前未立即置同步锁');
+  assert.match(toggleBlock, /const saved = await aiConfigStore\.setPrivacySettings\(patch\);/, '未等待 setPrivacySettings 结果');
+  assert.ok(!/\bsaveConfig\s*\(/.test(toggleBlock), '隐私开关不得走 saveConfig 表单流');
+  assert.ok(!/\bvalidateInputs\s*\(/.test(toggleBlock), '隐私开关不得触发连接参数/API Key 校验');
+  assert.ok(!/\bgetApiKey\b/.test(toggleBlock), '隐私开关不得依赖 API Key');
+  assert.ok(!/previous\s*=\s*privacy\[key\]/.test(toggleBlock), '不得用乐观旧值作为失败回滚目标');
+  assert.match(toggleBlock, /catch\s*\{[\s\S]*?setPrivacy\(\{ \.\.\.confirmedPrivacyRef\.current \}\)/, 'reject 时未回滚到最近已确认持久化状态');
+  assert.match(toggleBlock, /setPrivacyError\('隐私开关保存失败，已恢复原状态，请稍后重试'\)/, '失败时缺少温和内嵌错误提示');
+  assert.match(
+    toggleBlock,
+    /finally\s*\{[\s\S]*?privacyWriteInFlightRef\.current = false;[\s\S]*?setPrivacyBusy\(false\);[\s\S]*?setPrivacy\(\{ \.\.\.confirmedPrivacyRef\.current \}\);/,
+    'finally 未释放写入锁并同步确认值与 UI 状态',
+  );
+  assert.match(src, /testID="ai-privacy-error"/, '缺少内嵌隐私保存失败提示条');
+
+  // 已确认状态基准：初始读、成功写入与锁外订阅均更新 confirmedPrivacyRef。
+  assert.match(src, /const confirmedPrivacyRef = useRef<AiPrivacySettings>/, '缺少 confirmedPrivacyRef');
+  assert.match(src, /const privacyWriteInFlightRef = useRef\(false\);/, '缺少 privacyWriteInFlightRef 同步锁');
+  assert.match(src, /const \[privacyBusy, setPrivacyBusy\] = useState\(false\);/, '缺少 privacyBusy 禁用态');
+  assert.match(
+    src,
+    /const next = await aiConfigStore\.getPrivacySettings\(\);[\s\S]{0,240}?confirmedPrivacyRef\.current = \{ \.\.\.next \};/,
+    '初始/前台同步未更新 confirmedPrivacyRef',
+  );
+  assert.match(
+    src,
+    /subscribePrivacySettings\(\(next\) => \{[\s\S]*?if \(cancelled \|\| privacyWriteInFlightRef\.current\) return;[\s\S]*?confirmedPrivacyRef\.current = confirmed;[\s\S]*?setPrivacy\(confirmed\);/,
+    '订阅回包未在写入锁外更新已确认值与 UI',
+  );
+
+  // 正常测试连接/保存/清除配置均不得调用 setPrivacySettings 或重置隐私开关。
+  const testStart = src.indexOf('const runTestConnection = async');
+  const saveStart = src.indexOf('const saveConfig = async');
+  const clearStart = src.indexOf('const clearConfig = async');
+  const toggleStartAgain = src.indexOf('const togglePrivacy = async');
+  assert.ok(testStart > 0 && saveStart > testStart, '缺少测试连接函数');
+  assert.ok(clearStart > saveStart, '缺少保存配置函数');
+  assert.ok(toggleStartAgain > clearStart, '缺少清除配置函数');
+  const configBlocks: ReadonlyArray<[string, string]> = [
+    ['测试连接', src.slice(testStart, saveStart)],
+    ['保存配置', src.slice(saveStart, clearStart)],
+    ['清除配置', src.slice(clearStart, toggleStartAgain)],
+  ];
+  for (const [name, block] of configBlocks) {
+    assert.ok(block.length > 0, `缺少${name}函数体`);
+    assert.ok(!/setPrivacySettings\s*\(/.test(block), `${name}不得调用 setPrivacySettings`);
+    assert.ok(!/\bsetPrivacy\s*\(/.test(block), `${name}不得重置隐私开关 UI 状态`);
+  }
+});
+
+test('AiConfigSheet 非阻断权限检测：只读 permissionStatus + 去系统设置 + 回前台复查', () => {
+  const src = read(AI_CONFIG);
+  assert.match(src, /NativeModules[\s\S]{0,160}XpengWifiLocation/, '未复用 NativeModules.XpengWifiLocation');
+  const refreshStart = src.indexOf('const refreshPermissionStatus');
+  const refreshEnd = src.indexOf('// 打开弹窗 / 回到前台', refreshStart);
+  assert.ok(refreshStart > 0 && refreshEnd > refreshStart, '缺少 refreshPermissionStatus 实际实现');
+  const refreshBlock = src.slice(refreshStart, refreshEnd);
+  assert.match(refreshBlock, /NativeModules as \{ XpengWifiLocation\?: WifiLocationPermissionNative \}/, '实际调用点未解析 XpengWifiLocation');
+  assert.match(refreshBlock, /await wifiLocation\.permissionStatus\(\)/, '实际调用点未只读调用既有 permissionStatus()');
+  assert.ok(!/requestPermissions\s*\(/.test(refreshBlock), '权限检测不得调用 requestPermissions');
+  assert.ok(!/requestPermissions\s*\(/.test(src), '不得调用 requestPermissions 反复强弹系统权限框');
+  assert.ok(!/Alert\.alert/.test(src), '权限引导必须内嵌非阻断，不得 Alert 强弹');
+  assert.match(src, /Linking\.openSettings\(\)/, '缺少前往系统设置按钮接线');
+  assert.match(src, /AppState\.addEventListener\('change'/, '缺少 AppState 前台监听');
+  assert.match(src, /state === 'active'\) void syncFromStoreAndSystem\(\)/, '回前台未复查隐私与系统权限');
+  assert.match(src, /aiConfigStore\.getPrivacySettings\(\)/, '打开弹窗/回前台未同步 getPrivacySettings');
+  assert.match(src, /aiConfigStore\.subscribePrivacySettings\(/, '未订阅隐私设置变化');
+  assert.match(src, /const anyPrivacyEnabled = privacy\.allowLocation \|\| privacy\.allowWifi/, '权限提示未受任一隐私开关门控');
+  assert.match(src, /const missingPrecise = permissionStatus !== null && !permissionStatus\.precise/, '未检测精确定位缺失');
+  assert.match(src, /const locationDisabled = permissionStatus !== null && !permissionStatus\.locationEnabled/, '未检测系统定位总开关关闭');
+  assert.match(src, /未授予精确定位权限，且系统定位总开关已关闭/, '缺少两者都缺的明确文案');
+  assert.match(src, /未授予精确定位权限/, '缺少精确定位缺失文案');
+  assert.match(src, /系统定位总开关已关闭/, '缺少系统定位总开关关闭文案');
+  assert.match(src, /testID="ai-permission-hint"/, '缺少内嵌权限提示条');
+  assert.match(src, /testID="ai-open-system-settings"/, '缺少前往系统设置按钮');
+  assert.match(src, /前往系统设置/, '缺少前往系统设置按钮文案');
+  // 底部隐私边界说明同步为事实准确口径：API Key 仅向所选服务商鉴权，不列入「永不外发」。
+  assert.match(src, /完整车架号、车牌、令牌与蓝牙密钥永不外发；位置与 Wi-Fi 名称默认关闭，仅在设置中主动开启后按需提供/);
+  assert.match(src, /API 密钥仅用于所选模型服务商接口鉴权，不写入对话内容或发往其他第三方/);
+  assert.ok(!/永不外发：[^\n]*API 密钥/.test(src), '不得再把 API 密钥列进「永不外发」清单');
+});
+
+test('Assistant 隐私边界文案、订阅联动与快捷示例按 allowLocation 门控', () => {
+  const src = read(ASSISTANT);
+  assert.match(
+    src,
+    /完整车架号、车牌、令牌与蓝牙密钥永不外发；位置与 Wi-Fi 名称默认关闭，仅在设置中主动开启后按需提供/,
+    '冷启动「本地隐私边界」文案未更新为新口径',
+  );
+  assert.match(src, /aiConfigStore\.getPrivacySettings\(\)/, '未读取初始隐私设置');
+  assert.match(src, /aiConfigStore\.subscribePrivacySettings\(/, '未订阅隐私设置变化');
+  assert.match(src, /const unsubscribe = aiConfigStore\.subscribePrivacySettings/, '未保存取消订阅句柄');
+  assert.match(src, /unsubscribe\(\)/, '组件卸载未取消隐私订阅');
+  assert.match(src, /buildQuickPrompts\(caps, trunkSupported, privacy\.allowLocation === true\)/, '未将 allowLocation 实时传入 buildQuickPrompts');
+
+  const fnStart = src.indexOf('function buildQuickPrompts');
+  const fnEnd = src.indexOf('function stepStatusIcon', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, '缺少 buildQuickPrompts');
+  const fnBody = src.slice(fnStart, fnEnd);
+  assert.match(fnBody, /allowLocation: boolean/, 'buildQuickPrompts 未接收 allowLocation');
+  const gateAt = fnBody.indexOf('if (allowLocation)');
+  assert.ok(gateAt > 0, '缺少 allowLocation 门控分支');
+  const defaultBlock = fnBody.slice(fnBody.indexOf('const prompts'), gateAt);
+  assert.ok(!/室外|天气|Wi-Fi|WiFi|wifi|精确 GPS|附近/.test(defaultBlock), '默认快捷示例不得包含位置/天气/Wi-Fi 阻断问题');
+  assert.match(defaultBlock, /现在车内温度、电量和挡位怎么样？/, '缺少开箱必通的车况快捷示例');
+  assert.match(defaultBlock, /检查一下手机网络和蓝牙近车状态/, '缺少零权限依赖的设备/近车快捷示例');
+  // 完整提取 allowLocation 真值门控分支，确认室外温差/天气示例仅存在于门控内。
+  const gateMatch = fnBody.match(/if \(allowLocation\)\s*(?:\{[\s\S]*?\}|[^\n]+)/);
+  assert.ok(gateMatch, '缺少 allowLocation 真值门控分支代码');
+  const gateBlock = gateMatch[0];
+  assert.match(
+    gateBlock,
+    /prompts\.push\('车内和室外现在差多少度？附近天气怎么样？'\)/,
+    'allowLocation 为 true 分支内缺少室外温差/天气示例',
+  );
+  const outsideGateBlock = fnBody.replace(gateBlock, '');
+  assert.ok(
+    !/室外|天气|附近/.test(outsideGateBlock),
+    '室外温差/天气示例不得出现在 allowLocation 门控分支之外',
+  );
+});
+
+test('AiConfigSheet 触控热区 ≥48dp 与权限提示三态精准文案', () => {
+  const src = read(AI_CONFIG);
+  // 弹窗关闭按钮复用 SheetShell.largeCloseTarget，实际可点击节点 48×48dp。
+  assert.match(src, /<SheetShell[\s\S]*?avoidKeyboard[\s\S]*?largeCloseTarget[\s\S]*?right=/, 'AiConfigSheet 未开启 SheetShell 的 48dp 关闭按钮');
+  const components = read(join(ROOT, 'apps/mobile/src/ui/components.tsx'));
+  assert.match(
+    components,
+    /width:\s*largeCloseTarget\s*\?\s*48\s*:\s*44,\s*height:\s*largeCloseTarget\s*\?\s*48\s*:\s*44/,
+    'SheetShell.largeCloseTarget 未把关闭按钮热区设为 48×48',
+  );
+
+  // 「前往系统设置」按钮可点击节点本身 minHeight 48。
+  const openStart = src.indexOf('testID="ai-open-system-settings"');
+  const openEnd = src.indexOf('前往系统设置</Text>', openStart);
+  assert.ok(openStart > 0 && openEnd > openStart, '缺少「前往系统设置」按钮');
+  const openBlock = src.slice(openStart, openEnd);
+  assert.match(openBlock, /minHeight:\s*48/, '「前往系统设置」可点击节点未设置 minHeight: 48');
+  assert.ok(!/min-h-\[44px\]/.test(openBlock), '「前往系统设置」按钮仍残留 44dp 高度设置');
+
+  // 三态精准影响文案：仅位置 / 仅 Wi-Fi / 两者同时开启。
+  const impactStart = src.indexOf('const permissionImpactText');
+  const impactEnd = src.indexOf('const statusColor', impactStart);
+  assert.ok(impactStart > 0 && impactEnd > impactStart, '缺少 permissionImpactText 三态判定');
+  const impactBlock = src.slice(impactStart, impactEnd);
+  assert.match(impactBlock, /privacy\.allowLocation && privacy\.allowWifi/, '缺少两项同时开启分支');
+  assert.match(impactBlock, /可能无法读取位置或 Wi-Fi 名称/, '缺少两项同时开启文案');
+  assert.match(impactBlock, /privacy\.allowLocation/, '缺少仅开启位置的判定分支');
+  assert.match(impactBlock, /可能无法读取手机位置/, '缺少仅开启位置的精准文案');
+  assert.match(impactBlock, /可能无法读取当前 Wi-Fi 名称/, '缺少仅开启 Wi-Fi 的精准文案');
+  assert.match(src, /\$\{missingPermissionLabel\}；开启的共享项\$\{permissionImpactText\}。/, '权限提示条未渲染三态影响文案');
+});
+
+test('新增隐私 UI 代码零硬编码 hex 且复用 usePalette token', () => {
+  for (const [name, path] of [['AiConfigSheet.tsx', AI_CONFIG], ['Assistant.tsx', ASSISTANT]] as const) {
+    const src = read(path);
+    assert.ok(!/#[0-9A-Fa-f]{3,8}\b/.test(src), `${name} 出现硬编码 hex 颜色`);
+    assert.match(src, /usePalette\(\)/, `${name} 未复用 usePalette token`);
+  }
+});
