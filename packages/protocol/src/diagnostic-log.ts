@@ -902,6 +902,137 @@ export function cloudAckLogLine(
   return redactor.text(line);
 }
 
+export interface CloudLockFailureInput {
+  error?: string;
+  echo?: unknown;
+}
+
+const CLOUD_LOCK_RETURNED_RE = /^车辆返回\s*(\d+)(?:\s*[：:]\s*([\s\S]*))?$/;
+const CLOUD_LOCK_HTTP_RE = /\b(?:http|status)\s*(?:code)?\s*[=:]?\s*([1-5]\d{2})\b/i;
+const CLOUD_LOCK_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/;
+const CLOUD_LOCK_ESCAPE_RE = /\\/;
+const CLOUD_LOCK_AUTH_RE = /\b(?:basic|bearer)\b/i;
+const CLOUD_LOCK_SENSITIVE_RE = /(?:\b(?:authorization|auth|authenticate|token|access_?token|refresh_?token|id_?token|password|passwd|pwd|secret|apikey|api_?key|auth_?data|verify_?code|ticket|cookie|signature|sign|session_?key|private_?key)\b|[\"']?(?:token|access_?token|refresh_?token|password|secret|authorization|cookie|ticket|signature|apikey|api_?key)[\"']?\s*[:=])/i;
+const CLOUD_LOCK_COORD_RE = /-?\d{1,3}\.\d{2,}(?:\s*[,，/]\s*|\s+)-?\d{1,3}\.\d{2,}|\b(?:lat(?:itude)?|lon(?:gitude)?|lng)\b\s*[:=]\s*-?\d+(?:\.\d+)?/i;
+const CLOUD_LOCK_SAFE_PHRASES = new Set([
+  '超时', '请求超时', '操作超时', '限流', '请求限流', '操作限流', '请求过于频繁',
+  '操作频繁', '频繁操作', '车门未关', '车门未锁', '车窗未关', '尾门未关',
+  '后备箱未关', '车辆已启动', '车辆行驶中', '车辆未驻车', '请先锁车',
+  '前置条件不满足', '无权限', '权限不足', '未授权', '操作失败', '请求失败',
+  '参数错误', '参数无效', '功能不可用', '不支持的操作', '车辆离线', '设备离线',
+  '网络异常', '连接失败', '蓝牙未连接', '信号弱', '距离过远', '系统繁忙',
+  '请稍后重试', '操作已取消', '状态未就绪', '未就绪', '服务异常', '服务不可用',
+  '车辆不在线', '车辆无响应', '车辆未响应', '车辆已锁定', '车辆未锁定',
+  '车辆已上锁', '车辆已解锁', '验证失败', '认证失败', '钥匙未就绪', '资源不足',
+  '请求被拒绝', '拒绝访问', '已过期', '当前状态不支持', '当前状态不允许',
+  '不允许的操作', '车辆不支持', '暂不支持', '操作受限', '此操作受限',
+  '验证码错误', '验证码已过期', '登录已过期', '任务超时', '操作超时请重试',
+  '请求已取消',
+]);
+const CLOUD_LOCK_SAFE_REASONS = new Set([
+  'timeout', 'rate_limited', 'rate limited', 'door_open', 'vehicle_moving',
+  'not_allowed', 'not_ready', 'offline', 'busy', 'forbidden', 'unauthorized',
+  'permission_denied', 'precondition_failed', 'invalid_param',
+  'invalid_parameter', 'operation_failed', 'request_failed',
+  'service_unavailable', 'too_many_requests', 'already_locked', 'not_supported',
+]);
+
+/**
+ * 自动闭锁云端兜底失败行的脱敏摘要。
+ *
+ * 只从 `CommandResult` 里取安全的数字返回码、白名单可信短语/短码或错误分类；
+ * 拒因先拒绝控制字符、转义串、认证方案、凭据键值与裸坐标，未命中白名单统一写
+ * `redacted`。不输出未知原始 `error`、完整 `echo`、令牌、VIN 或任意个人信息。
+ */
+function sanitizeCloudLockReason(
+  redactor: DiagnosticRedactor,
+  raw: unknown,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (CLOUD_LOCK_CONTROL_RE.test(raw)) return 'redacted';
+  if (CLOUD_LOCK_ESCAPE_RE.test(raw)) return 'redacted';
+  if (CLOUD_LOCK_AUTH_RE.test(raw)) return 'redacted';
+  if (CLOUD_LOCK_SENSITIVE_RE.test(raw)) return 'redacted';
+  if (CLOUD_LOCK_COORD_RE.test(raw)) return 'redacted';
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const cleaned = redactor.text(trimmed).replace(/\s+/g, ' ').trim();
+  if (!cleaned || CLOUD_LOCK_CONTROL_RE.test(cleaned)) return 'redacted';
+  if (CLOUD_LOCK_SENSITIVE_RE.test(cleaned) || CLOUD_LOCK_COORD_RE.test(cleaned)) return 'redacted';
+  if (Array.from(cleaned).length > 40) return 'redacted';
+  if (
+    CLOUD_LOCK_SAFE_PHRASES.has(cleaned) ||
+    CLOUD_LOCK_SAFE_REASONS.has(cleaned.toLowerCase())
+  ) {
+    return cleaned;
+  }
+  return 'redacted';
+}
+
+export function cloudLockFailureLogLine(
+  redactor: DiagnosticRedactor,
+  input: CloudLockFailureInput,
+): string {
+  const error = typeof input.error === 'string' ? input.error.trim() : '';
+  const echo =
+    input.echo && typeof input.echo === 'object' && !Array.isArray(input.echo)
+      ? (input.echo as Record<string, unknown>)
+      : null;
+
+  let kind = 'error';
+  let code: number | undefined;
+  let reason: string | undefined;
+  let http: number | undefined;
+
+  if (echo) {
+    const rawCode = echo.code;
+    if (
+      typeof rawCode === 'number' &&
+      Number.isInteger(rawCode) &&
+      rawCode >= 0 &&
+      rawCode <= 999999
+    ) {
+      code = rawCode;
+    }
+  }
+  const echoReason = echo ? downlinkReasonOf(echo) : undefined;
+  const m = CLOUD_LOCK_RETURNED_RE.exec(error);
+  if (m) {
+    kind = 'rejected';
+    if (code === undefined) {
+      const parsed = Number(m[1]);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 999999) code = parsed;
+    }
+    if (echoReason !== undefined) reason = sanitizeCloudLockReason(redactor, echoReason);
+    if (reason === undefined && m[2]) {
+      reason = sanitizeCloudLockReason(redactor, m[2]);
+    }
+  } else if (code !== undefined) {
+    kind = 'rejected';
+    if (echoReason !== undefined) reason = sanitizeCloudLockReason(redactor, echoReason);
+  } else if (/未回执|超时|timeout/i.test(error)) {
+    kind = 'timeout';
+  } else if (/连接未就绪|未连接|offline/i.test(error)) {
+    kind = 'offline';
+  } else if (/车辆已切换|switched/i.test(error)) {
+    kind = 'switched';
+  } else if (/mqtt|publish|网络|socket|http/i.test(error)) {
+    kind = 'transport';
+  }
+
+  const httpMatch = CLOUD_LOCK_HTTP_RE.exec(error);
+  if (httpMatch) {
+    const parsed = Number(httpMatch[1]);
+    if (Number.isInteger(parsed) && parsed >= 100 && parsed <= 599) http = parsed;
+  }
+
+  const parts = ['cloudlockfail', `kind=${kind}`];
+  if (code !== undefined) parts.push(`code=${code}`);
+  if (http !== undefined) parts.push(`http=${http}`);
+  if (reason !== undefined) parts.push(`reason=${reason}`);
+  return redactor.text(parts.join(' '));
+}
+
 export interface CloudRejectLogInput {
   capability: string;
   commandId: string;

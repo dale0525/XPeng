@@ -85,6 +85,7 @@ import {
 } from './src/core/health-snapshot-store';
 import { DEBUG_TYPE_CODES, bleTier, bleTrunkSupported, straightSummonSupported, proximityAutoUnlockSupported, experimentalRangingVisible, experimentalV3Visible, toKeyTypeCode, isLegacyMonaUnsupported } from '@xpeng/protocol/src/vehicle-capability';
 import {
+  cloudLockFailureLogLine,
   switchVehicleLogLine,
   vehicleListLogLine,
   type SwitchSource,
@@ -683,6 +684,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         }
       }
       const r = await carLink.send(def);
+      if (!r.ok) diagLog(cloudLockFailureLogLine(redactor, r));
       return r.ok;
     });
     // 车辆状态续期：车速/驾驶位/车锁只在变化时推送，车停稳后就不再推。

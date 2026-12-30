@@ -123,6 +123,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         /** gatt 明细行所需快照：服务/特征 UUID 列表、实际协商 MTU、CCCD 期望类型。 */
         var servicesSummary: String = "-"
         var negotiatedMtu: Int = -1
+        val mtuNegotiator = BleMtuNegotiator()
+        var mtuTimeout: Runnable? = null
         var cccdKind: String = "-"
         /**
          * 133 之后的延迟重连。必须可取消：close() 之后它若照旧执行，会建出一条
@@ -154,6 +156,136 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             deadline = Runnable { close("BLE operation timeout") }.also { handler.postDelayed(it, timeoutMs) }
         }
 
+        fun clearMtuTimeout() {
+            mtuTimeout?.let { handler.removeCallbacks(it) }
+            mtuTimeout = null
+        }
+
+        /** 关闭/断连/重试：清掉 MTU 缓存、代次与该代次的有界兜底定时器。 */
+        fun resetMtuState() {
+            clearMtuTimeout()
+            mtuNegotiator.invalidate()
+            negotiatedMtu = -1
+        }
+
+        /** 每次新建 connectGatt 前调用，开启新的 MTU 协商代次。 */
+        fun beginMtuAttempt() {
+            clearMtuTimeout()
+            negotiatedMtu = -1
+            mtuNegotiator.beginAttempt()
+        }
+
+        /** CCCD 写入只由已就绪的服务发现/MTU 推进路径进入，早到 MTU 回调绝不走到这里。 */
+        fun submitCccd(g: BluetoothGatt) {
+            val desc = ccDescriptor; val value = cccdValue
+            if (desc == null || value == null) { close("CCCD state missing"); return }
+            val started = try {
+                if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS else {
+                    desc.setValue(value)
+                    @Suppress("DEPRECATION") g.writeDescriptor(desc)
+                }
+            } catch (e: SecurityException) {
+                XpengLog.log("ble", "cccd write blocked reason=security_exception")
+                close("BLE permission denied")
+                return
+            } catch (e: Exception) {
+                XpengLog.log("ble", "cccd write failed reason=${e.javaClass.simpleName}")
+                close("CCCD write failed")
+                return
+            }
+            if (!started) close("CCCD write failed to start")
+        }
+
+        /** 权限缺失/被撤时安全收尾，绝不让 SecurityException 冒到主线程。 */
+        fun setNotificationSafe(g: BluetoothGatt, rd: BluetoothGattCharacteristic): Boolean {
+            return try {
+                g.setCharacteristicNotification(rd, true)
+            } catch (e: SecurityException) {
+                XpengLog.log("ble", "notification registration blocked reason=security_exception")
+                close("BLE permission denied")
+                false
+            } catch (e: Exception) {
+                XpengLog.log("ble", "notification registration failed reason=${e.javaClass.simpleName}")
+                close("Notification registration failed")
+                false
+            }
+        }
+
+        /**
+         * 服务发现且 CCCD 状态就绪后的唯一 MTU 推进入口（V2/V3 共用）。
+         *
+         * 早到且已达标的 MTU 直接复用跳过 requestMtu；否则正常请求目标 MTU，并挂
+         * 有界短兜底定时器。requestMtu 直接返回 false / 抛异常时：有缓存有效 MTU
+         * 就复用缓存继续写 CCCD，无缓存才按原失败链路关闭。
+         */
+        fun beginMtuNegotiation(g: BluetoothGatt) {
+            val decision = mtuNegotiator.onServicesReady()
+            when (decision.kind) {
+                BleMtuNegotiator.Kind.SKIP_REQUEST -> {
+                    negotiatedMtu = decision.mtu
+                    XpengLog.log("ble", "mtu reuse cached mtu=${decision.mtu} target=${mtuNegotiator.targetMtu} action=skip-request")
+                    submitCccd(g)
+                }
+                BleMtuNegotiator.Kind.REQUEST -> {
+                    val target = decision.mtu
+                    val outcome = BleMtuRequestFlow.run(mtuNegotiator) { g.requestMtu(target) }
+                    when (outcome.kind) {
+                        BleMtuNegotiator.Kind.REQUEST_STARTED -> {
+                            // 只有缓存达到协议最低门槛才启用 1s 短兜底；无缓存保持原超时语义。
+                            if (outcome.shortFallback) armMtuTimeout(g)
+                        }
+                        BleMtuNegotiator.Kind.FALLBACK -> {
+                            clearMtuTimeout()
+                            negotiatedMtu = outcome.mtu
+                            XpengLog.log("ble", "mtu request failed reason=${outcome.failureLabel} fallback=cached mtu=${outcome.mtu} target=${mtuNegotiator.targetMtu} action=advance-cccd")
+                            submitCccd(g)
+                        }
+                        BleMtuNegotiator.Kind.SECURITY_ABORT -> {
+                            clearMtuTimeout()
+                            XpengLog.log("ble", "mtu request failed reason=security_exception fallback=none action=close")
+                            close(outcome.closeReason ?: "BLE permission denied")
+                        }
+                        BleMtuNegotiator.Kind.FAILED -> {
+                            clearMtuTimeout()
+                            XpengLog.log("ble", "mtu request failed reason=${outcome.failureLabel} fallback=none detail=${outcome.closeReason}")
+                            close(outcome.closeReason ?: "MTU request failed")
+                        }
+                        else -> XpengLog.log("ble", "mtu request ignored kind=${outcome.kind}")
+                    }
+                }
+                else -> XpengLog.log("ble", "mtu ignore services-ready kind=${decision.kind}")
+            }
+        }
+
+        /** 有界短兜底：只等这一代 requestMtu 的第二次回调，到点无回调时复用缓存 MTU 或失败。 */
+        fun armMtuTimeout(g: BluetoothGatt) {
+            clearMtuTimeout()
+            val epoch = mtuNegotiator.epoch
+            val task = Runnable {
+                mtuTimeout = null
+                if (g !== gatt || connecting == null) return@Runnable
+                if (epoch != mtuNegotiator.epoch) {
+                    XpengLog.log("ble", "mtu timeout stale ignored")
+                    return@Runnable
+                }
+                val decision = mtuNegotiator.onTimeout(epoch)
+                when (decision.kind) {
+                    BleMtuNegotiator.Kind.FALLBACK -> {
+                        negotiatedMtu = decision.mtu
+                        XpengLog.log("ble", "mtu request timeout fallback=cached mtu=${decision.mtu} target=${mtuNegotiator.targetMtu} action=advance-cccd")
+                        submitCccd(g)
+                    }
+                    BleMtuNegotiator.Kind.FAILED -> {
+                        XpengLog.log("ble", "mtu request timeout fallback=none")
+                        close(decision.reason)
+                    }
+                    else -> XpengLog.log("ble", "mtu timeout ignored kind=${decision.kind}")
+                }
+            }
+            mtuTimeout = task
+            handler.postDelayed(task, MTU_REQUEST_TIMEOUT_MS)
+        }
+
         /**
          * 读一次连接态 RSSI（探针，用于判定「保持连接时能否据此判距」）。
          *
@@ -181,6 +313,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         fun close(reason: String) {
             XpengLog.log("ble", "close mac=${LogScrubber.macHash(mac)} reason=$reason")
             clearDeadline()
+            resetMtuState()
             retry?.let { handler.removeCallbacks(it) }; retry = null
             val old = gatt
             gatt = null; writer = null; ccDescriptor = null; cccdValue = null
@@ -190,7 +323,15 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             connecting?.reject("E_CONNECTION", reason); connecting = null
             while (writes.isNotEmpty()) writes.removeFirst().promise.reject("E_WRITE", reason)
             writing = false
-            old?.disconnect(); old?.close()
+            if (old != null) {
+                BleSafeRelease.release(
+                    disconnect = { old.disconnect() },
+                    close = { old.close() },
+                    onError = { stage, error ->
+                        XpengLog.log("ble", "close release $stage failed reason=${error.javaClass.simpleName}")
+                    },
+                )
+            }
             links.remove(mac)
             // 只有真的持有过链路才上报：建连第一步就失败时没有对端可断。
             if (old != null) emit("xpeng-ble-disconnect", Arguments.createMap().apply {
@@ -210,12 +351,22 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         fun retryOnEstablishFailure(reason: String): Boolean {
             if (attemptsLeft <= 0) return false
             attemptsLeft -= 1
+            resetMtuState()
             val old = gatt
             gatt = null; writer = null; ccDescriptor = null; cccdValue = null
-            old?.disconnect(); old?.close()
+            if (old != null) {
+                BleSafeRelease.release(
+                    disconnect = { old.disconnect() },
+                    close = { old.close() },
+                    onError = { stage, error ->
+                        XpengLog.log("ble", "retry release $stage failed reason=${error.javaClass.simpleName}")
+                    },
+                )
+            }
             val runnable = Runnable {
                 retry = null
                 try {
+                    beginMtuAttempt()
                     gatt = adapter!!.getRemoteDevice(mac).connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
                 } catch (e: Exception) {
                     close(e.message ?: "Connect retry failed")
@@ -272,7 +423,17 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     if (status == 133 && retryOnEstablishFailure("GATT disconnected: $status")) return@post
                     close("GATT disconnected: $status")
                 }
-                else if (state == BluetoothProfile.STATE_CONNECTED && !g.discoverServices()) close("Service discovery failed to start")
+                else if (state == BluetoothProfile.STATE_CONNECTED) {
+                    try {
+                        if (!g.discoverServices()) close("Service discovery failed to start")
+                    } catch (e: SecurityException) {
+                        XpengLog.log("ble", "service discovery blocked reason=security_exception")
+                        close("BLE permission denied")
+                    } catch (e: Exception) {
+                        XpengLog.log("ble", "service discovery failed reason=${e.javaClass.simpleName}")
+                        close("Service discovery failed to start")
+                    }
+                }
             } }
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { handler.post {
                 if (g !== gatt) return@post
@@ -293,7 +454,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     close("GATT profile not found (service=$serviceId write=$writeId read=$readId handles=${pendingWriteHandle}/${pendingReadHandle})")
                     return@post
                 }
-                if (!g.setCharacteristicNotification(rd, true)) { close("Notification registration failed"); return@post }
+                if (!setNotificationSafe(g, rd)) {
+                    if (gatt === g) close("Notification registration failed")
+                    return@post
+                }
                 // gatt 明细行快照：服务/特征 UUID 列表 + CCCD 期望类型（成功与否在 onDescriptorWrite 定）。
                 servicesSummary = describeGatt(g)
                 cccdKind = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) "indicate" else "notify"
@@ -303,20 +467,49 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 ccDescriptor = desc
                 cccdValue = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0)
                     BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                if (!g.requestMtu(160)) close("MTU request failed to start")
+                beginMtuNegotiation(g)
             } }
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { handler.post {
-                if (g !== gatt || connecting == null) return@post
-                if (status != BluetoothGatt.GATT_SUCCESS) { close("MTU negotiation failed: $status"); return@post }
-                // 取实际协商后的 MTU（不是请求值 160）：真正能承载多少字节以回调为准。
-                negotiatedMtu = mtu
-                val desc = ccDescriptor; val value = cccdValue
-                if (desc == null || value == null) { close("CCCD state missing"); return@post }
-                val started = if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS else {
-                    desc.setValue(value)
-                    @Suppress("DEPRECATION") g.writeDescriptor(desc)
+                if (g !== gatt) return@post
+                if (connecting == null) {
+                    XpengLog.log("ble", "mtu duplicate ignored mtu=$mtu status=$status phase=settled")
+                    return@post
                 }
-                if (!started) close("CCCD write failed to start")
+                val decision = mtuNegotiator.onMtuChanged(status, mtu)
+                when (decision.kind) {
+                    BleMtuNegotiator.Kind.CACHED_EARLY -> {
+                        // 服务发现前的早到有效 MTU：只缓存，绝不因 CCCD 未就绪关闭。
+                        negotiatedMtu = decision.mtu
+                        XpengLog.log("ble", "mtu early cached mtu=${decision.mtu} target=${mtuNegotiator.targetMtu} min=${mtuNegotiator.minUsableMtu}")
+                    }
+                    BleMtuNegotiator.Kind.IGNORED_EARLY -> {
+                        XpengLog.log("ble", "mtu early ignored status=$status mtu=$mtu reason=invalid-or-failed")
+                    }
+                    BleMtuNegotiator.Kind.CALLBACK -> {
+                        clearMtuTimeout()
+                        // 取实际协商后的 MTU（不是请求值 160）：真正能承载多少字节以回调为准。
+                        negotiatedMtu = decision.mtu
+                        XpengLog.log("ble", "mtu request callback mtu=${decision.mtu}")
+                        submitCccd(g)
+                    }
+                    BleMtuNegotiator.Kind.FALLBACK -> {
+                        clearMtuTimeout()
+                        negotiatedMtu = decision.mtu
+                        XpengLog.log("ble", "mtu request failed reason=${decision.reason} fallback=cached mtu=${decision.mtu} action=advance-cccd")
+                        submitCccd(g)
+                    }
+                    BleMtuNegotiator.Kind.FAILED -> {
+                        clearMtuTimeout()
+                        XpengLog.log("ble", "mtu request failed reason=${decision.reason} fallback=none")
+                        close(decision.reason)
+                    }
+                    BleMtuNegotiator.Kind.IGNORE_DUPLICATE, BleMtuNegotiator.Kind.IGNORE_STALE -> {
+                        XpengLog.log("ble", "mtu duplicate ignored mtu=$mtu status=$status phase=${mtuNegotiator.phase.name.lowercase()}")
+                    }
+                    else -> {
+                        XpengLog.log("ble", "mtu ignored mtu=$mtu status=$status kind=${decision.kind}")
+                    }
+                }
             } }
             override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { handler.post {
                 if (g !== gatt || connecting == null) return@post
@@ -390,12 +583,15 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             readId = rd.uuid
             writeId = wr.uuid
             writer = wr
-            if (!g.setCharacteristicNotification(rd, true)) { close("Notification registration failed"); return }
+            if (!setNotificationSafe(g, rd)) {
+                if (gatt === g) close("Notification registration failed")
+                return
+            }
             cccdKind = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) "indicate" else "notify"
             ccDescriptor = desc
             cccdValue = if (rd.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0)
                 BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            if (!g.requestMtu(160)) close("MTU request failed to start")
+            beginMtuNegotiation(g)
         }
 
         /** 把当前 GATT 拓扑与协商参数打包回 JS（`matched` 标明是否命中预设 profile）。 */
@@ -770,6 +966,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         if (!BluetoothAdapter.checkBluetoothAddress(mac)) { p.reject("E_ADDRESS", "Invalid BLE address"); return@post }
         val link = openLink(mac, p) ?: return@post
         link.connecting = p; link.armDeadline(timeoutMs); link.attemptsLeft = 3
+        link.beginMtuAttempt()
         try { link.gatt = adapter!!.getRemoteDevice(link.mac).connectGatt(ctx, autoConnect, link.callback, BluetoothDevice.TRANSPORT_LE) }
         catch (e: Exception) { link.close(e.message ?: "Connect failed") }
         if (link.gatt == null) link.close("Connection could not start")
@@ -807,12 +1004,15 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         val link = openLink(mac, p) ?: return@post
         // 充电桩显式 profile：标记为非车辆数字钥匙链路，`incoming` 不再按车辆记录解析。
         link.vehicleDigitalKey = false
+        // 非车辆 profile 不套用 V2 车辆的 153 门槛，保留原 23 下限。
+        link.mtuNegotiator.configureMinUsableMtu(BleMtuNegotiator.MIN_VALID_MTU)
         link.serviceId = service ?: vehicleServiceId
         link.writeId = write ?: vehicleWriteId
         link.readId = read ?: vehicleReadId
         link.pendingWriteHandle = writeHandle?.toInt()
         link.pendingReadHandle = readHandle?.toInt()
         link.connecting = p; link.armDeadline(timeoutMs.toLong()); link.attemptsLeft = 3
+        link.beginMtuAttempt()
         try { link.gatt = adapter!!.getRemoteDevice(link.mac).connectGatt(ctx, autoConnect, link.callback, BluetoothDevice.TRANSPORT_LE) }
         catch (e: Exception) { link.close(e.message ?: "Connect failed") }
         if (link.gatt == null) link.close("Connection could not start")
@@ -844,12 +1044,15 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         val link = openLink(mac, p) ?: return@post
         link.vehicleDigitalKey = false
         link.v3Discover = true
+        // V3 保留逐帧 MTU 校验，不套用 V2 的 153 静态门槛。
+        link.mtuNegotiator.configureMinUsableMtu(BleMtuNegotiator.MIN_VALID_MTU)
         link.serviceId = service ?: vehicleServiceId
         link.writeId = write ?: vehicleWriteId
         link.readId = read ?: vehicleReadId
         link.pendingWriteHandle = writeHandle?.toInt()
         link.pendingReadHandle = readHandle?.toInt()
         link.connecting = p; link.armDeadline(ms); link.attemptsLeft = 3
+        link.beginMtuAttempt()
         try { link.gatt = adapter!!.getRemoteDevice(link.mac).connectGatt(ctx, false, link.callback, BluetoothDevice.TRANSPORT_LE) }
         catch (e: Exception) { link.close(e.message ?: "Connect failed") }
         if (link.gatt == null) link.close("Connection could not start")
@@ -1663,6 +1866,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
          * 节奏不同就没法逐点对照。探针只在用户手动开启时运行，不影响日常耗电。
          */
         const val PROBE_INTERVAL_MS = 1500L
+
+        /** 等待第二次 onMtuChanged 的有界短兜底；到点有缓存则复用推进，无缓存则失败。 */
+        const val MTU_REQUEST_TIMEOUT_MS = 1000L
 
         /**
          * 判距扫描的重启周期。见 scheduleProximityRefresh 的说明：本机蓝牙栈会把长跑
