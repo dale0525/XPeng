@@ -121,6 +121,8 @@ import { AssistantScreen } from './src/ui/screens/Assistant';
 import { useKeyboardInset } from './src/ui/use-keyboard-inset';
 import { AiConfigSheet } from './src/ui/AiConfigSheet';
 import { createAiController, testAiConnection } from './src/core/ai';
+import { statusLocationAvailableLight } from './src/core/ai';
+import { weatherClient } from './src/core/ai/weather-client';
 import { aiConfigStore } from './src/core/ai-config-store';
 import type { AiConfigSummary, AiControllerState } from '@xpeng/protocol/src/ai-contracts';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
@@ -192,7 +194,52 @@ const aiRuntimeContext: {
   status: VehicleStatus | null;
   uid: number | null;
   isOwner: boolean;
-} = { vehicle: null, status: null, uid: null, isOwner: false };
+  vehicles: Vehicle[];
+  remoteStartRemainingSec: number | null;
+  appVersion: string;
+} = {
+  vehicle: null,
+  status: null,
+  uid: null,
+  isOwner: false,
+  vehicles: [],
+  remoteStartRemainingSec: null,
+  appVersion: '',
+};
+
+/** 从最新遥测提取车辆位置（GCJ-02，仅有限合法坐标；coordValid=0 视为不可信）。 */
+function vehicleLocationFromAiStatus(
+  status: VehicleStatus | null,
+): { lat: number; lon: number; headingDeg: number | null } | null {
+  const drive = status?.interval?.drive;
+  if (!drive) return null;
+  if (typeof drive.coordValid === 'number' && drive.coordValid === 0) return null;
+  const lat = drive.latitude;
+  const lon = drive.longitude;
+  if (
+    typeof lat !== 'number' ||
+    typeof lon !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return null;
+  }
+  const angle = drive.angle;
+  return {
+    lat,
+    lon,
+    headingDeg: typeof angle === 'number' && Number.isFinite(angle) ? angle : null,
+  };
+}
+
+/** 判权前仅轻量存在性判断（共用引擎逻辑），不触碰 lat/lon getter；精确坐标只在授权后读取校验。 */
+function vehicleHasAiLocation(status: VehicleStatus | null): boolean {
+  return statusLocationAvailableLight(status);
+}
 
 /** 未配置空摘要（清除配置/无原生模块降级时用于同步复位 UI 摘要）。 */
 const EMPTY_AI_CONFIG_SUMMARY: AiConfigSummary = {
@@ -226,10 +273,64 @@ const aiController = createAiController({
       status: aiRuntimeContext.status,
       ...(aiRuntimeContext.uid !== null ? { uid: aiRuntimeContext.uid } : {}),
       isOwner: aiRuntimeContext.isOwner,
+      locationAvailable: vehicleHasAiLocation(aiRuntimeContext.status),
     };
   },
   getVehicleStatus: () => aiRuntimeContext.status,
   subscribeVehicleStatus: (listener) => carLink.subscribeStatus(listener),
+  // 二期只读感知接线：隐私开关实时读取 + 车/设备/天气运行态注入。
+  getPrivacySettings: () => aiConfigStore.getPrivacySettings(),
+  weatherClient,
+  appVersion: () => aiRuntimeContext.appVersion,
+  getForeground: () => bleLink.foreground,
+  getLastStatusAt: () => carLink.lastStatusAt,
+  getReconnectAttempt: () => carLink.reconnectAttempt,
+  getLastRssi: () => bleLink.lastRssi,
+  getLastSuppressionReason: () => bleLink.lastSuppressionReason,
+  getRemoteStartRemainingSec: () => aiRuntimeContext.remoteStartRemainingSec,
+  getVehicleLocation: () => vehicleLocationFromAiStatus(aiRuntimeContext.status),
+  getVehicles: () => {
+    const list = Array.isArray(aiRuntimeContext.vehicles) ? aiRuntimeContext.vehicles : [];
+    const summaries: Array<{
+      modelName: string;
+      typeCode: string;
+      vinTail: string;
+      current: boolean;
+    }> = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const vin = typeof item.vin === 'string' ? item.vin.trim() : '';
+      if (vin.length < 4) continue;
+      summaries.push({
+        modelName: typeof item.vehicleTypeName === 'string' ? item.vehicleTypeName : '',
+        typeCode: typeof item.vehicleTypeCode === 'string' ? item.vehicleTypeCode : '',
+        vinTail: vin.slice(-4),
+        current: vin === aiRuntimeContext.vehicle?.vin,
+      });
+    }
+    return summaries;
+  },
+  getMqttInfo: () => ({
+    linkState: carLink.linkState,
+    latencyMs: carLink.latencyMs,
+    reconnectAttempt: carLink.reconnectAttempt,
+  }),
+  getBleInfo: () => ({
+    connected: bleLink.uiState.connected,
+    lastRssi: bleLink.lastRssi,
+    proximityAutoUnlockEnabled: bleLink.proximityEnabled,
+    lastSuppressionReason: bleLink.lastSuppressionReason,
+  }),
+  getBattery: () => bleLink.deviceBattery(),
+  getNetworkTransport: () => bleLink.networkTransport(),
+  getBluetoothEnabled: () => bleLink.bluetoothEnabled(),
+  getIgnoringBatteryOptimizations: () => bleLink.isIgnoringBatteryOptimizations(),
+  reverseGeocode: (lat, lon, timeoutMs) => bleLink.reverseGeocode(lat, lon, timeoutMs),
+  currentLocation: (maxAgeMs, timeoutMs) => bleLink.currentLocation(maxAgeMs, timeoutMs),
+  locationPermission: () => bleLink.locationPermission(),
+  currentSsid: () => bleLink.currentWifiSsid(),
+  getSuppression: () => bleLink.suppression,
+  getFrequentPlaces: () => bleLink.suppression.places,
 });
 
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
@@ -580,6 +681,16 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     aiRuntimeContext.uid = session.session.uid;
     aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
   }, [vehicle, status, session, profile]);
+  // 二期只读感知运行态：脱敏多车清单、远程启动剩余倒计时、App 版本同步到模块级 holder。
+  useEffect(() => {
+    aiRuntimeContext.vehicles = vehicles;
+  }, [vehicles]);
+  useEffect(() => {
+    aiRuntimeContext.remoteStartRemainingSec = remoteStart.active ? remoteStart.remainingSec : null;
+  }, [remoteStart.active, remoteStart.remainingSec]);
+  useEffect(() => {
+    aiRuntimeContext.appVersion = updater.version?.versionName ?? '';
+  }, [updater.version?.versionName]);
   const refreshAiSeqRef = useRef(0);
   const refreshAiConfig = useCallback(async (): Promise<void> => {
     // 仅在原生模块可用时覆写摘要：无原生模块降级路径下，切 Tab 会读回 UNSET 覆盖刚保存的摘要。
@@ -1180,6 +1291,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.status = null;
       aiRuntimeContext.uid = null;
       aiRuntimeContext.isOwner = false;
+      aiRuntimeContext.vehicles = [];
+      aiRuntimeContext.remoteStartRemainingSec = null;
       // 登出/登录失效：完整隔离 AI 会话（清空对话、挂起确认与步骤，等同 clear('logout') 语义）。
       aiController.reset();
       // 登出/失效同时关闭 AI 配置弹窗，避免重登/换号后弹窗仍浮在屏幕之上。

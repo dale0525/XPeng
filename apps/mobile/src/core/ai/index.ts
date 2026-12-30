@@ -9,12 +9,18 @@
  *   不实例化 `NativeEventEmitter`，也不缓存明文 API Key；
  * - 原生 `AiStream` 桥仅在 `openai-client` 真正发请求时惰性探测，Node 下自动回退 fetch/注入传输。
  */
-import type {
-  AiConfigSummary,
-  AiController,
-  AiProviderConfig,
-  AiTestResult,
+import {
+  DEFAULT_AI_PRIVACY_SETTINGS,
+  normalizeAiPrivacySettings,
+  type AiConfigSummary,
+  type AiController,
+  type AiPrivacySettings,
+  type AiProviderConfig,
+  type AiTestResult,
+  type AppAndDeviceVehicleSummary,
 } from '../../../../../packages/protocol/src/ai-contracts.ts';
+import type { ContextToolDeps } from './context-tools.ts';
+import { weatherClient as defaultWeatherClient } from './weather-client.ts';
 import type { VehicleStatus } from '../../../../../packages/protocol/src/vehicles.ts';
 import { AiSessionStore } from './ai-session-store.ts';
 import {
@@ -45,7 +51,7 @@ export type { AiController, AiControllerState, AiConfigSummary } from '../../../
  * - `getConfigSummary` 为 #35 既有必填入口（UI 读配置摘要）；
  * - 其余为 #36 新增可注入依赖，全部可选，缺省走惰性原生默认接线或安全降级。
  */
-export interface CreateAiControllerDeps {
+export interface CreateAiControllerDeps extends ContextToolDeps {
   /** 读取当前 BYOK 配置摘要（不含明文 Key）。 */
   getConfigSummary(): Promise<AiConfigSummary>;
 
@@ -128,6 +134,18 @@ export interface CreateAiControllerDeps {
   };
   /** 可选诊断日志出口；引擎默认不输出任何对话文本或密钥。 */
   diagLog?: (line: string) => void;
+  /** 可选显式只读感知依赖覆盖（等价于直接写在顶层字段）。 */
+  contextTools?: Partial<ContextToolDeps>;
+  /** 车况最近一次接收时间（ms）；用于快照 statusReceivedAt。 */
+  getLastStatusAt?: () => number | null;
+  /** 当前 MQTT 连续重连尝试次数。 */
+  getReconnectAttempt?: () => number;
+  /** 最近一次 BLE RSSI 读数。 */
+  getLastRssi?: () => number | null;
+  /** 最近一次自动解闭锁抑制原因。 */
+  getLastSuppressionReason?: () => string | null;
+  /** 远程启动本地剩余倒计时（秒）。 */
+  getRemoteStartRemainingSec?: () => number | null;
   maxToolSteps?: number;
   confirmationTtlMs?: number;
   pendingWindowMs?: number;
@@ -152,6 +170,7 @@ function emptySummary(): AiConfigSummary {
 interface LazyConfigStore {
   getConfigSummary(): Promise<AiConfigSummary>;
   getApiKey(): Promise<string | null>;
+  getPrivacySettings?(): Promise<AiPrivacySettings>;
 }
 
 function lazyConfigStore(): LazyConfigStore | null {
@@ -164,20 +183,50 @@ function lazyConfigStore(): LazyConfigStore | null {
   }
 }
 
-function lazyCarLink(): CreateAiControllerDeps['carLink'] | null {
+type LazyCarBridge = NonNullable<CreateAiControllerDeps['carLink']> & LazyCarRuntime;
+type LazyBleBridge = NonNullable<CreateAiControllerDeps['bleLink']> & LazyBleRuntime;
+
+interface LazyCarRuntime {
+  linkState?: string;
+  latencyMs?: number | null;
+  reconnectAttempt?: number;
+  lastStatusAt?: number | null;
+}
+
+interface LazyBleRuntime {
+  deviceBattery?: () => Promise<{ level?: number | null; isCharging?: boolean | null } | null>;
+  networkTransport?: () => Promise<string>;
+  isIgnoringBatteryOptimizations?: () => Promise<boolean | null>;
+  reverseGeocode?: (lat: number, lon: number, timeoutMs?: number) => Promise<string | null>;
+  currentWifiSsid?: () => Promise<string>;
+  currentLocation?: (
+    maxAgeMs?: number,
+    timeoutMs?: number,
+  ) => Promise<{ lat: number; lon: number } | null>;
+  locationPermission?: () => Promise<{ granted: boolean; locationEnabled: boolean; precise?: boolean }>;
+  bluetoothEnabled?: () => Promise<boolean | null>;
+  lastRssi?: number | null;
+  lastSuppressionReason?: string | null;
+  proximityEnabled?: boolean;
+  uiState?: { connected?: boolean };
+  suppression?: { wifiSsids: string[]; places: unknown[] };
+}
+
+/** 统一惰性桥：car/ble 各只 require 一次，运行时字段与车控方法共用同一对象。 */
+function lazyCarBridge(): LazyCarBridge | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('../car') as { carLink?: CreateAiControllerDeps['carLink'] };
+    const mod = require('../car') as { carLink?: LazyCarBridge };
     return mod?.carLink ?? null;
   } catch {
     return null;
   }
 }
 
-function lazyBleLink(): CreateAiControllerDeps['bleLink'] | null {
+function lazyBleBridge(): LazyBleBridge | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('../ble') as { bleLink?: CreateAiControllerDeps['bleLink'] };
+    const mod = require('../ble') as { bleLink?: LazyBleBridge };
     return mod?.bleLink ?? null;
   } catch {
     return null;
@@ -424,12 +473,184 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
     }
   };
 
+  // 每次读取实时隐私开关：显式顶层 getter > 显式嵌套 contextTools getter > 配置 store（失败全关）。
+  const nestedPrivacyGetter = deps.contextTools?.getPrivacySettings;
+  const getPrivacySettings = async (): Promise<AiPrivacySettings> => {
+    try {
+      if (deps.getPrivacySettings) {
+        return normalizeAiPrivacySettings(await deps.getPrivacySettings());
+      }
+      if (nestedPrivacyGetter) {
+        return normalizeAiPrivacySettings(await nestedPrivacyGetter());
+      }
+      const store = lazyConfigStore();
+      if (store?.getPrivacySettings) {
+        return normalizeAiPrivacySettings(await store.getPrivacySettings());
+      }
+      return { ...DEFAULT_AI_PRIVACY_SETTINGS };
+    } catch {
+      return { ...DEFAULT_AI_PRIVACY_SETTINGS };
+    }
+  };
+
+  // 只读感知工具运行依赖：显式顶层字段优先，其次 nested contextTools，最后惰性原生默认。
+  const nestedContextTools = deps.contextTools ?? {};
+  const contextTools = { ...nestedContextTools } as ContextToolDeps;
+  for (const [key, value] of Object.entries(deps)) {
+    if (key === 'contextTools' || value === undefined) continue;
+    (contextTools as unknown as Record<string, unknown>)[key] = value;
+  }
+  // 不覆盖显式传入的嵌套隐私 getter；仅当顶层显式 getter 存在或两者都缺省时才接线。
+  if (deps.getPrivacySettings || !nestedPrivacyGetter) {
+    contextTools.getPrivacySettings = () => getPrivacySettings();
+  }
+  if (!contextTools.weatherClient) contextTools.weatherClient = defaultWeatherClient;
+  if (!contextTools.getMqttInfo) {
+    contextTools.getMqttInfo = () => {
+      const car = lazyCarBridge();
+      return {
+        linkState: typeof car?.linkState === 'string' ? car.linkState : 'idle',
+        latencyMs:
+          typeof car?.latencyMs === 'number' && Number.isFinite(car.latencyMs) ? car.latencyMs : null,
+        reconnectAttempt:
+          typeof deps.getReconnectAttempt === 'function'
+            ? deps.getReconnectAttempt()
+            : typeof car?.reconnectAttempt === 'number' && Number.isFinite(car.reconnectAttempt)
+              ? car.reconnectAttempt
+              : 0,
+      };
+    };
+  }
+  if (!contextTools.getBleInfo) {
+    contextTools.getBleInfo = () => {
+      const ble = lazyBleBridge();
+      return {
+        connected: ble?.uiState?.connected === true,
+        lastRssi:
+          typeof deps.getLastRssi === 'function'
+            ? deps.getLastRssi()
+            : typeof ble?.lastRssi === 'number' && Number.isFinite(ble.lastRssi)
+              ? ble.lastRssi
+              : null,
+        proximityAutoUnlockEnabled: ble?.proximityEnabled === true,
+        lastSuppressionReason:
+          typeof deps.getLastSuppressionReason === 'function'
+            ? deps.getLastSuppressionReason()
+            : typeof ble?.lastSuppressionReason === 'string' && ble.lastSuppressionReason
+              ? ble.lastSuppressionReason
+              : null,
+      };
+    };
+  }
+  if (!contextTools.getBattery) {
+    contextTools.getBattery = async () => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.deviceBattery ? await ble.deviceBattery() : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.getNetworkTransport) {
+    contextTools.getNetworkTransport = async () => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.networkTransport ? await ble.networkTransport() : 'none';
+      } catch {
+        return 'none';
+      }
+    };
+  }
+  if (!contextTools.getIgnoringBatteryOptimizations) {
+    contextTools.getIgnoringBatteryOptimizations = async () => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.isIgnoringBatteryOptimizations
+          ? await ble.isIgnoringBatteryOptimizations()
+          : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.reverseGeocode) {
+    contextTools.reverseGeocode = async (lat, lon, timeoutMs) => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.reverseGeocode ? await ble.reverseGeocode(lat, lon, timeoutMs) : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.currentLocation) {
+    contextTools.currentLocation = async (maxAgeMs, timeoutMs) => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.currentLocation ? await ble.currentLocation(maxAgeMs, timeoutMs) : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.locationPermission) {
+    contextTools.locationPermission = async () => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.locationPermission ? await ble.locationPermission() : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.currentSsid) {
+    contextTools.currentSsid = async () => {
+      const ble = lazyBleBridge();
+      try {
+        return ble?.currentWifiSsid ? await ble.currentWifiSsid() : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+  if (!contextTools.getSuppression) {
+    contextTools.getSuppression = () => {
+      const ble = lazyBleBridge();
+      const rules = ble?.suppression;
+      return rules && Array.isArray(rules.wifiSsids)
+        ? { wifiSsids: rules.wifiSsids }
+        : null;
+    };
+  }
+  if (!contextTools.getFrequentPlaces) {
+    contextTools.getFrequentPlaces = () => {
+      const ble = lazyBleBridge();
+      const places = ble?.suppression?.places;
+      return Array.isArray(places) ? (places as never) : [];
+    };
+  }
+  if (!contextTools.vehicles && !contextTools.getVehicles) {
+    contextTools.getVehicles = (): AppAndDeviceVehicleSummary[] => [];
+  }
+  if (!contextTools.getBluetoothEnabled && deps.bluetoothEnabled === undefined) {
+    const ble = lazyBleBridge();
+    contextTools.getBluetoothEnabled = async () => {
+      try {
+        return ble?.bluetoothEnabled ? await ble.bluetoothEnabled() : null;
+      } catch {
+        return null;
+      }
+    };
+  }
+
+
   const sendCommand: VehicleCommandAdapter | undefined =
     deps.sendCommand ??
     (deps.carLink
       ? async (def, timeoutMs, auth) => deps.carLink!.send(def, timeoutMs, auth)
       : async (def, timeoutMs, auth) => {
-          const carLink = lazyCarLink();
+          const carLink = lazyCarBridge();
           if (!carLink) return { ok: false, msgId: '', error: '车控通道未就绪' };
           return carLink.send(def, timeoutMs, auth);
         });
@@ -466,7 +687,7 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
             args: Record<string, unknown>,
             shouldAbort?: () => boolean,
           ) => {
-            const bleLink = lazyBleLink();
+            const bleLink = lazyBleBridge();
             if (!bleLink?.executePreparedV2) throw new Error('蓝牙车控通道未就绪');
             const res = await bleLink.executePreparedV2(
               vin,
@@ -517,6 +738,28 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
       } catch {
         // 保持上下文自带 status。
       }
+    }
+    try {
+      const lastStatusAt =
+        typeof deps.getLastStatusAt === 'function'
+          ? deps.getLastStatusAt()
+          : lazyCarBridge()?.lastStatusAt ?? null;
+      if (typeof lastStatusAt === 'number' && Number.isFinite(lastStatusAt)) {
+        ctx.statusReceivedAt = lastStatusAt;
+      }
+    } catch {
+      // 保持上下文自带 statusReceivedAt。
+    }
+    try {
+      const remaining =
+        typeof deps.getRemoteStartRemainingSec === 'function'
+          ? deps.getRemoteStartRemainingSec()
+          : null;
+      if (typeof remaining === 'number' && Number.isFinite(remaining)) {
+        ctx.remoteStartRemainingSec = remaining;
+      }
+    } catch {
+      // 保持上下文自带 remoteStartRemainingSec。
     }
     return ctx;
   };
@@ -571,8 +814,18 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
     getConfig,
     getApiKey,
     vehicleContext,
+    getPrivacySettings,
+    contextTools,
     ...(deps.getVehicleStatus ? { getVehicleStatus: deps.getVehicleStatus } : {}),
     ...(deps.subscribeVehicleStatus ? { subscribeVehicleStatus: deps.subscribeVehicleStatus } : {}),
+    ...(typeof deps.getLastStatusAt === 'function'
+      ? { getLastStatusAt: deps.getLastStatusAt }
+      : lazyCarBridge()
+        ? { getLastStatusAt: () => lazyCarBridge()?.lastStatusAt ?? null }
+        : {}),
+    ...(typeof deps.getRemoteStartRemainingSec === 'function'
+      ? { getRemoteStartRemainingSec: deps.getRemoteStartRemainingSec }
+      : {}),
     sendCommand,
     ...(deps.bleWrite ? { bleWrite: deps.bleWrite } : {}),
     ...(executePreparedV2 ? { executePreparedV2 } : {}),
@@ -589,8 +842,27 @@ export {
   classifyHttpError,
 } from './openai-client.ts';
 export { AiSessionStore } from './ai-session-store.ts';
-export { maskAiApiKey } from './tool-engine.ts';
+export { maskAiApiKey, statusLocationAvailableLight } from './tool-engine.ts';
 export { buildToolRegistry } from './tool-registry.ts';
+export {
+  createWeatherClient,
+  createOpenMeteoProvider,
+  weatherClient,
+  WeatherRequestError,
+  WEATHER_TIMEOUT_MS,
+  WEATHER_CACHE_TTL_MS,
+  OPEN_METEO_BASE_URL,
+} from './weather-client.ts';
+export {
+  executeContextTool,
+  getAppAndDeviceContext,
+  getLocationContext,
+  getWifiContext,
+  getWeatherContext,
+  isContextToolAllowed,
+  isContextToolName,
+  readRealtimePrivacy,
+} from './context-tools.ts';
 export type {
   OpenAiClient,
   OpenAiClientDeps,
