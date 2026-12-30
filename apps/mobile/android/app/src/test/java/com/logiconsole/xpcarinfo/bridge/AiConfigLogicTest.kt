@@ -18,15 +18,18 @@ class AiConfigLogicTest {
     private class FakeStore : AiKeyValueStore {
         val map = mutableMapOf<String, String>()
         var batchCalls = 0
+        var failCommit = false
         override fun getString(key: String): String? = map[key]
         override fun putString(key: String, value: String?) {
             if (value == null) map.remove(key) else map[key] = value
         }
-        override fun applyBatch(updates: Map<String, String?>) {
+        override fun applyBatch(updates: Map<String, String?>): Boolean {
             batchCalls += 1
+            // 模拟真实 AOSP SharedPreferencesImpl：commit() 落盘失败返回 false 前，内存 mMap 已被改写。
             for ((key, value) in updates) {
                 if (value == null) map.remove(key) else map[key] = value
             }
+            return !failCommit
         }
         override fun clear() = map.clear()
     }
@@ -258,5 +261,152 @@ class AiConfigLogicTest {
         assertFalse(snapshot.hasApiKey)
         assertEquals("", snapshot.maskedKey)
         assertNull(store.map[AiConfigPrefKeys.API_KEY_ENC])
+    }
+
+    // ---- Issue #48：独立隐私开关（非密文偏好键，默认关闭，不触碰 apiKey 密文） ----
+
+    @Test
+    fun privacySettingsDefaultOffForLegacyConfig() {
+        val store = FakeStore()
+        // 旧配置：只有 BYOK 字段与密文，没有任何 privacyAllow* 键。
+        store.map[AiConfigPrefKeys.PROVIDER] = "deepseek"
+        store.map[AiConfigPrefKeys.BASE_URL] = "https://api.deepseek.com"
+        store.map[AiConfigPrefKeys.MODEL] = "deepseek-chat"
+        store.map[AiConfigPrefKeys.API_KEY_ENC] = "enc:old"
+        val privacy = AiConfigLogic.readPrivacySettings(store)
+        assertFalse(privacy.allowLocation)
+        assertFalse(privacy.allowWifi)
+        // 规范化：null 一律 false。
+        assertEquals(AiPrivacySettings(false, false), AiConfigLogic.normalizePrivacySettings(null, null))
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.normalizePrivacySettings(true, null))
+    }
+
+    @Test
+    fun privacySettingsPersistIndependentlyWithoutTouchingApiKeyCiphertext() {
+        val store = FakeStore()
+        val cipher = FakeCipher()
+        AiConfigLogic.save(
+            store,
+            cipher,
+            input(apiKeyPresent = true, apiKeyValue = "sk-first-1234567890"),
+        )
+        val oldEnvelope = store.map[AiConfigPrefKeys.API_KEY_ENC]
+        // 只写隐私开关（未配置/不改连接参数，也不调用 saveConfig 校验）。
+        val saved = AiConfigLogic.savePrivacySettings(store, AiPrivacySettings(allowLocation = true, allowWifi = false))
+        assertEquals(AiPrivacySettings(true, false), saved)
+        assertEquals("1", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION])
+        assertEquals("0", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI])
+        assertEquals("隐私开关不得破坏既有密文", oldEnvelope, store.map[AiConfigPrefKeys.API_KEY_ENC])
+        assertEquals("deepseek", store.map[AiConfigPrefKeys.PROVIDER])
+
+        // 读取一致；随后正常 saveConfig 也不重置隐私开关。
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+        AiConfigLogic.save(store, cipher, input(model = "deepseek-reasoner"))
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+
+        // 只切另一个开关不影响已有开关。
+        val toggled = AiConfigLogic.savePrivacySettings(store, AiPrivacySettings(allowLocation = true, allowWifi = true))
+        assertEquals(AiPrivacySettings(true, true), toggled)
+        assertEquals(oldEnvelope, store.map[AiConfigPrefKeys.API_KEY_ENC])
+    }
+
+    @Test
+    fun privacySettingsDefaultOffEvenWithoutAnyConfigAndInvalidFlagsAreFalse() {
+        val store = FakeStore()
+        val cipher = FakeCipher()
+        // 未配置任何 API Key / Base URL 也可独立持久化。
+        val saved = AiConfigLogic.savePrivacySettings(store, AiPrivacySettings(allowLocation = false, allowWifi = true))
+        assertEquals(AiPrivacySettings(false, true), saved)
+        assertNull(store.map[AiConfigPrefKeys.PROVIDER])
+        assertNull(store.map[AiConfigPrefKeys.API_KEY_ENC])
+        assertEquals(AiPrivacySettings(false, true), AiConfigLogic.readPrivacySettings(store))
+
+        // 坏值/大小写兼容：仅 "1"/"true" 为开，其余为关。
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION] = "TRUE"
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI] = "bogus"
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+        // saveConfig 校验失败不应影响隐私开关。
+        val rejected = AiConfigLogic.save(store, cipher, input(baseUrl = "http://bad.example.com"))
+        assertTrue(rejected is AiSaveResult.Error)
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+    }
+
+    @Test
+    fun clearConfigPreservesIndependentPrivacySwitches() {
+        val store = FakeStore()
+        val cipher = FakeCipher()
+        AiConfigLogic.save(store, cipher, input(apiKeyPresent = true, apiKeyValue = "sk-first-1234567890"))
+        AiConfigLogic.savePrivacySettings(store, AiPrivacySettings(allowLocation = true, allowWifi = true))
+        AiConfigLogic.clearConfig(store)
+        // BYOK 配置与密文被清除，但隐私开关保留（清除模型配置不重置隐私授权）。
+        assertNull(store.map[AiConfigPrefKeys.PROVIDER])
+        assertNull(store.map[AiConfigPrefKeys.BASE_URL])
+        assertNull(store.map[AiConfigPrefKeys.MODEL])
+        assertNull(store.map[AiConfigPrefKeys.EFFORT])
+        assertNull(store.map[AiConfigPrefKeys.API_KEY_ENC])
+        assertEquals(AiPrivacySettings(true, true), AiConfigLogic.readPrivacySettings(store))
+    }
+
+    @Test
+    fun privacyPartialUpdateOnlyTouchesSpecifiedKey() {
+        val store = FakeStore()
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION] = "1"
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI] = "1"
+        // 只传 allowLocation；allowWifi 未指定必须保持原值 true，不被默认 false 覆盖。
+        val saved = AiConfigLogic.updatePrivacySettings(store, allowLocation = false, allowWifi = null)
+        assertEquals(AiPrivacySettings(false, true), saved)
+        assertEquals("0", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION])
+        assertEquals("1", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI])
+        assertEquals(AiPrivacySettings(false, true), AiConfigLogic.readPrivacySettings(store))
+
+        // 只传 allowWifi。
+        val onlyWifi = AiConfigLogic.updatePrivacySettings(store, allowLocation = null, allowWifi = false)
+        assertEquals(AiPrivacySettings(false, false), onlyWifi)
+        assertEquals("0", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI])
+        assertEquals("0", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION])
+
+        // 两个参数都为 null：不写入，直接返回当前完整设置。
+        val callsBefore = store.batchCalls
+        assertEquals(AiPrivacySettings(false, false), AiConfigLogic.updatePrivacySettings(store, null, null))
+        assertEquals(callsBefore, store.batchCalls)
+    }
+
+    @Test
+    fun privacyCommitFailureDoesNotFakeSuccessAndLeavesStorageUnchanged() {
+        val store = FakeStore()
+        val cipher = FakeCipher()
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION] = "1"
+        store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI] = "0"
+        store.failCommit = true
+        var failed = false
+        try {
+            AiConfigLogic.updatePrivacySettings(store, allowLocation = null, allowWifi = true)
+        } catch (error: IllegalStateException) {
+            failed = true
+        }
+        assertTrue("commit=false 必须抛错而不能假成功", failed)
+        assertEquals("1", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION])
+        assertEquals("0", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI])
+        // AOSP 语义下 commit=false 前 mMap 已被改写：回滚后紧接着读取必须是旧值而非未保存的新值。
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+
+        // savePrivacySettings 同样不能假成功。
+        var saveFailed = false
+        try {
+            AiConfigLogic.savePrivacySettings(store, AiPrivacySettings(allowLocation = false, allowWifi = true))
+        } catch (error: IllegalStateException) {
+            saveFailed = true
+        }
+        assertTrue("commit=false 时 savePrivacySettings 也必须失败", saveFailed)
+        assertEquals("1", store.map[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION])
+        assertEquals(AiPrivacySettings(true, false), AiConfigLogic.readPrivacySettings(store))
+
+        // BYOK save 在 commit=false 时返回 StorageError（不与非法配置 Error 混淆），并回滚脏内存。
+        val result = AiConfigLogic.save(store, cipher, input(model = "deepseek-chat"))
+        assertTrue(result is AiSaveResult.StorageError)
+        assertEquals("保存配置失败", (result as AiSaveResult.StorageError).message)
+        assertNull(store.map[AiConfigPrefKeys.PROVIDER])
+        assertNull(store.map[AiConfigPrefKeys.BASE_URL])
+        assertNull(store.map[AiConfigPrefKeys.MODEL])
     }
 }

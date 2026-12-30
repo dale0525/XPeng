@@ -498,4 +498,245 @@ class LogScrubberTest {
         // 普通带连字符文本不能被误伤。
         assertEquals("task-list openness", LogScrubber.scrubLine("task-list openness"))
     }
+
+    // ---- Issue #48：Wi-Fi SSID / 地点名键值与裸坐标数组脱敏 ----------------------------
+
+    @Test
+    fun ssidAndPlaceNameKeysAreErasedInPlainAndJsonQuotedForms() {
+        val cases = mapOf(
+            "ssid" to "HomeNet-Secret-5G",
+            "wifiSsid" to "Office-WiFi-2.4G",
+            "wifi_ssid" to "Cafe-Guest",
+            "wifiName" to "MyPhoneHotspot",
+            "wifi_name" to "Studio-5G",
+            "placeName" to "车主家-详细地址",
+            "place_name" to "公司地址",
+            "locationName" to "学校门口",
+            "location_name" to "父母家",
+        )
+        for ((key, value) in cases) {
+            val plain = LogScrubber.scrubLine("diag: $key=$value tail=ok")
+            assertFalse("$key 的值仍原文：$plain", plain.contains(value))
+            assertTrue("$key 没被擦成 ***：$plain", plain.contains("$key=***"))
+            assertTrue("尾部字段被误伤：$plain", plain.contains("tail=ok"))
+
+            val json = LogScrubber.scrubLine("diag: {\"$key\":\"$value\"} tail=ok")
+            assertFalse("$key JSON 值仍原文：$json", json.contains(value))
+            assertTrue("$key JSON 形态没被擦成 ***：$json", json.contains("$key=***"))
+            assertTrue("尾部字段被误伤：$json", json.contains("tail=ok"))
+        }
+        val upper = LogScrubber.scrubLine("diag: WIFISSID=Upper-Case tail=ok")
+        assertFalse(upper, upper.contains("Upper-Case"))
+        assertTrue(upper, upper.contains("***"))
+        assertTrue(upper, upper.contains("tail=ok"))
+    }
+
+    @Test
+    fun bareCoordinateArraysAreErasedWhileNormalNumericArraysSurvive() {
+        for (raw in listOf(
+            "[114.057865, 22.543096]",
+            "[114.057865,22.543096]",
+            "[\"114.057865\",\"22.543096\"]",
+            "[22.543096, 114.057865]",
+            "coords=[-113.12, 31.23]",
+        )) {
+            val out = LogScrubber.scrubLine("diag: $raw tail=ok")
+            assertFalse("坐标数组仍含经度：$out", out.contains("114.057865") || out.contains("113.12"))
+            assertFalse("坐标数组仍含纬度：$out", out.contains("22.543096") || out.contains("31.23"))
+            assertTrue("坐标数组未擦除：$out", out.contains("[***,***]"))
+            assertTrue("尾部字段被误伤：$out", out.contains("tail=ok"))
+        }
+        // 正常非敏感数字数组与既有诊断字段不误伤。
+        for (normal in listOf(
+            "values=[1, 2, 3]",
+            "values=[1,2]",
+            "values=[1.5, 2.5]",
+            "body=[36.5, 98.6] tail=ok",
+            "fields=capabilities:array(1),vin:string(5)",
+            "cloudcap type=DF src=frontSeatHeat:function,steeringHeat:function seatHeat=1",
+            "statusschema vin=3f9a1c02 fields=2 ::instant.seat.driver_seat_heat=2 interval.charge.voltage=number",
+        )) {
+            assertEquals("正常文本被误伤：$normal", normal, LogScrubber.scrubLine(normal))
+        }
+    }
+
+    // ---- Issue #48 复审：结构/转义感知扫描与坐标数组边界 ------------------------------
+
+    @Test
+    fun multiWordSsidAndPlaceNamesAreErasedCompletely() {
+        for (input in listOf(
+            "diag: ssid=My Secret Home",
+            "diag: ssid=My Secret Home tail=ok",
+            "diag: placeName=我家 详细地址 tail=ok",
+        )) {
+            val out = LogScrubber.scrubLine(input)
+            assertFalse("多词值留下后缀：$out", out.contains("Secret Home"))
+            assertFalse("多词值留下后缀：$out", out.contains("我家 详细地址"))
+            assertTrue("多词值未擦成 ***：$out", out.contains("***"))
+            if (input.contains("tail=ok")) assertTrue("尾部字段被误伤：$out", out.contains("tail=ok"))
+        }
+    }
+
+    @Test
+    fun escapedQuotesSingleQuotedKeysAndDoubleEncodedJsonAreScrubbed() {
+        // JSON 字符串值含转义双引号：不得在 \" 处提前截断泄露后缀，并保留后续字段。
+        val escaped = LogScrubber.scrubLine(
+            """diag: {"ssid":"My \"Secret\" Home","state":"ok"} tail=ok""",
+        )
+        assertFalse("转义引号泄露后缀：$escaped", escaped.contains("Secret"))
+        assertFalse("转义引号泄露后缀：$escaped", escaped.contains("Home"))
+        assertTrue("后续 JSON 字段被误删：$escaped", escaped.contains("\"state\":\"ok\""))
+        assertTrue("尾部字段被误删：$escaped", escaped.contains("tail=ok"))
+
+        // 单引号键值。
+        val single = LogScrubber.scrubLine("diag: {'ssid': 'My Secret Home'} tail=ok")
+        assertFalse("单引号键值仍含原文：$single", single.contains("My Secret Home"))
+        assertTrue("单引号键值未擦成 ***：$single", single.contains("ssid=***"))
+        assertTrue("尾部字段被误伤：$single", single.contains("tail=ok"))
+
+        // 二次编码 JSON：\"ssid\":\"My Secret Home\"。
+        val encoded = LogScrubber.scrubLine(
+            """diag: {\"ssid\":\"My Secret Home\",\"state\":\"ok\"} tail=ok""",
+        )
+        assertFalse("二次编码仍含 Secret：$encoded", encoded.contains("Secret"))
+        assertFalse("二次编码仍含 Home：$encoded", encoded.contains("Home"))
+        assertTrue("二次编码后续字段被误删：$encoded", encoded.contains("state"))
+        assertTrue("尾部字段被误伤：$encoded", encoded.contains("tail=ok"))
+    }
+
+    @Test
+    fun matchedPlaceNameIsErasedWithoutTouchingOrdinaryNameFields() {
+        val placeJson = LogScrubber.scrubLine(
+            """diag: {"matchedPlace":{"name":"车主家-详细地址","distanceM":12},"state":"ok"} tail=ok""",
+        )
+        assertFalse("matchedPlace.name 仍原文：$placeJson", placeJson.contains("车主家-详细地址"))
+        assertTrue("distanceM 被误伤：$placeJson", placeJson.contains("\"distanceM\":12"))
+        assertTrue("后续 JSON 被误删：$placeJson", placeJson.contains("\"state\":\"ok\""))
+        assertTrue("尾部字段被误伤：$placeJson", placeJson.contains("tail=ok"))
+
+        val placePlain = LogScrubber.scrubLine("diag: matchedPlace={name: 车主家-详细地址, distanceM: 12} tail=ok")
+        assertFalse("非引号 matchedPlace.name 仍原文：$placePlain", placePlain.contains("车主家-详细地址"))
+        assertTrue("distanceM 被误伤：$placePlain", placePlain.contains("distanceM"))
+
+        val placeDotted = LogScrubber.scrubLine("diag: matchedPlace.name=车主家-详细地址 tail=ok")
+        assertFalse("dotted matchedPlace.name 仍原文：$placeDotted", placeDotted.contains("车主家-详细地址"))
+        assertTrue("尾部字段被误伤：$placeDotted", placeDotted.contains("tail=ok"))
+
+        // 普通无关 "name" 字段不得被误伤。
+        val ordinary = """diag: {"name":"普通名字"} tail=ok"""
+        assertEquals(ordinary, LogScrubber.scrubLine(ordinary))
+    }
+
+    @Test
+    fun mixedPrecisionAndScientificCoordinateArraysAreScrubbedWithoutTouchingTemps() {
+        for (raw in listOf(
+            "[114, 22.543096]",
+            "[-1.14057865e2, 22.543096]",
+            "[114.057865, 22]",
+            "[\"114\", \"22.543096\"]",
+        )) {
+            val out = LogScrubber.scrubLine("diag: $raw tail=ok")
+            assertFalse("坐标数组仍含 114：$out", out.contains("114"))
+            assertFalse("坐标数组仍含 22.543096：$out", out.contains("22.543096"))
+            assertFalse("坐标数组仍含科学计数：$out", out.contains("-1.14057865e2"))
+            assertTrue("坐标数组未擦除：$out", out.contains("[***,***]"))
+            assertTrue("尾部字段被误伤：$out", out.contains("tail=ok"))
+        }
+        for (normal in listOf(
+            "diag: temps=[21.25, 22.75] tail=ok",
+            "diag: body=[36.5, 98.6] tail=ok",
+        )) {
+            assertEquals("正常低精度数组被误伤：$normal", normal, LogScrubber.scrubLine(normal))
+        }
+        assertEquals(
+            "diag: coords=[***,***] tail=ok",
+            LogScrubber.scrubLine("diag: coords=[-113.12, 31.23] tail=ok"),
+        )
+    }
+
+    // ---- Issue #48 终审残余：JSON 换行空白、撇号、形状精确匹配、未闭合对象、3 位坐标 ----
+
+    @Test
+    fun reviewRoundTwoWhitespaceApostropheShapeAndUnclosedMatchedPlace() {
+        val ssidNewline = LogScrubber.scrubLine("diag: {\"ssid\":\n  \"MyWifi\",\"state\":\"ok\"} tail=ok")
+        assertFalse("换行后 SSID 仍泄露：$ssidNewline", ssidNewline.contains("MyWifi"))
+        assertTrue("后续字段被误删：$ssidNewline", ssidNewline.contains("\"state\":\"ok\""))
+        assertTrue("尾部字段被误伤：$ssidNewline", ssidNewline.contains("tail=ok"))
+
+        val tokenNewline = LogScrubber.scrubLine("diag: {\"token\":\r\n\t\"abc\"} tail=ok")
+        assertFalse("换行/制表符后 token 仍泄露：$tokenNewline", tokenNewline.contains("abc"))
+        assertTrue("尾部字段被误伤：$tokenNewline", tokenNewline.contains("tail=ok"))
+
+        val eqNewline = LogScrubber.scrubLine("diag: ssid=\n  \"MyWifi\" tail=ok")
+        assertFalse("等号换行后 SSID 仍泄露：$eqNewline", eqNewline.contains("MyWifi"))
+        assertTrue("尾部字段被误伤：$eqNewline", eqNewline.contains("tail=ok"))
+
+        val apostrophe = LogScrubber.scrubLine("diag: ssid=Bob's Home tail=ok")
+        assertFalse("词内撇号截断泄露 Bob：$apostrophe", apostrophe.contains("Bob"))
+        assertFalse("词内撇号截断泄露 Home：$apostrophe", apostrophe.contains("Home"))
+        assertTrue("词内撇号值未擦成 ***：$apostrophe", apostrophe.contains("ssid=***"))
+        assertTrue("尾部字段被误伤：$apostrophe", apostrophe.contains("tail=ok"))
+
+        val shapeLookalike = LogScrubber.scrubLine("diag: ssid=number Secret Home")
+        assertFalse("前缀形状误放行泄露 Secret：$shapeLookalike", shapeLookalike.contains("Secret"))
+        assertFalse("前缀形状误放行泄露 Home：$shapeLookalike", shapeLookalike.contains("Home"))
+        assertTrue("伪形状值未整体擦除：$shapeLookalike", shapeLookalike.contains("ssid=***"))
+        assertEquals("diag: uid:number", LogScrubber.scrubLine("diag: uid:number"))
+        assertEquals("diag: keyId:string(32))", LogScrubber.scrubLine("diag: keyId:string(32))"))
+
+        val unclosed = LogScrubber.scrubLine("diag: {\"matchedPlace\":{\"name\":\"Home\"")
+        assertFalse("未闭合 matchedPlace.name 仍泄露：$unclosed", unclosed.contains("Home"))
+        assertTrue("未闭合 matchedPlace.name 未擦除：$unclosed", unclosed.contains("name=***"))
+    }
+
+    @Test
+    fun reviewRoundTwoThreeDecimalCoordinatesAndPluralKeyAreScrubbedWithoutTouchingTemps() {
+        for (raw in listOf(
+            "[114.058, 22.543]",
+            "[114.058, 22]",
+            "coordinates: [114.058, 22.543]",
+            "coordinates=[114.05, 22.54]",
+        )) {
+            val out = LogScrubber.scrubLine("diag: $raw tail=ok")
+            assertFalse("3 位/coordinates 坐标仍泄露 114：$out", out.contains("114"))
+            assertFalse("3 位/coordinates 坐标仍泄露 22.543：$out", out.contains("22.543"))
+            assertTrue("3 位/coordinates 坐标未擦除：$out", out.contains("[***,***]"))
+            assertTrue("尾部字段被误伤：$out", out.contains("tail=ok"))
+        }
+        for (normal in listOf(
+            "diag: temps=[21.25, 22.75] tail=ok",
+            "diag: body=[36.5, 98.6] tail=ok",
+        )) {
+            assertEquals("正常低精度数组被误伤：$normal", normal, LogScrubber.scrubLine(normal))
+        }
+    }
+
+    // ---- Issue #48 第 3 轮微修：& 值边界与词内撇号花括号范围 ---------------------------
+
+    @Test
+    fun reviewRoundThreeAmpersandBoundaryAndWordInternalApostropheInMatchedPlace() {
+        val ampersandValue = LogScrubber.scrubLine("diag: ssid=Bob & Carol tail=ok")
+        assertFalse("& 值截断泄露 Bob：$ampersandValue", ampersandValue.contains("Bob"))
+        assertFalse("& 值截断泄露 Carol：$ampersandValue", ampersandValue.contains("Carol"))
+        assertTrue("尾部字段被误伤：$ampersandValue", ampersandValue.contains("tail=ok"))
+
+        val queryBare = LogScrubber.scrubLine("diag: ssid=A&B_5G&token=xyz")
+        assertFalse("URL query 无空格 & 泄露 A：$queryBare", queryBare.contains("A"))
+        assertFalse("URL query 无空格 & 泄露 B_5G：$queryBare", queryBare.contains("B_5G"))
+        assertFalse("URL query token 未脱敏泄露 xyz：$queryBare", queryBare.contains("xyz"))
+        assertTrue("URL query &token 分隔结构被破坏：$queryBare", queryBare.contains("&token=***"))
+
+        val queryNormal = LogScrubber.scrubLine("diag: ssid=MyWifi&status=ok")
+        assertFalse("常规 query 泄露 SSID：$queryNormal", queryNormal.contains("MyWifi"))
+        assertTrue("常规 query status 被误伤：$queryNormal", queryNormal.contains("status=ok"))
+        assertTrue("常规 query 未擦成 ***：$queryNormal", queryNormal.contains("ssid=***"))
+
+        val placeApostrophe = LogScrubber.scrubLine(
+            "diag: matchedPlace={name: Bob's Home, distanceM: 25} name=normal",
+        )
+        assertFalse("matchedPlace 内 name 仍原文：$placeApostrophe", placeApostrophe.contains("Bob's Home"))
+        assertFalse("matchedPlace 内 name 仍泄露 Bob：$placeApostrophe", placeApostrophe.contains("Bob"))
+        assertTrue("distanceM 被误伤：$placeApostrophe", placeApostrophe.contains("distanceM: 25"))
+        assertTrue("对象外 name=normal 被误擦：$placeApostrophe", placeApostrophe.contains("name=normal"))
+    }
 }

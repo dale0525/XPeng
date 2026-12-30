@@ -996,3 +996,240 @@ test('BYOK 相关敏感键（apiKey/openaiKey/baseUrl/endpoint）与 sk-* 密钥
   const normal = 'task-list endpointing openness';
   assert.equal(redactor.text(normal), normal);
 });
+
+test('Issue #48：Wi-Fi SSID / 地点名键值与裸坐标数组一律擦除，正常数字数组不误伤', () => {
+  const redactor = createRedactor('salt-issue48');
+  const cases: Array<[string, string]> = [
+    ['ssid', 'HomeNet-Secret-5G'],
+    ['wifiSsid', 'Office-WiFi-2.4G'],
+    ['wifi_ssid', 'Cafe-Guest'],
+    ['wifiName', 'MyPhoneHotspot'],
+    ['wifi_name', 'Studio-5G'],
+    ['placeName', '车主家-详细地址'],
+    ['place_name', '公司地址'],
+    ['locationName', '学校门口'],
+    ['location_name', '父母家'],
+  ];
+  for (const [key, value] of cases) {
+    for (const input of [
+      `diag: ${key}=${value} tail=ok`,
+      `diag: {"${key}":"${value}"} tail=ok`,
+      `diag: ${key.toUpperCase()}=${value} tail=ok`,
+    ]) {
+      const out = redactor.text(input);
+      assert.ok(!out.includes(value), `${input} → ${out} 仍含原文`);
+      assert.ok(out.includes('***'), `${input} → ${out} 未擦成 ***`);
+      assert.ok(out.includes('tail=ok'), `尾部字段被误伤：${out}`);
+    }
+  }
+
+  // 裸 [lng, lat] 坐标数组（含空格 / JSON 引号 / 反序 lat,lng 形状）整段擦除。
+  for (const raw of [
+    '[114.057865, 22.543096]',
+    '[114.057865,22.543096]',
+    '["114.057865","22.543096"]',
+    '[22.543096, 114.057865]',
+    'coords=[-113.12, 31.23]',
+  ]) {
+    const out = redactor.text(`diag: ${raw} tail=ok`);
+    assert.ok(!out.includes('114.057865'), out);
+    assert.ok(!out.includes('22.543096'), out);
+    assert.ok(!out.includes('113.12'), out);
+    assert.ok(!out.includes('31.23'), out);
+    assert.ok(out.includes('[***,***]'), out);
+    assert.ok(out.includes('tail=ok'), out);
+  }
+
+  // 正常非敏感数字数组与既有诊断字段不得误伤。
+  for (const normal of [
+    'values=[1, 2, 3]',
+    'values=[1,2]',
+    'values=[1.5, 2.5]',
+    'body=[36.5, 98.6] tail=ok',
+    'fields=capabilities:array(1),vin:string(5)',
+    'cloudcap type=DF src=frontSeatHeat:function,steeringHeat:function seatHeat=1',
+    'statusschema vin=3f9a1c02 fields=2 ::instant.seat.driver_seat_heat=2 interval.charge.voltage=number',
+  ]) {
+    assert.equal(redactor.text(normal), normal, `正常文本被误伤：${normal}`);
+  }
+});
+
+test('Issue #48 复审：多词 SSID/地点名、转义引号、单引号/二次编码与 matchedPlace.name 均擦除', () => {
+  const redactor = createRedactor('salt-issue48-review');
+
+  // 非引号多词值：完整擦除多词后缀，同时保留后续 tail=ok。
+  for (const input of [
+    'diag: ssid=My Secret Home',
+    'diag: ssid=My Secret Home tail=ok',
+    'diag: placeName=我家 详细地址 tail=ok',
+  ]) {
+    const out = redactor.text(input);
+    assert.ok(!out.includes('Secret Home'), `${input} → ${out}`);
+    assert.ok(!out.includes('我家 详细地址'), `${input} → ${out}`);
+    assert.ok(out.includes('***'), `${input} → ${out}`);
+    if (input.includes('tail=ok')) assert.ok(out.includes('tail=ok'), `${input} → ${out}`);
+  }
+
+  // JSON 字符串值含转义双引号：不得在 \" 处提前截断泄露后缀，并保留后续字段。
+  const escaped = redactor.text('diag: {"ssid":"My \\"Secret\\" Home","state":"ok"} tail=ok');
+  assert.ok(!escaped.includes('Secret'), escaped);
+  assert.ok(!escaped.includes('Home'), escaped);
+  assert.ok(escaped.includes('"state":"ok"'), escaped);
+  assert.ok(escaped.includes('tail=ok'), escaped);
+
+  // 单引号键值。
+  const single = redactor.text("diag: {'ssid': 'My Secret Home'} tail=ok");
+  assert.ok(!single.includes('My Secret Home'), single);
+  assert.ok(single.includes('ssid=***'), single);
+  assert.ok(single.includes('tail=ok'), single);
+
+  // 二次编码 JSON：\\"ssid\\":\\"My Secret Home\\"。
+  const encoded = redactor.text('diag: {\\"ssid\\":\\"My Secret Home\\",\\"state\\":\\"ok\\"} tail=ok');
+  assert.ok(!encoded.includes('Secret'), encoded);
+  assert.ok(!encoded.includes('Home'), encoded);
+  assert.ok(encoded.includes('state'), encoded);
+  assert.ok(encoded.includes('tail=ok'), encoded);
+
+  // matchedPlace 对象内的 name 字段（含引号对象与非引号对象/dotted 形态）必须擦除。
+  const placeJson = redactor.text(
+    'diag: {"matchedPlace":{"name":"车主家-详细地址","distanceM":12},"state":"ok"} tail=ok',
+  );
+  assert.ok(!placeJson.includes('车主家-详细地址'), placeJson);
+  assert.ok(placeJson.includes('"distanceM":12'), placeJson);
+  assert.ok(placeJson.includes('"state":"ok"'), placeJson);
+  assert.ok(placeJson.includes('tail=ok'), placeJson);
+
+  const placePlain = redactor.text('diag: matchedPlace={name: 车主家-详细地址, distanceM: 12} tail=ok');
+  assert.ok(!placePlain.includes('车主家-详细地址'), placePlain);
+  assert.ok(placePlain.includes('distanceM'), placePlain);
+
+  const placeDotted = redactor.text('diag: matchedPlace.name=车主家-详细地址 tail=ok');
+  assert.ok(!placeDotted.includes('车主家-详细地址'), placeDotted);
+  assert.ok(placeDotted.includes('tail=ok'), placeDotted);
+
+  // 普通无关的 "name" 字段不得被误伤。
+  assert.equal(
+    redactor.text('diag: {"name":"普通名字"} tail=ok'),
+    'diag: {"name":"普通名字"} tail=ok',
+  );
+});
+
+test('Issue #48 复审：裸坐标数组支持混合精度/科学计数法且不误伤低精度遥测数组', () => {
+  const redactor = createRedactor('salt-issue48-review');
+  for (const raw of [
+    '[114, 22.543096]',
+    '[-1.14057865e2, 22.543096]',
+    '[114.057865, 22]',
+    '["114", "22.543096"]',
+  ]) {
+    const out = redactor.text(`diag: ${raw} tail=ok`);
+    assert.ok(!out.includes('114'), out);
+    assert.ok(!out.includes('22.543096'), out);
+    assert.ok(!out.includes('-1.14057865e2'), out);
+    assert.ok(out.includes('[***,***]'), out);
+    assert.ok(out.includes('tail=ok'), out);
+  }
+  assert.equal(
+    redactor.text('diag: temps=[21.25, 22.75] tail=ok'),
+    'diag: temps=[21.25, 22.75] tail=ok',
+  );
+  assert.equal(
+    redactor.text('diag: body=[36.5, 98.6] tail=ok'),
+    'diag: body=[36.5, 98.6] tail=ok',
+  );
+  // 明确位置键名可让低精度合法坐标也被擦除。
+  assert.equal(
+    redactor.text('diag: coords=[-113.12, 31.23] tail=ok'),
+    'diag: coords=[***,***] tail=ok',
+  );
+});
+
+test('Issue #48 终审残余：JSON 换行空白、词内撇号、形状精确放行与未闭合 matchedPlace', () => {
+  const redactor = createRedactor('salt-issue48-final');
+
+  // `:` / `=` 后带换行/制表符/空格的 JSON 值也必须完整脱敏。
+  const ssidNewline = redactor.text('diag: {"ssid":\n  "MyWifi","state":"ok"} tail=ok');
+  assert.ok(!ssidNewline.includes('MyWifi'), ssidNewline);
+  assert.ok(ssidNewline.includes('"state":"ok"'), ssidNewline);
+  assert.ok(ssidNewline.includes('tail=ok'), ssidNewline);
+  const tokenNewline = redactor.text('diag: {"token":\r\n\t"abc"} tail=ok');
+  assert.ok(!tokenNewline.includes('abc'), tokenNewline);
+  assert.ok(tokenNewline.includes('tail=ok'), tokenNewline);
+  const eqNewline = redactor.text('diag: ssid=\n  "MyWifi" tail=ok');
+  assert.ok(!eqNewline.includes('MyWifi'), eqNewline);
+  assert.ok(eqNewline.includes('tail=ok'), eqNewline);
+
+  // 非引号值中的 ASCII 撇号是词内字符，不得提前截断泄露后缀。
+  const apostrophe = redactor.text("diag: ssid=Bob's Home tail=ok");
+  assert.ok(!apostrophe.includes('Bob'), apostrophe);
+  assert.ok(!apostrophe.includes('Home'), apostrophe);
+  assert.ok(apostrophe.includes('ssid=***'), apostrophe);
+  assert.ok(apostrophe.includes('tail=ok'), apostrophe);
+
+  // 形状声明必须整值精确匹配：`number Secret Home` 不是形状，必须整体擦除。
+  const shapeLookalike = redactor.text('diag: ssid=number Secret Home');
+  assert.ok(!shapeLookalike.includes('Secret'), shapeLookalike);
+  assert.ok(!shapeLookalike.includes('Home'), shapeLookalike);
+  assert.ok(shapeLookalike.includes('ssid=***'), shapeLookalike);
+  assert.equal(redactor.text('diag: uid:number'), 'diag: uid:number');
+  assert.equal(redactor.text('diag: keyId:string(32))'), 'diag: keyId:string(32))');
+
+  // 未闭合/截断的 matchedPlace 对象：保守继续擦除内部 name，不能漏出原文。
+  const unclosed = redactor.text('diag: {"matchedPlace":{"name":"Home"');
+  assert.ok(!unclosed.includes('Home'), unclosed);
+  assert.ok(unclosed.includes('name=***'), unclosed);
+  const longUnclosed = redactor.text(`diag: {"matchedPlace":{"name":"Home"${'x'.repeat(20000)}`);
+  assert.ok(!longUnclosed.includes('Home'), longUnclosed);
+});
+
+test('Issue #48 终审残余：3 位小数裸坐标与 coordinates 键均擦除，temps/body 不误伤', () => {
+  const redactor = createRedactor('salt-issue48-final');
+  for (const raw of [
+    '[114.058, 22.543]',
+    '[114.058, 22]',
+    'coordinates: [114.058, 22.543]',
+    'coordinates=[114.05, 22.54]',
+  ]) {
+    const out = redactor.text(`diag: ${raw} tail=ok`);
+    assert.ok(!out.includes('114'), out);
+    assert.ok(!out.includes('22.543'), out);
+    assert.ok(out.includes('[***,***]'), out);
+    assert.ok(out.includes('tail=ok'), out);
+  }
+  assert.equal(
+    redactor.text('diag: temps=[21.25, 22.75] tail=ok'),
+    'diag: temps=[21.25, 22.75] tail=ok',
+  );
+  assert.equal(
+    redactor.text('diag: body=[36.5, 98.6] tail=ok'),
+    'diag: body=[36.5, 98.6] tail=ok',
+  );
+});
+
+test('Issue #48 第 3 轮微修：无引号 & 仅以后续 key 赋值为界，词内撇号不扩大 matchedPlace 范围', () => {
+  const redactor = createRedactor('salt-issue48-round3');
+
+  const ampersandValue = redactor.text('diag: ssid=Bob & Carol tail=ok');
+  assert.ok(!ampersandValue.includes('Bob'), ampersandValue);
+  assert.ok(!ampersandValue.includes('Carol'), ampersandValue);
+  assert.ok(ampersandValue.includes('tail=ok'), ampersandValue);
+
+  const queryBare = redactor.text('diag: ssid=A&B_5G&token=xyz');
+  assert.ok(!queryBare.includes('A'), queryBare);
+  assert.ok(!queryBare.includes('B_5G'), queryBare);
+  assert.ok(!queryBare.includes('xyz'), queryBare);
+  assert.ok(queryBare.includes('&token=***'), queryBare);
+
+  const queryNormal = redactor.text('diag: ssid=MyWifi&status=ok');
+  assert.ok(!queryNormal.includes('MyWifi'), queryNormal);
+  assert.ok(queryNormal.includes('status=ok'), queryNormal);
+  assert.ok(queryNormal.includes('ssid=***'), queryNormal);
+
+  const placeApostrophe = redactor.text(
+    "diag: matchedPlace={name: Bob's Home, distanceM: 25} name=normal",
+  );
+  assert.ok(!placeApostrophe.includes("Bob's Home"), placeApostrophe);
+  assert.ok(!placeApostrophe.includes('Bob'), placeApostrophe);
+  assert.ok(placeApostrophe.includes('distanceM: 25'), placeApostrophe);
+  assert.ok(placeApostrophe.includes('name=normal'), placeApostrophe);
+});

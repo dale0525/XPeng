@@ -1,6 +1,7 @@
 package com.logiconsole.xpcarinfo.bridge
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.facebook.react.bridge.Arguments
@@ -25,10 +26,11 @@ internal interface AiKeyValueStore {
     /** `value == null` 表示删除该键。 */
     fun putString(key: String, value: String?)
     /**
-     * 单次**原子**批量提交：一次事务内写入/删除全部字段（`null` = 删除），末尾仅一次 `apply()`。
+     * 单次**原子**批量提交：一次事务内写入/删除全部字段（`null` = 删除），末尾一次 `commit()`。
+     * 返回 `true` 表示已确认落盘；`false` 表示持久化失败，调用方必须按失败处理而不是假成功。
      * 保证保存要么整体生效、要么整体不生效，杜绝加密失败时的部分写入。
      */
-    fun applyBatch(updates: Map<String, String?>)
+    fun applyBatch(updates: Map<String, String?>): Boolean
     fun clear()
 }
 
@@ -45,7 +47,16 @@ internal object AiConfigPrefKeys {
     const val MODEL = "model"
     const val EFFORT = "reasoningEffort"
     const val API_KEY_ENC = "apiKeyEnc"
+    // 隐私开关独立存于非密文偏好键（Issue #48）：与 BYOK 密钥、连接参数校验彻底解耦。
+    const val PRIVACY_ALLOW_LOCATION = "privacyAllowLocation"
+    const val PRIVACY_ALLOW_WIFI = "privacyAllowWifi"
 }
+
+/** 隐私开关设置：两个开关默认关闭（旧配置升级无损默认 false）。 */
+internal data class AiPrivacySettings(
+    val allowLocation: Boolean = false,
+    val allowWifi: Boolean = false,
+)
 
 /**
  * JS `saveConfig(config)` 输入字段名（**入参**字段，来自 TypeScript `ai-config-store.ts`）。
@@ -83,7 +94,10 @@ internal data class AiConfigSnapshot(
 
 internal sealed class AiSaveResult {
     data class Ok(val snapshot: AiConfigSnapshot) : AiSaveResult()
+    /** 入参/配置校验失败（如 Base URL 非法、模型名为空）。 */
     data class Error(val message: String) : AiSaveResult()
+    /** 存储 commit 失败（不代表配置值非法，需与 [Error] 区分错误码）。 */
+    data class StorageError(val message: String) : AiSaveResult()
 }
 
 /**
@@ -107,6 +121,92 @@ internal object AiConfigLogic {
     fun normalizeEffort(raw: String?): String {
         val value = raw?.trim()?.lowercase() ?: return EFFORT_NONE
         return if (EFFORTS.contains(value)) value else EFFORT_NONE
+    }
+
+    /** 隐私开关规范化：缺省/非法值一律 false（旧配置升级无损默认关闭）。 */
+    fun normalizePrivacySettings(allowLocation: Boolean?, allowWifi: Boolean?): AiPrivacySettings =
+        AiPrivacySettings(allowLocation ?: false, allowWifi ?: false)
+
+    /** 解析落盘隐私标志（仅 `"1"`/`"true"` 为开，其余含缺失一律 false）。 */
+    fun parsePrivacyFlag(raw: String?): Boolean =
+        when (raw?.trim()?.lowercase()) {
+            "1", "true" -> true
+            else -> false
+        }
+
+    /** 读取独立隐私开关（只碰两个非密文键，绝不读写 apiKeyEnc）。 */
+    fun readPrivacySettings(store: AiKeyValueStore): AiPrivacySettings =
+        normalizePrivacySettings(
+            allowLocation = parsePrivacyFlag(store.getString(AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION)),
+            allowWifi = parsePrivacyFlag(store.getString(AiConfigPrefKeys.PRIVACY_ALLOW_WIFI)),
+        )
+
+    /** 记录待写键写前原始值：AOSP commit=false 前已改内存 mMap，失败时必须回滚这些键。 */
+    private fun snapshotValues(
+        store: AiKeyValueStore,
+        keys: Collection<String>,
+    ): LinkedHashMap<String, String?> {
+        val previous = LinkedHashMap<String, String?>()
+        for (key in keys) previous[key] = store.getString(key)
+        return previous
+    }
+
+    /** 将受影响键恢复为写前原始值（即使回滚 commit 再次失败，AOSP 也已同步改回内存 mMap）。 */
+    private fun rollbackValues(store: AiKeyValueStore, previous: Map<String, String?>) {
+        try {
+            store.applyBatch(LinkedHashMap(previous))
+        } catch (_: Exception) {
+            // 保留原始写入失败异常；回滚本身异常不能掩盖根因。
+        }
+    }
+
+    /**
+     * 局部更新独立隐私开关：`null` 表示调用方未指定该键，**不写入/不覆盖**该键；
+     * 只把显式指定的键提交到 store，返回更新后的完整双键设置。
+     * `applyBatch` 返回 `false`（commit 未落盘）时先在锁内回滚写前值再抛异常，绝不返回假成功。
+     */
+    fun updatePrivacySettings(
+        store: AiKeyValueStore,
+        allowLocation: Boolean?,
+        allowWifi: Boolean?,
+    ): AiPrivacySettings {
+        if (allowLocation == null && allowWifi == null) return readPrivacySettings(store)
+        val current = readPrivacySettings(store)
+        val updates = LinkedHashMap<String, String?>()
+        if (allowLocation != null) {
+            updates[AiConfigPrefKeys.PRIVACY_ALLOW_LOCATION] = if (allowLocation) "1" else "0"
+        }
+        if (allowWifi != null) {
+            updates[AiConfigPrefKeys.PRIVACY_ALLOW_WIFI] = if (allowWifi) "1" else "0"
+        }
+        val previous = snapshotValues(store, updates.keys)
+        if (!store.applyBatch(updates)) {
+            rollbackValues(store, previous)
+            throw IllegalStateException("隐私设置写入失败")
+        }
+        return AiPrivacySettings(
+            allowLocation = allowLocation ?: current.allowLocation,
+            allowWifi = allowWifi ?: current.allowWifi,
+        )
+    }
+
+    /** 原子写入完整双键隐私开关（不影响既有密文与 BYOK 配置字段）。 */
+    fun savePrivacySettings(store: AiKeyValueStore, settings: AiPrivacySettings): AiPrivacySettings =
+        updatePrivacySettings(store, settings.allowLocation, settings.allowWifi)
+
+    /** 仅清除 BYOK 连接配置与密文，保留独立隐私开关（清除模型配置不重置隐私设置）。 */
+    fun clearConfig(store: AiKeyValueStore) {
+        val updates = LinkedHashMap<String, String?>()
+        updates[AiConfigPrefKeys.PROVIDER] = null
+        updates[AiConfigPrefKeys.BASE_URL] = null
+        updates[AiConfigPrefKeys.MODEL] = null
+        updates[AiConfigPrefKeys.EFFORT] = null
+        updates[AiConfigPrefKeys.API_KEY_ENC] = null
+        val previous = snapshotValues(store, updates.keys)
+        if (!store.applyBatch(updates)) {
+            rollbackValues(store, previous)
+            throw IllegalStateException("清除模型配置写入失败")
+        }
     }
 
     /** 掩码：短 Key 全掩码；长 Key 留前缀 + `****` + 末 4 位，绝不暴露完整明文。 */
@@ -215,8 +315,13 @@ internal object AiConfigLogic {
                 else -> updates[AiConfigPrefKeys.API_KEY_ENC] = cipher.seal(value.trim()) // 加密失败即抛出
             }
         }
-        // 单次原子提交：仅一次 edit()/apply()，保证旧配置全字段要么全保留、要么全更新。
-        store.applyBatch(updates)
+        // 单次原子提交：仅一次 edit()/commit()，保证旧配置全字段要么全保留、要么全更新。
+        // AOSP commit=false 前已改内存 mMap，失败先回滚写前值，并返回 StorageError 以便上层区分错误码。
+        val previous = snapshotValues(store, updates.keys)
+        if (!store.applyBatch(updates)) {
+            rollbackValues(store, previous)
+            return AiSaveResult.StorageError("保存配置失败")
+        }
         return AiSaveResult.Ok(readSnapshot(store, cipher))
     }
 }
@@ -240,25 +345,30 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     override fun getName() = "XpengAiConfig"
 
     private val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // 隐私开关独立文件：与 BYOK prefs 隔离，避免 saveConfig 等共用文件提交时把隐私脏值顺带刷盘。
+    private val privacyPrefs = ctx.getSharedPreferences(PRIVACY_PREFS_NAME, Context.MODE_PRIVATE)
 
     /** 把 `SharedPreferences` 适配为纯逻辑层可用的键值存储。 */
-    private val store = object : AiKeyValueStore {
-        override fun getString(key: String): String? = prefs.getString(key, null)
+    private fun storeFor(preferences: SharedPreferences): AiKeyValueStore = object : AiKeyValueStore {
+        override fun getString(key: String): String? = preferences.getString(key, null)
         override fun putString(key: String, value: String?) {
-            val editor = prefs.edit()
+            val editor = preferences.edit()
             if (value == null) editor.remove(key) else editor.putString(key, value)
-            editor.apply()
+            editor.commit()
         }
-        override fun applyBatch(updates: Map<String, String?>) {
-            // 单事务：一个 editor 写/删全部字段，末尾仅一次 apply。
-            val editor = prefs.edit()
+        override fun applyBatch(updates: Map<String, String?>): Boolean {
+            // 单事务：一个 editor 写/删全部字段，末尾仅一次 commit() 并确认落盘结果。
+            val editor = preferences.edit()
             for ((key, value) in updates) {
                 if (value == null) editor.remove(key) else editor.putString(key, value)
             }
-            editor.apply()
+            return editor.commit()
         }
-        override fun clear() { prefs.edit().clear().apply() }
+        override fun clear() { preferences.edit().clear().commit() }
     }
+
+    private val store = storeFor(prefs)
+    private val privacyStore = storeFor(privacyPrefs)
 
     /** 把 `AndroidKeyStore` 支撑的 `AiSecretEnvelope` 适配为纯逻辑层可用的加解密器。 */
     private val cipher = object : AiCipher {
@@ -296,6 +406,18 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
         }
     }
 
+    private fun getBooleanOrNull(map: ReadableMap, key: String): Boolean? {
+        if (!map.hasKey(key) || map.isNull(key)) return null
+        return try {
+            map.getBoolean(key)
+        } catch (error: Exception) {
+            null
+        }
+    }
+
+    /** 隐私读写共用锁：保证并发 Partial 更新不会互相覆盖/丢失更新。 */
+    private val privacyLock = Any()
+
     private fun AiConfigSnapshot.toWritableMap(): WritableMap = Arguments.createMap().apply {
         putBoolean("configured", configured)
         putString("providerId", providerId)
@@ -304,6 +426,11 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
         putString("reasoningEffort", effort)
         putBoolean("hasApiKey", hasApiKey)
         putString("maskedKey", maskedKey)
+    }
+
+    private fun AiPrivacySettings.toWritableMap(): WritableMap = Arguments.createMap().apply {
+        putBoolean("allowLocation", allowLocation)
+        putBoolean("allowWifi", allowWifi)
     }
 
     private fun emptySummary(): WritableMap =
@@ -336,6 +463,7 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
             when (val result = AiConfigLogic.save(store, cipher, input)) {
                 is AiSaveResult.Ok -> p.resolve(result.snapshot.toWritableMap())
                 is AiSaveResult.Error -> p.reject("E_INVALID_CONFIG", result.message)
+                is AiSaveResult.StorageError -> p.reject("E_SAVE_FAILED", result.message)
             }
         } catch (error: Exception) {
             p.reject("E_SAVE_FAILED", error.message ?: "保存配置失败")
@@ -345,7 +473,8 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
     @ReactMethod
     fun clearConfig(p: Promise) {
         try {
-            store.clear()
+            // 仅清除 BYOK 配置字段与密文，独立隐私开关必须保留（清除配置不重置隐私授权）。
+            AiConfigLogic.clearConfig(store)
             try {
                 keystore().deleteEntry(KEY_ALIAS)
             } catch (error: Exception) {
@@ -353,7 +482,43 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
             }
             p.resolve(null)
         } catch (error: Exception) {
-            p.resolve(null)
+            p.reject("E_CLEAR_CONFIG_FAILED", error.message ?: "清除配置失败")
+        }
+    }
+
+    /** 读取独立隐私开关；旧配置缺省/读取异常按 fail-closed 返回 {false,false}。 */
+    @ReactMethod
+    fun getPrivacySettings(p: Promise) {
+        synchronized(privacyLock) {
+            try {
+                p.resolve(AiConfigLogic.readPrivacySettings(privacyStore).toWritableMap())
+            } catch (error: Exception) {
+                p.resolve(AiPrivacySettings().toWritableMap())
+            }
+        }
+    }
+
+    /**
+     * 局部保存独立隐私开关：只更新 ReadableMap 中**实际包含**的键（未传键保持原值），
+     * 不校验连接参数、不触碰密文 apiKeyEnc；`commit()` 失败时 reject，绝不返回假成功。
+     */
+    @ReactMethod
+    fun setPrivacySettings(settings: ReadableMap, p: Promise) {
+        synchronized(privacyLock) {
+            try {
+                val hasLocation = settings.hasKey("allowLocation") && !settings.isNull("allowLocation")
+                val hasWifi = settings.hasKey("allowWifi") && !settings.isNull("allowWifi")
+                val allowLocation = if (hasLocation) getBooleanOrNull(settings, "allowLocation") else null
+                val allowWifi = if (hasWifi) getBooleanOrNull(settings, "allowWifi") else null
+                if ((hasLocation && allowLocation == null) || (hasWifi && allowWifi == null)) {
+                    p.reject("E_INVALID_PRIVACY_SETTINGS", "隐私设置值必须为布尔")
+                    return
+                }
+                val saved = AiConfigLogic.updatePrivacySettings(privacyStore, allowLocation, allowWifi)
+                p.resolve(saved.toWritableMap())
+            } catch (error: Exception) {
+                p.reject("E_SAVE_PRIVACY_FAILED", error.message ?: "保存隐私设置失败")
+            }
         }
     }
 
@@ -387,6 +552,7 @@ class AiConfigModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
     companion object {
         private const val PREFS_NAME = "xpeng_ai"
+        private const val PRIVACY_PREFS_NAME = "xpeng_ai_privacy"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "xpeng.ai.v1"
     }
