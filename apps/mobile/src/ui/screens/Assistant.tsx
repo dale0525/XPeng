@@ -22,15 +22,18 @@ import {
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type {
-  AiConfigSummary,
-  AiControllerState,
-  AiErrorCode,
-  AiMessage,
-  AiStepStatus,
-  AiToolName,
+import {
+  DEFAULT_AI_PRIVACY_SETTINGS,
+  type AiConfigSummary,
+  type AiControllerState,
+  type AiErrorCode,
+  type AiMessage,
+  type AiPrivacySettings,
+  type AiStepStatus,
+  type AiToolName,
 } from '@xpeng/protocol/src/ai-contracts';
 import type { CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
+import { aiConfigStore } from '../../core/ai-config-store';
 import { usePalette } from '../../core/theme';
 import { Icon } from '../icons';
 import { SpinnerIcon } from '../atoms';
@@ -120,13 +123,23 @@ function ThinkingIndicator(): React.JSX.Element {
   );
 }
 
-/** 按当前车型硬件能力动态生成 3–4 条快捷指令。 */
-function buildQuickPrompts(caps: CloudCapabilities, trunkSupported: boolean): string[] {
-  const prompts: string[] = ['查电量与门窗锁态'];
+/**
+ * 按当前车型硬件能力与位置共享开关动态生成 3–4 条快捷指令。
+ * 默认只给零权限依赖的开箱必通示例；仅 allowLocation === true 时追加室外温差/天气示例。
+ */
+function buildQuickPrompts(
+  caps: CloudCapabilities,
+  trunkSupported: boolean,
+  allowLocation: boolean,
+): string[] {
+  const prompts: string[] = [
+    '现在车内温度、电量和挡位怎么样？',
+    '检查一下手机网络和蓝牙近车状态',
+  ];
+  if (allowLocation) prompts.push('车内和室外现在差多少度？附近天气怎么样？');
   if (caps.steeringHeat) prompts.push('开空调 24°C + 方向盘加热');
-  prompts.push('确认已锁车并开哨兵');
   if (trunkSupported) prompts.push('打开电动尾门');
-  if (prompts.length < 3) prompts.push('剩余续航跑 120km 够不够');
+  if (prompts.length < 4) prompts.push('剩余续航跑 120km 够不够');
   return prompts.slice(0, 4);
 }
 
@@ -305,6 +318,7 @@ export function AssistantScreen({
   const [containerHeight, setContainerHeight] = useState(0);
   const [nowTick, setNowTick] = useState(Date.now());
   const [settledConfirm, setSettledConfirm] = useState<SettledConfirm | null>(null);
+  const [privacy, setPrivacy] = useState<AiPrivacySettings>({ ...DEFAULT_AI_PRIVACY_SETTINGS });
   const keyboardInset = useKeyboardInset();
   const effectiveBottomInset = keyboardInset > 0 ? keyboardInset : bottomOverlayInset;
   const scrollRef = useRef<ScrollViewInstance>(null);
@@ -342,6 +356,21 @@ export function AssistantScreen({
       if (next === 'active') setNowTick(Date.now());
     });
     return () => sub.remove();
+  }, []);
+
+  // 隐私开关订阅：初始读一次，后续实时联动快捷示例，卸载时取消订阅。
+  useEffect(() => {
+    let cancelled = false;
+    aiConfigStore.getPrivacySettings().then((next) => {
+      if (!cancelled) setPrivacy(next);
+    }).catch(() => {});
+    const unsubscribe = aiConfigStore.subscribePrivacySettings((next) => {
+      if (!cancelled) setPrivacy(next);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, []);
 
   // 键盘弹出/收起时平滑过渡底部避让高度；动画结束后若仍停在底部则对齐最新消息。
@@ -389,7 +418,7 @@ export function AssistantScreen({
   }, [summary.configured]);
 
   const showComposer = summary.configured && !legacyUnsupported;
-  const quickPrompts = buildQuickPrompts(caps, trunkSupported);
+  const quickPrompts = buildQuickPrompts(caps, trunkSupported, privacy.allowLocation === true);
   const hasConversation = state.messages.length > 0 || state.steps.length > 0 || state.pendingConfirmation !== null;
   const streamingMessage = state.messages.some((message) => message.streaming);
 
@@ -511,9 +540,7 @@ export function AssistantScreen({
                 <Text className="text-[12px] font-label font-semibold text-on-surface">本地隐私边界</Text>
               </View>
               {[
-                '车架号（VIN）与车牌号等车辆识别信息绝不发送给第三方大模型',
-                '精确 GPS 坐标与实时位置轨迹绝不发送给第三方大模型',
-                '账号登录凭据与本地会话令牌绝不发送给第三方大模型',
+                '完整车架号、车牌、令牌与蓝牙密钥永不外发；位置与 Wi-Fi 名称默认关闭，仅在设置中主动开启后按需提供',
                 '所有敏感控车动作必须经过人工二次确认方可执行',
               ].map((line, index) => (
                 <View key={line} className="flex-row items-start gap-2.5">

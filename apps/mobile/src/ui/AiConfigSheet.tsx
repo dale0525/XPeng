@@ -23,14 +23,16 @@
  * - 所有异常统一映射为脱敏中文，绝不回显原始异常文本或响应体。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import type {
-  AiConfigSummary,
-  AiErrorCode,
-  AiProviderConfig,
-  AiProviderPresetId,
-  AiReasoningEffort,
-  AiTestResult,
+import { AppState, Linking, NativeModules, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import {
+  DEFAULT_AI_PRIVACY_SETTINGS,
+  type AiConfigSummary,
+  type AiErrorCode,
+  type AiPrivacySettings,
+  type AiProviderConfig,
+  type AiProviderPresetId,
+  type AiReasoningEffort,
+  type AiTestResult,
 } from '@xpeng/protocol/src/ai-contracts';
 import {
   AI_PROVIDER_PRESETS,
@@ -44,10 +46,35 @@ import { normalizedHttpsOrigin } from '../core/ai/tool-engine';
 import { aiConfigStore } from '../core/ai-config-store';
 import { usePalette } from '../core/theme';
 import { Icon } from './icons';
-import { SectionLabel, SheetShell } from './components';
+import { HardwareSwitch, SectionLabel, SheetShell } from './components';
 import { SpinnerIcon } from './atoms';
 
 type TestFeedback = { kind: 'idle' | 'testing' | 'success' | 'failed'; text: string };
+
+/** 既有原生模块的只读权限查询（仅 permissionStatus，不触发任何系统弹窗）。 */
+interface WifiLocationPermissionNative {
+  permissionStatus(): Promise<{
+    granted?: boolean;
+    locationEnabled?: boolean;
+    precise?: boolean;
+  }>;
+}
+
+interface SystemPermissionStatus {
+  precise: boolean;
+  locationEnabled: boolean;
+}
+
+/** 仅更新单个隐私键，避免用旧快照补齐另一键。 */
+function withPrivacyValue(
+  current: AiPrivacySettings,
+  key: keyof AiPrivacySettings,
+  value: boolean,
+): AiPrivacySettings {
+  return key === 'allowLocation'
+    ? { ...current, allowLocation: value }
+    : { ...current, allowWifi: value };
+}
 
 /** AI 控制面错误码 → 脱敏中文文案（永不回显原始异常/响应体）。 */
 const TEST_ERROR_TEXT: Record<AiErrorCode, string> = {
@@ -136,8 +163,19 @@ export function AiConfigSheet({
   const [testing, setTesting] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [privacy, setPrivacy] = useState<AiPrivacySettings>({ ...DEFAULT_AI_PRIVACY_SETTINGS });
+  const [privacyError, setPrivacyError] = useState('');
+  const [privacyReady, setPrivacyReady] = useState(false);
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [permissionStatus, setPermissionStatus] = useState<SystemPermissionStatus | null>(null);
 
   const requestSeqRef = useRef(0);
+  const permissionSeqRef = useRef(0);
+  /** 最近一次已确认的持久化隐私状态：任何写入失败只能回滚到这里，不能用乐观旧值。 */
+  const confirmedPrivacyRef = useRef<AiPrivacySettings>({ ...DEFAULT_AI_PRIVACY_SETTINGS });
+  /** 同步写入锁：串行化隐私切换，防止同帧连点与订阅回包覆盖待写值。 */
+  const privacyWriteInFlightRef = useRef(false);
+  const privacyReadyRef = useRef(false);
   /** 同步互斥锁：防止同帧双击 / 跨按钮连点重入（state 异步更新前会穿透退栏）。 */
   const busyRef = useRef(false);
   /** 用户是否已手动编辑过表单：编辑期间不被外部摘要刷新覆盖。 */
@@ -181,6 +219,79 @@ export function AiConfigSheet({
     summary.reasoningEffort,
     invalidateInflight,
   ]);
+
+  // 只读权限检测：失败/模块缺失时不误报，且绝不调用 requestPermissions 弹系统框。
+  const refreshPermissionStatus = useCallback(async (): Promise<void> => {
+    const seq = permissionSeqRef.current + 1;
+    permissionSeqRef.current = seq;
+    const wifiLocation = (NativeModules as { XpengWifiLocation?: WifiLocationPermissionNative })
+      .XpengWifiLocation;
+    if (!wifiLocation || typeof wifiLocation.permissionStatus !== 'function') {
+      if (seq === permissionSeqRef.current) setPermissionStatus(null);
+      return;
+    }
+    try {
+      const raw = await wifiLocation.permissionStatus();
+      if (seq !== permissionSeqRef.current) return;
+      if (!raw || typeof raw !== 'object') {
+        setPermissionStatus(null);
+        return;
+      }
+      const precise = raw.precise ?? raw.granted === true;
+      setPermissionStatus({
+        precise: precise === true,
+        locationEnabled: raw.locationEnabled === true,
+      });
+    } catch {
+      if (seq === permissionSeqRef.current) setPermissionStatus(null);
+    }
+  }, []);
+
+  // 打开弹窗 / 回到前台时同步隐私开关与系统权限；订阅变化并在卸载/关窗时清理。
+  useEffect(() => {
+    if (!visible) {
+      privacyReadyRef.current = false;
+      setPrivacyReady(false);
+      return undefined;
+    }
+    let cancelled = false;
+    privacyReadyRef.current = false;
+    setPrivacyReady(false);
+    const syncFromStoreAndSystem = async (): Promise<void> => {
+      try {
+        const next = await aiConfigStore.getPrivacySettings();
+        if (!cancelled && !privacyWriteInFlightRef.current) {
+          confirmedPrivacyRef.current = { ...next };
+          setPrivacy({ ...next });
+        }
+      } catch {
+        // store 内部已 fail-closed 返回默认值，这里再兜一层避免未处理 rejection。
+      } finally {
+        if (!cancelled) {
+          privacyReadyRef.current = true;
+          setPrivacyReady(true);
+        }
+      }
+      if (!cancelled) await refreshPermissionStatus();
+    };
+    setPrivacyError('');
+    void syncFromStoreAndSystem();
+    const unsubscribe = aiConfigStore.subscribePrivacySettings((next) => {
+      // 写入锁内忽略订阅回包，避免旧快照覆盖正在提交的切换；写完成由写流程统一确认。
+      if (cancelled || privacyWriteInFlightRef.current) return;
+      const confirmed = { ...next };
+      confirmedPrivacyRef.current = confirmed;
+      setPrivacy(confirmed);
+    });
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void syncFromStoreAndSystem();
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      appStateSub.remove();
+    };
+  }, [visible, refreshPermissionStatus]);
 
   // 卸载时作废在途回包。
   useEffect(() => () => invalidateInflight(), [invalidateInflight]);
@@ -367,6 +478,49 @@ export function AiConfigSheet({
     }
   };
 
+  /** 隐私开关即时落盘：串行乐观更新，失败回滚到已确认值并给出温和内嵌提示；完全独立于表单校验与 API Key。 */
+  const togglePrivacy = async (key: keyof AiPrivacySettings, next: boolean): Promise<void> => {
+    if (privacyWriteInFlightRef.current || !privacyReadyRef.current) return;
+    privacyWriteInFlightRef.current = true;
+    setPrivacyBusy(true);
+    setPrivacy((current) => withPrivacyValue(current, key, next));
+    setPrivacyError('');
+    try {
+      const patch: Partial<AiPrivacySettings> =
+        key === 'allowLocation' ? { allowLocation: next } : { allowWifi: next };
+      const saved = await aiConfigStore.setPrivacySettings(patch);
+      const confirmed = { ...saved };
+      confirmedPrivacyRef.current = confirmed;
+      setPrivacy(confirmed);
+      if (confirmed.allowLocation || confirmed.allowWifi) void refreshPermissionStatus();
+    } catch {
+      // 绝不使用乐观旧值回滚：始终恢复最近一次持久化确认状态。
+      setPrivacy({ ...confirmedPrivacyRef.current });
+      setPrivacyError('隐私开关保存失败，已恢复原状态，请稍后重试');
+    } finally {
+      privacyWriteInFlightRef.current = false;
+      setPrivacyBusy(false);
+      setPrivacy({ ...confirmedPrivacyRef.current });
+    }
+  };
+
+  const anyPrivacyEnabled = privacy.allowLocation || privacy.allowWifi;
+  const missingPrecise = permissionStatus !== null && !permissionStatus.precise;
+  const locationDisabled = permissionStatus !== null && !permissionStatus.locationEnabled;
+  const showPermissionHint = anyPrivacyEnabled && (missingPrecise || locationDisabled);
+  const missingPermissionLabel =
+    missingPrecise && locationDisabled
+      ? '未授予精确定位权限，且系统定位总开关已关闭'
+      : missingPrecise
+        ? '未授予精确定位权限'
+        : '系统定位总开关已关闭';
+  const permissionImpactText =
+    privacy.allowLocation && privacy.allowWifi
+      ? '可能无法读取位置或 Wi-Fi 名称'
+      : privacy.allowLocation
+        ? '可能无法读取手机位置'
+        : '可能无法读取当前 Wi-Fi 名称';
+
   const statusColor =
     test.kind === 'success' ? palette['on-secondary-container'] : palette['on-error-container'];
   const statusBg = test.kind === 'success' ? palette['secondary-container'] : palette['error-container'];
@@ -380,6 +534,7 @@ export function AiConfigSheet({
       titleAccent
       height="92%"
       avoidKeyboard
+      largeCloseTarget
       right={
         <View
           testID="ai-config-status"
@@ -661,9 +816,125 @@ export function AiConfigSheet({
           </View>
         </View>
 
-        {/* 03 // 安全与隐私说明 */}
+        {/* 03 // 信息共享与隐私权限 */}
+        <View className="mb-5">
+          <SectionLabel>03 // 信息共享与隐私权限</SectionLabel>
+          <View className="rounded border border-outline-variant bg-surface-container-low overflow-hidden">
+            <View className="px-3.5 py-2.5 border-b border-outline-variant">
+              <View className="flex-row items-center justify-between gap-3">
+                <Text className="flex-1 text-[13px] font-body font-semibold text-on-surface">
+                  共享位置与室外天气
+                </Text>
+                <Pressable
+                  testID="ai-privacy-location-switch"
+                  onPress={() => {
+                    void togglePrivacy('allowLocation', !privacy.allowLocation);
+                  }}
+                  disabled={!privacyReady || privacyBusy}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: privacy.allowLocation, disabled: !privacyReady || privacyBusy }}
+                  accessibilityLabel="共享位置与室外天气"
+                  style={{ minHeight: 48, minWidth: 56, justifyContent: 'center' }}>
+                  <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                    <HardwareSwitch
+                      value={privacy.allowLocation}
+                      onChange={(next) => {
+                        void togglePrivacy('allowLocation', next);
+                      }}
+                      disabled={!privacyReady || privacyBusy}
+                      accessibilityLabel="共享位置与室外天气"
+                    />
+                  </View>
+                </Pressable>
+              </View>
+              <Text className="text-[11px] font-body text-on-surface-variant leading-relaxed mt-0.5">
+                开启后助手可查看车辆与手机位置、人车距离、常用地点，并按需以公里级粗略区域查询室外温度与天气；关闭时底层直接阻断
+              </Text>
+            </View>
+            <View className="px-3.5 py-2.5">
+              <View className="flex-row items-center justify-between gap-3">
+                <Text className="flex-1 text-[13px] font-body font-semibold text-on-surface">
+                  共享当前 Wi-Fi 名称
+                </Text>
+                <Pressable
+                  testID="ai-privacy-wifi-switch"
+                  onPress={() => {
+                    void togglePrivacy('allowWifi', !privacy.allowWifi);
+                  }}
+                  disabled={!privacyReady || privacyBusy}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: privacy.allowWifi, disabled: !privacyReady || privacyBusy }}
+                  accessibilityLabel="共享当前 Wi-Fi 名称"
+                  style={{ minHeight: 48, minWidth: 56, justifyContent: 'center' }}>
+                  <View pointerEvents="none" importantForAccessibility="no-hide-descendants">
+                    <HardwareSwitch
+                      value={privacy.allowWifi}
+                      onChange={(next) => {
+                        void togglePrivacy('allowWifi', next);
+                      }}
+                      disabled={!privacyReady || privacyBusy}
+                      accessibilityLabel="共享当前 Wi-Fi 名称"
+                    />
+                  </View>
+                </Pressable>
+              </View>
+              <Text className="text-[11px] font-body text-on-surface-variant leading-relaxed mt-0.5">
+                开启后助手可查看当前连接的 Wi-Fi 名称及是否命中自动解闭锁例外规则；受系统限制需已开启精确定位与定位开关
+              </Text>
+            </View>
+          </View>
+          {privacyError ? (
+            <View
+              testID="ai-privacy-error"
+              className="flex-row items-start gap-2 rounded border border-outline-variant px-3 py-2 mt-2"
+              style={{ backgroundColor: palette['warning-container'] }}>
+              <Text
+                className="text-[14px] font-icon mt-0.5"
+                style={{ color: palette['on-warning-container'] }}>
+                {Icon.info}
+              </Text>
+              <Text
+                className="flex-1 text-[11px] font-body leading-relaxed"
+                style={{ color: palette['on-warning-container'] }}>
+                {privacyError}
+              </Text>
+            </View>
+          ) : null}
+          {showPermissionHint ? (
+            <View
+              testID="ai-permission-hint"
+              className="flex-row items-start gap-2.5 rounded border border-outline-variant px-3 py-2.5 mt-2"
+              style={{ backgroundColor: palette['warning-container'] }}>
+              <Text
+                className="text-[16px] font-icon mt-0.5"
+                style={{ color: palette['on-warning-container'] }}>
+                {Icon.info}
+              </Text>
+              <View className="flex-1 min-w-0" style={{ gap: 6 }}>
+                <Text
+                  className="text-[11px] font-body leading-relaxed"
+                  style={{ color: palette['on-warning-container'] }}>
+                  {`${missingPermissionLabel}；开启的共享项${permissionImpactText}。`}
+                </Text>
+                <Pressable
+                  testID="ai-open-system-settings"
+                  onPress={() => {
+                    void Linking.openSettings().catch(() => {});
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="前往系统设置"
+                  className="self-start px-3 rounded border border-outline-variant items-center justify-center active:translate-y-[1px]"
+                  style={{ backgroundColor: palette['surface-container-low'], minHeight: 48 }}>
+                  <Text className="text-[11px] font-label text-on-surface">前往系统设置</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+
+        {/* 04 // 安全与隐私说明 */}
         <View>
-          <SectionLabel>03 // 安全与隐私说明</SectionLabel>
+          <SectionLabel>04 // 安全与隐私说明</SectionLabel>
           <View className="rounded border border-outline-variant bg-surface-container-low overflow-hidden">
             <View className="flex-row items-center justify-between px-3.5 py-2.5 border-b border-outline-variant">
               <Text className="text-[13px] font-body font-semibold text-on-surface">4 级控车安全边界</Text>
@@ -703,7 +974,7 @@ export function AiConfigSheet({
             })}
             <View className="bg-surface-dim px-3.5 py-2.5">
               <Text className="text-[10px] font-label text-on-surface-variant leading-relaxed">
-                永不发送给大模型：车架号 (VIN) · 车牌号 · 精确 GPS 坐标 · 登录凭据 · 会话令牌 · API 密钥
+                完整车架号、车牌、令牌与蓝牙密钥永不外发；位置与 Wi-Fi 名称默认关闭，仅在设置中主动开启后按需提供。API 密钥仅用于所选模型服务商接口鉴权，不写入对话内容或发往其他第三方
               </Text>
             </View>
           </View>
