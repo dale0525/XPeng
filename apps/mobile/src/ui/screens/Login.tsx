@@ -7,13 +7,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
 import {
-  KeyboardAvoidingView,
-  Platform,
+  Keyboard,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
+  type ScrollViewInstance,
   type TextInputInstance,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -23,6 +23,7 @@ import { usePalette, useScheme } from '../../core/theme';
 import { Keycap } from '../components';
 import { Icon } from '../icons';
 import { CaptchaModal } from '../SliderCaptcha';
+import { useKeyboardInputReveal, useKeyboardInset } from '../use-keyboard-inset';
 
 /**
  * 仅 `__DEV__` 条件引入演示模块：release 打包时 `__DEV__` 内联为 false，此三元
@@ -37,6 +38,7 @@ type Stage = 'phone' | 'code';
 
 export function LoginScreen(): React.JSX.Element {
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
   const palette = usePalette();
   const scheme = useScheme();
   const [phone, setPhone] = useState('');
@@ -53,6 +55,11 @@ export function LoginScreen(): React.JSX.Element {
   const flow = useRef<LoginFlow | null>(null);
   const phoneInput = useRef<TextInputInstance>(null);
   const codeInput = useRef<TextInputInstance>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const { onInputFocus, onInputBlur, onScroll, scheduleReveal } = useKeyboardInputReveal(
+    () => scrollRef.current,
+    keyboardInset,
+  );
   const placeholderColor = palette['on-surface-variant'];
 
   useEffect(() => {
@@ -78,6 +85,7 @@ export function LoginScreen(): React.JSX.Element {
     }
     setError('');
     setMessage('');
+    Keyboard.dismiss();
     setCaptcha('sms');
   }
 
@@ -107,6 +115,7 @@ export function LoginScreen(): React.JSX.Element {
     try {
       await flow.current.submitCode(value);
       setMessage('验证码通过');
+      Keyboard.dismiss();
       setCaptcha('login');
     } catch (e) {
       setError(describe(e));
@@ -155,15 +164,19 @@ export function LoginScreen(): React.JSX.Element {
   const codeDisabled = countdown > 0 || busy || !phoneReady;
 
   return (
-    <KeyboardAvoidingView
+    <View
       className="flex-1 bg-background"
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      style={{ paddingBottom: insets.bottom }}>
+      style={{ paddingBottom: Math.max(insets.bottom, keyboardInset) }}>
       <ScrollView
+        ref={scrollRef}
         className="flex-1"
         contentContainerClassName="px-6 pt-8 pb-6 flex-grow justify-between"
         keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}>
+        showsVerticalScrollIndicator={false}
+        onScroll={onScroll}
+        onLayout={scheduleReveal}
+        onContentSizeChange={scheduleReveal}
+        scrollEventThrottle={16}>
         <View>
           <View className="flex-row items-center justify-between mb-2">
             <Text className="text-[10px] font-label text-on-surface-variant tracking-widest">
@@ -192,6 +205,8 @@ export function LoginScreen(): React.JSX.Element {
               <View className="w-px h-5 bg-outline-variant mx-3" />
               <TextInput
                 ref={phoneInput}
+                onFocus={() => onInputFocus(phoneInput.current)}
+                onBlur={() => onInputBlur(phoneInput.current)}
                 value={phone}
                 onChangeText={onChangePhone}
                 editable={!busy}
@@ -210,6 +225,8 @@ export function LoginScreen(): React.JSX.Element {
             <View className="flex-row items-stretch gap-2">
               <TextInput
                 ref={codeInput}
+                onFocus={() => onInputFocus(codeInput.current)}
+                onBlur={() => onInputBlur(codeInput.current)}
                 value={code}
                 onChangeText={(value) => {
                   setCode(value);
@@ -282,7 +299,7 @@ export function LoginScreen(): React.JSX.Element {
         onError={() => setError('滑块验证未通过，请再拖一次')}
         onCancel={() => setCaptcha(null)}
       />
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 

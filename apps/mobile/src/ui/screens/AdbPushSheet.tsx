@@ -26,6 +26,8 @@ import {
   Text,
   TextInput,
   View,
+  type HostInstance,
+  type TextInputInstance,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePalette } from '../../core/theme';
@@ -61,6 +63,7 @@ import {
 } from '../../core/adb-push-state';
 import { Icon } from '../icons';
 import { Keycap, SheetShell } from '../components';
+import { useKeyboardInputReveal, useKeyboardInset } from '../use-keyboard-inset';
 
 let jobSeq = 0;
 let requestSeq = 0;
@@ -86,7 +89,18 @@ export function AdbPushSheet({
 }): React.JSX.Element {
   const palette = usePalette();
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
+  const listRef = useRef<FlatList<InstalledAppItem>>(null);
+  const { onInputFocus, onInputBlur, onScroll, scheduleReveal, reset } =
+    useKeyboardInputReveal(
+      () => listRef.current?.getNativeScrollRef() ?? null,
+      keyboardInset,
+    );
+  useEffect(() => {
+    reset();
+  }, [visible, reset]);
   const effectiveBottomInset = Math.max(bottomInset ?? insets.bottom ?? 0, 0);
+  const actionFooterPaddingBottom = keyboardInset > 0 ? 16 : Math.max(effectiveBottomInset, 16);
   const notificationAskedRef = useRef(false);
   const [dismissedShareKey, setDismissedShareKey] = useState<string | null>(null);
   const [state, setState] = useState(initialAdbPushState);
@@ -563,6 +577,8 @@ export function AdbPushSheet({
           onEditAlias={handleEditAlias}
           onManualInput={(text) => dispatch({ type: 'manual/input', text })}
           onManualConnect={handleManualConnect}
+          onInputFocus={onInputFocus}
+          onInputBlur={onInputBlur}
         />
       ) : (
         <ConnectedHeader
@@ -593,6 +609,8 @@ export function AdbPushSheet({
               onQuery={(text) => dispatch({ type: 'apps/query', text })}
               onLoad={handleLoadApps}
               onPickLocal={handlePickLocal}
+              onInputFocus={onInputFocus}
+              onInputBlur={onInputBlur}
             />
           ) : null}
 
@@ -712,8 +730,8 @@ export function AdbPushSheet({
     state.result !== null;
 
   return (
-    <SheetShell visible={visible} onClose={handleClose} title="车机应用安装（ADB）" titleAccent height="92%" largeCloseTarget>
-      <View className="flex-1">
+    <SheetShell visible={visible} onClose={handleClose} title="车机应用安装（ADB）" titleAccent height="92%" largeCloseTarget avoidKeyboard>
+      <View className="flex-1" onLayout={scheduleReveal}>
         {state.lastResultNotice ? (
           <View className="mx-4 mt-3 px-3 py-2 flex-row items-center gap-2 bg-surface-container-low">
             <View className="flex-1 gap-1">
@@ -730,6 +748,10 @@ export function AdbPushSheet({
           </View>
         ) : null}
         <FlatList
+          ref={listRef}
+          onScroll={onScroll}
+          onLayout={scheduleReveal}
+          scrollEventThrottle={16}
           data={listData}
           keyExtractor={(app) => app.packageName}
           renderItem={({ item }) => (
@@ -742,7 +764,11 @@ export function AdbPushSheet({
               onSelect={() => handleSelectApp(item)}
             />
           )}
-          ListHeaderComponent={<View className="gap-4 px-4 pt-3">{header}</View>}
+          ListHeaderComponent={
+            <View className="gap-4 px-4 pt-3" onLayout={scheduleReveal}>
+              {header}
+            </View>
+          }
           ListFooterComponent={<View className="gap-3 px-4 pb-4">{scrollFooter}</View>}
           onViewableItemsChanged={onViewableItemsChanged}
           viewabilityConfig={viewabilityConfig}
@@ -754,7 +780,7 @@ export function AdbPushSheet({
         {hasActionFooter ? (
           <View
             className="border-t border-outline-variant bg-surface-container px-4 pt-3 gap-3"
-            style={{ paddingBottom: Math.max(effectiveBottomInset, 16) }}>
+            style={{ paddingBottom: actionFooterPaddingBottom }}>
             {actionFooter}
           </View>
         ) : null}
@@ -807,6 +833,8 @@ function TargetSection({
   onEditAlias,
   onManualInput,
   onManualConnect,
+  onInputFocus,
+  onInputBlur,
 }: {
   state: AdbPushState;
   palette: Record<string, string>;
@@ -819,8 +847,12 @@ function TargetSection({
   onEditAlias: (host: string, port: number, alias: string) => Promise<boolean>;
   onManualInput: (text: string) => void;
   onManualConnect: () => void;
+  onInputFocus: (input: HostInstance | null) => void;
+  onInputBlur: (input: HostInstance | null) => void;
 }): React.JSX.Element {
   const manualParsed = parseHostPort(state.manualInput);
+  const aliasInputRef = useRef<TextInputInstance>(null);
+  const manualInputRef = useRef<TextInputInstance>(null);
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [aliasDraft, setAliasDraft] = useState('');
   const [aliasSaving, setAliasSaving] = useState(false);
@@ -950,6 +982,9 @@ function TargetSection({
                 {editing ? (
                   <View className="flex-row items-stretch gap-2 pl-2">
                     <TextInput
+                      ref={aliasInputRef}
+                      onFocus={() => onInputFocus(aliasInputRef.current)}
+                      onBlur={() => onInputBlur(aliasInputRef.current)}
                       value={aliasDraft}
                       onChangeText={setAliasDraft}
                       editable={!aliasSaving}
@@ -984,6 +1019,9 @@ function TargetSection({
         <SectionTitle>手动输入</SectionTitle>
         <View className="flex-row items-stretch gap-2">
           <TextInput
+            ref={manualInputRef}
+            onFocus={() => onInputFocus(manualInputRef.current)}
+            onBlur={() => onInputBlur(manualInputRef.current)}
             value={state.manualInput}
             onChangeText={onManualInput}
             keyboardType="numbers-and-punctuation"
@@ -1158,6 +1196,8 @@ function AppsControl({
   onQuery,
   onLoad,
   onPickLocal,
+  onInputFocus,
+  onInputBlur,
 }: {
   state: AdbPushState;
   palette: Record<string, string>;
@@ -1166,7 +1206,10 @@ function AppsControl({
   onQuery: (text: string) => void;
   onLoad: () => void;
   onPickLocal: () => void;
+  onInputFocus: (input: HostInstance | null) => void;
+  onInputBlur: (input: HostInstance | null) => void;
 }): React.JSX.Element | null {
+  const queryInputRef = useRef<TextInputInstance>(null);
   if (state.apps.status === 'loading') {
     return (
       <View className="flex-row items-center gap-2 px-2 py-4">
@@ -1206,6 +1249,9 @@ function AppsControl({
   return (
     <View className="gap-2">
       <TextInput
+        ref={queryInputRef}
+        onFocus={() => onInputFocus(queryInputRef.current)}
+        onBlur={() => onInputBlur(queryInputRef.current)}
         value={state.apps.query}
         onChangeText={onQuery}
         autoCapitalize="none"
