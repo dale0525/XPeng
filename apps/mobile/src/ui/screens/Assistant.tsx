@@ -44,6 +44,7 @@ import {
   composerSidePadding,
   isNearConversationBottom,
 } from '../assistant-composer-layout';
+import { AssistantMarkdown } from '../AssistantMarkdown';
 
 /** 步骤工具名 → 中文短标题（仅展示用途，引擎侧是唯一事实来源）。 */
 const TOOL_LABELS: Record<AiToolName, string> = {
@@ -247,11 +248,15 @@ function MessageBlock({ message }: { message: AiMessage }): React.JSX.Element {
       <Text className="text-[10px] font-label text-on-surface-variant tracking-wider tabular-nums">
         {`ASSISTANT // ${formatClock(message.createdAt)}`}
       </Text>
-      <View className="rounded-lg border border-outline-variant bg-surface-container-low px-3 py-2.5">
-        <View className="flex-row flex-wrap items-end">
-          <Text className="text-[13px] font-body text-on-surface">{message.content}</Text>
-          {message.streaming ? <StreamingCursor /> : null}
-        </View>
+      <View
+        className="rounded-lg border border-outline-variant bg-surface-container-low px-3 py-2.5"
+        style={{ minWidth: 0 }}>
+        <AssistantMarkdown content={message.content} />
+        {message.streaming ? (
+          <View className="flex-row items-end mt-0.5">
+            <StreamingCursor />
+          </View>
+        ) : null}
         {message.interrupted ? (
           <Text className="text-[10px] font-label text-on-surface-variant mt-1">已停止生成</Text>
         ) : null}
