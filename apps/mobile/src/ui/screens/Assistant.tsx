@@ -8,9 +8,20 @@
  * 零渐变阴影；明暗双主题只经 `--c-*` 语义 Token 与 `usePalette()`。
  */
 import { useEffect, useRef, useState } from 'react';
-import { Animated, AppState, Pressable, Text, TextInput, View } from 'react-native';
+import {
+  Animated,
+  AppState,
+  Easing,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+  type ScrollViewInstance,
+} from 'react-native';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type {
   AiConfigSummary,
   AiControllerState,
@@ -22,9 +33,17 @@ import type {
 import type { CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { usePalette } from '../../core/theme';
 import { Icon } from '../icons';
-import { ScreenScroll } from '../components';
 import { SpinnerIcon } from '../atoms';
 import { AiConfirmCard } from '../AiConfirmCard';
+import { useKeyboardInset } from '../use-keyboard-inset';
+import {
+  COMPOSER_INPUT_BOUNDS,
+  COMPOSER_INPUT_MIN_HEIGHT,
+  clampComposerInputHeight,
+  computeComposerLayout,
+  composerSidePadding,
+  isNearConversationBottom,
+} from '../assistant-composer-layout';
 
 /** 步骤工具名 → 中文短标题（仅展示用途，引擎侧是唯一事实来源）。 */
 const TOOL_LABELS: Record<AiToolName, string> = {
@@ -275,9 +294,30 @@ export function AssistantScreen({
   onGoControl: () => void;
 }): React.JSX.Element {
   const palette = usePalette();
+  const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState('');
+  const [inputHeight, setInputHeight] = useState(COMPOSER_INPUT_MIN_HEIGHT);
+  const [containerHeight, setContainerHeight] = useState(0);
   const [nowTick, setNowTick] = useState(Date.now());
   const [settledConfirm, setSettledConfirm] = useState<SettledConfirm | null>(null);
+  const keyboardInset = useKeyboardInset();
+  const effectiveBottomInset = keyboardInset > 0 ? keyboardInset : bottomOverlayInset;
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  /** 是否停在会话底部：只有停在底部时，内容/键盘变化才自动跟随最新消息。 */
+  const nearBottomRef = useRef(true);
+  /** 底部避让高度：键盘隐藏时让出 BottomNav（bottomOverlayInset），弹出时紧贴键盘上沿。 */
+  const bottomPadding = useRef(new Animated.Value(bottomOverlayInset)).current;
+  /**
+   * 布局使用的底部占用：底部占用增大时立即跟随目标；减小（收键盘）时保留较大的旧值，
+   * 直到 paddingBottom 动画完成后再放宽，避免长草稿在动画首帧提前展开导致溢出。
+   */
+  const [layoutBottomInset, setLayoutBottomInset] = useState(effectiveBottomInset);
+  const layoutBottomInsetRef = useRef(effectiveBottomInset);
+  const bottomAnimationSeqRef = useRef(0);
+  const renderBottomInset = Math.max(layoutBottomInset, effectiveBottomInset);
+  const composerLayout = computeComposerLayout(containerHeight, renderBottomInset);
+  const effectiveInputHeight = clampComposerInputHeight(inputHeight, composerLayout);
+  const composerPadding = composerSidePadding(insets.left, insets.right);
 
   const busy = state.status === 'thinking' || state.status === 'streaming' || state.status === 'tool_running';
   const awaiting = state.status === 'awaiting_confirmation';
@@ -298,6 +338,40 @@ export function AssistantScreen({
     });
     return () => sub.remove();
   }, []);
+
+  // 键盘弹出/收起时平滑过渡底部避让高度；动画结束后若仍停在底部则对齐最新消息。
+  // 收键盘期间布局继续按旧的大 inset 收敛，finished 后再放宽，避免提前撑开溢出。
+  useEffect(() => {
+    const target = effectiveBottomInset;
+    if (target > layoutBottomInsetRef.current) {
+      layoutBottomInsetRef.current = target;
+      setLayoutBottomInset(target);
+    }
+    const seq = ++bottomAnimationSeqRef.current;
+    const animation = Animated.timing(bottomPadding, {
+      toValue: target,
+      duration: 160,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    });
+    animation.start(({ finished }) => {
+      if (!finished || bottomAnimationSeqRef.current !== seq) return;
+      if (target < layoutBottomInsetRef.current) {
+        layoutBottomInsetRef.current = target;
+        setLayoutBottomInset(target);
+      }
+      if (nearBottomRef.current) scrollRef.current?.scrollToEnd({ animated: false });
+    });
+    return () => {
+      bottomAnimationSeqRef.current += 1;
+      animation.stop();
+    };
+  }, [bottomPadding, effectiveBottomInset]);
+
+  // 多行输入增高或小窗口收敛会压缩消息区视口：停在底部时继续对齐最新消息。
+  useEffect(() => {
+    if (nearBottomRef.current) scrollRef.current?.scrollToEnd({ animated: false });
+  }, [effectiveInputHeight]);
 
   // 切车即清除已结算确认历史（App 切车会同步清空控制器，这里兜底清本地记录）。
   useEffect(() => {
@@ -335,11 +409,36 @@ export function AssistantScreen({
     if (!text || busy || awaiting) return;
     onSend(text);
     setDraft('');
+    setInputHeight(COMPOSER_INPUT_MIN_HEIGHT);
   };
 
   return (
-    <View className="flex-1 bg-background">
-      <ScreenScroll bottomInset={bottomInset + 76}>
+    <Animated.View
+      className="flex-1 bg-background"
+      style={{ paddingBottom: bottomPadding }}
+      onLayout={(event) => {
+        const next = event.nativeEvent.layout.height;
+        setContainerHeight((prev) => (prev === next ? prev : next));
+      }}>
+      <ScrollView
+        ref={scrollRef}
+        className="flex-1 bg-background"
+        contentContainerClassName="px-4 pt-3"
+        contentContainerStyle={{ paddingBottom: Math.max(bottomInset - bottomOverlayInset, 12) }}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        scrollEventThrottle={16}
+        onScroll={(event) => {
+          const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+          nearBottomRef.current = isNearConversationBottom(
+            contentOffset.y,
+            contentSize.height,
+            layoutMeasurement.height,
+          );
+        }}
+        onContentSizeChange={() => {
+          if (nearBottomRef.current) scrollRef.current?.scrollToEnd({ animated: false });
+        }}>
         {/* 顶栏：清空对话（仅已配置且非老款不支持时）/ 打开模型设置（均 ≥ 44px） */}
         <View className="flex-row items-center justify-between mb-3">
           <View className="flex-row items-center gap-2">
@@ -578,20 +677,33 @@ export function AssistantScreen({
             )}
           </>
         )}
-      </ScreenScroll>
+      </ScrollView>
 
       {showComposer ? (
         <View
-          className="absolute left-0 right-0 px-4 py-2.5 bg-surface-container border-t border-outline-variant flex-row items-center gap-2.5"
-          style={{ bottom: bottomOverlayInset }}>
-          <View className="flex-1 h-11 rounded-lg border border-outline-variant bg-surface-dim px-3 flex-row items-center">
+          className="bg-surface-container border-t border-outline-variant flex-row items-end gap-2.5"
+          style={{
+            ...composerPadding,
+            paddingTop: composerLayout.verticalPadding,
+            paddingBottom: composerLayout.verticalPadding,
+          }}>
+          <View
+            className="flex-1 rounded-lg border border-outline-variant bg-surface-dim px-3 justify-center"
+            style={{ minHeight: composerLayout.minHeight }}>
             <TextInput
               testID="ai-input"
               value={draft}
               onChangeText={setDraft}
               editable={!busy && !awaiting}
-              onSubmitEditing={submit}
-              returnKeyType="send"
+              multiline
+              submitBehavior="newline"
+              onContentSizeChange={(event) => {
+                const next = clampComposerInputHeight(
+                  event.nativeEvent.contentSize.height,
+                  COMPOSER_INPUT_BOUNDS,
+                );
+                setInputHeight((prev) => (prev === next ? prev : next));
+              }}
               placeholder={
                 streamingMessage
                   ? '正在生成回复…'
@@ -600,7 +712,15 @@ export function AssistantScreen({
                     : '输入指令，如：开空调 24°C…'
               }
               placeholderTextColor={palette['on-surface-variant']}
-              className="flex-1 h-11 text-[13px] font-body text-on-surface"
+              className="text-[13px] font-body text-on-surface"
+              style={{
+                height: effectiveInputHeight,
+                maxHeight: composerLayout.maxHeight,
+                paddingVertical: 10,
+                paddingHorizontal: 0,
+                includeFontPadding: false,
+                textAlignVertical: effectiveInputHeight > composerLayout.minHeight ? 'top' : 'center',
+              }}
             />
           </View>
           {busy ? (
@@ -609,8 +729,8 @@ export function AssistantScreen({
               onPress={onStop}
               accessibilityRole="button"
               accessibilityLabel="停止生成"
-              className="h-11 px-3.5 rounded-lg flex-row items-center justify-center gap-1.5 active:translate-y-[1px]"
-              style={{ backgroundColor: palette.error }}>
+              className="px-3.5 rounded-lg flex-row items-center justify-center gap-1.5 active:translate-y-[1px]"
+              style={{ backgroundColor: palette.error, height: composerLayout.actionHeight }}>
               <View className="w-2.5 h-2.5 rounded-[1px]" style={{ backgroundColor: palette['on-error'] }} />
               <Text className="text-[13px] font-label font-bold" style={{ color: palette['on-error'] }}>
                 停止
@@ -623,9 +743,11 @@ export function AssistantScreen({
               disabled={!draft.trim() || awaiting}
               accessibilityRole="button"
               accessibilityLabel="发送指令"
-              className="w-11 h-11 rounded-lg items-center justify-center active:translate-y-[1px]"
+              className="rounded-lg items-center justify-center active:translate-y-[1px]"
               style={{
                 backgroundColor: palette.primary,
+                width: composerLayout.actionHeight,
+                height: composerLayout.actionHeight,
                 opacity: !draft.trim() || awaiting ? 0.45 : 1,
               }}>
               <Text className="text-[18px] font-icon" style={{ color: palette['on-primary'] }}>
@@ -635,6 +757,6 @@ export function AssistantScreen({
           )}
         </View>
       ) : null}
-    </View>
+    </Animated.View>
   );
 }

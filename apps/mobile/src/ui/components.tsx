@@ -11,9 +11,7 @@ import type { ReactNode } from 'react';
 import type * as React from 'react';
 import { useState } from 'react';
 import {
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   Text,
@@ -26,6 +24,7 @@ import type { BleV2UiState } from '../core/ble';
 import type { LinkState } from '../core/car';
 import { Icon, type IconName } from './icons';
 import { SpinnerIcon } from './atoms';
+import { useKeyboardInset } from './use-keyboard-inset';
 import {
   bluetoothStatusView,
   mqttStatusView,
@@ -635,6 +634,7 @@ export function SheetShell({
 }) {
   const scheme = useScheme();
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
 
   const panel = (
     <View
@@ -682,15 +682,11 @@ export function SheetShell({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View className="flex-1 justify-end bg-black/45" style={themeVars(scheme)}>
-        {avoidKeyboard ? (
-          <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-            style={{ flex: 1, justifyContent: 'flex-end' }}>
-            {panel}
-          </KeyboardAvoidingView>
-        ) : (
-          panel
-        )}
+        <View
+          className="flex-1 justify-end"
+          style={avoidKeyboard ? { paddingBottom: keyboardInset } : undefined}>
+          {panel}
+        </View>
       </View>
     </Modal>
   );

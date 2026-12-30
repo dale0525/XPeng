@@ -118,6 +118,7 @@ import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
 import { AdbPushSheet } from './src/ui/screens/AdbPushSheet';
 import { TrunkConfirmSheet } from './src/ui/screens/TrunkConfirmSheet';
 import { AssistantScreen } from './src/ui/screens/Assistant';
+import { useKeyboardInset } from './src/ui/use-keyboard-inset';
 import { AiConfigSheet } from './src/ui/AiConfigSheet';
 import { createAiController, testAiConnection } from './src/core/ai';
 import { aiConfigStore } from './src/core/ai-config-store';
@@ -320,6 +321,7 @@ export default function App() {
 
 function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
   const [session, setSession] = useState<SessionState>({ kind: 'loading' });
   const [tab, setTab] = useState<TabKey>('control');
   // ── AI 车控助手（Issue #37）：快照订阅 / 配置摘要 / 配置 Sheet 可见性 ──
@@ -2296,7 +2298,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         onCancel={() => setVehiclePickerVisible(false)}
         onSelect={pickVehicle}
       />
-      <BottomNav active={tab} onChange={setTab} insetBottom={insets.bottom} />
+      {keyboardInset > 0 ? null : <BottomNav active={tab} onChange={setTab} insetBottom={insets.bottom} />}
       <CustomCommandSheet
         visible={sheetVisible}
         selected={quickCommands}
