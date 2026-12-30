@@ -245,11 +245,12 @@ test('retry and reauth run through the injected timer, not JS setTimeout', async
   await settle(20);
   assert.equal(io.connects.length, 2, 'firing the injected retry must reconnect');
   assert.equal(takes, 2, 'reconnect re-authenticates');
-  // 手动触发重鉴权也要真的再握一次手。
+  // 手动触发重鉴权也要真的再握一次手，且重鉴权不得额外断开链路。
+  const closesBeforeReauth = io.closed;
   const fireReauth = reauthRun!;
   fireReauth();
   await settle(20);
   assert.equal(takes, 3, 'firing the injected reauth must re-authenticate without dropping the link');
-  assert.equal(io.closed, 0);
+  assert.equal(io.closed, closesBeforeReauth);
   await link.release();
 });

@@ -15,16 +15,28 @@ export class BlePreconditionError extends Error {}
 
 interface BleConnectBridge {
   permissionStatus(): Promise<BleConnectPermissions>;
-  connect(mac: string): Promise<void>;
+  connect(mac: string, options?: { signal?: AbortSignal; generation?: number }): Promise<void>;
 }
 
-export async function connectPreparedBle(bridge: BleConnectBridge, mac: string): Promise<void> {
+export async function connectPreparedBle(
+  bridge: BleConnectBridge,
+  mac: string,
+  options?: { signal?: AbortSignal; generation?: number },
+): Promise<void> {
+  const assertActive = (): void => {
+    if (options?.signal?.aborted) throw new Error('BLE connect cancelled');
+  };
+  assertActive();
   const status = await bridge.permissionStatus();
+  assertActive();
   if (!status.supported) throw new BlePreconditionError('BLE is not supported on this device');
   if (!status.granted) throw new BlePreconditionError('Bluetooth permission is required');
   if (!status.bluetoothEnabled) throw new BlePreconditionError('Bluetooth is switched off');
+  // 权限检查是异步的：其间 release() 已把代次作废/发出取消信号时，绝不再发起原生建连。
+  assertActive();
   // 必须走前向连接（`autoConnect=false`）：后台连接（`autoConnect=true`）不主动寻呼，
   // 只登记一个等待广播的连接，实测 45 秒内拿不到任何 onConnectionStateChange，然后被超时取消。
   // 原生模块的重试逻辑也只在 `autoConnect=false` 上验证成功过。
-  await bridge.connect(mac.toUpperCase());
+  await bridge.connect(mac.toUpperCase(), options);
+  assertActive();
 }

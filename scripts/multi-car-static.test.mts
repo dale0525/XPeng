@@ -152,8 +152,8 @@ test('ble switch clears every per-vehicle runtime value before preparing the nex
   assert.match(ble, /function scanChainStale/);
   assert.match(ble, /proximityMac !== mac\.toUpperCase\(\)/);
   // 云端兜底要带发起时那辆车。
-  assert.match(ble, /await cloudLock\(vin\)/);
-  assert.ok(!ble.includes('const ok = await cloudLock();'), '云端兜底缺 expectedVin');
+  assert.match(ble, /await cloudLock\(vin, \(\) => assertProximitySafeNow\(/);
+  assert.ok(!ble.includes('const ok = await cloudLock();'), '云端兜底缺 expectedVin 与本次守卫');
 });
 
 test('Android exports logs to Downloads via MediaStore and shares through FileProvider', () => {

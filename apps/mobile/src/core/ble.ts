@@ -1,5 +1,5 @@
 import { AppState, NativeEventEmitter, NativeModules } from 'react-native';
-import { type BleCommandOptions, type BleStage, type BleTransport } from '@xpeng/protocol/src/ble-session';
+import { type BleCommandOptions, type BleStage, type BleTransport, type BleTransportConnectOptions, type BleTransportDisconnectOptions } from '@xpeng/protocol/src/ble-session';
 import { BleLink, type BleLinkTimers } from '@xpeng/protocol/src/ble-link';
 import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protocol/src/bytes';
 import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
@@ -39,6 +39,7 @@ interface BleNative {
   scanTarget(mac: string, timeoutMs: number): Promise<BleScanTargetResult>;
   stopScan(): Promise<void>;
   connect(mac: string): Promise<void>;
+  connectTracked?(mac: string, generation: number): Promise<void>;
   connectProfile(
     mac: string,
     serviceUuid: string | null,
@@ -54,6 +55,7 @@ interface BleNative {
   /** AI agent 写帧的 origin 通道（可选：旧原生壳/旧 mock 无此方法）。 */
   writeWithOrigin?(mac: string, hex: string, origin: string, allowance: string | null): Promise<void>;
   disconnect(mac: string): Promise<void>;
+  disconnectTracked?(mac: string, generation: number): Promise<void>;
   startKeepAlive(text: string): Promise<void>;
   updateKeepAlive(text: string): Promise<void>;
   stopKeepAlive(): Promise<void>;
@@ -74,6 +76,7 @@ interface BleNative {
 }
 
 const bridge = NativeModules.XpengBle as BleNative;
+const rawBleBridge = bridge;
 
 /** 「哪些 WiFi / 地点附近不执行」要的定位与 WiFi 探针，独立原生模块见 XpengWifiLocationModule.kt。 */
 interface WifiLocationNative {
@@ -90,36 +93,111 @@ interface WifiLocationNative {
 const wifiBridge = NativeModules.XpengWifiLocation as WifiLocationNative;
 
 class NativeBleTransport implements BleTransport {
+  private allocateGeneration(): number {
+    do { this.fallbackGeneration += 1; } while (this.macByGeneration.has(this.fallbackGeneration));
+    return this.fallbackGeneration;
+  }
   private mac = '';
+  private expectedGeneration: number | undefined;
+  private fallbackGeneration = 0;
+  private readonly macByGeneration = new Map<number, string>();
   private emitter = new NativeEventEmitter(NativeModules.XpengBle);
   /** 本次 BLE 操作的操作级授权句柄；未设置时按 human 直写（旧路径零回归）。 */
   private grant?: BleOperationGrant;
+  /** 命令真正落桥前的同步拦截（自动动作复核）；抛错即取消本帧。 */
+  private preWriteGuard?: () => void;
   /** 累计发出的写帧数；executeV2 用它判断「本次操作是否一帧都没发出去」。 */
   writesSent = 0;
   setGrant(grant: BleOperationGrant | undefined) { this.grant = grant; }
-  async connect(mac: string) {
+  setPreWriteGuard(guard: (() => void) | undefined) { this.preWriteGuard = guard; }
+  async connect(mac: string, options?: BleTransportConnectOptions) {
     this.mac = mac.toUpperCase();
+    const connectOptions = options;
+    this.expectedGeneration = options?.generation;
+    // 用转发桥把代次/取消信号带进 connectPreparedBle，同时保留试穿单测的调用形态。
+    const bridge = {
+      permissionStatus: async () => {
+        if (connectOptions?.signal?.aborted) throw new Error('BLE connect cancelled');
+        const status = await rawBleBridge.permissionStatus();
+        if (connectOptions?.signal?.aborted) throw new Error('BLE connect cancelled');
+        return status;
+      },
+      connect: (target: string, opts?: { signal?: AbortSignal; generation?: number }) =>
+        this.connectNative(target, opts ?? connectOptions),
+    };
     await connectPreparedBle(bridge, mac);
   }
-  write(data: Uint8Array) {
+  private async connectNative(target: string, options?: BleTransportConnectOptions) {
+    const generation = options?.generation ?? this.allocateGeneration();
+    const mac = target.toUpperCase();
+    this.mac = mac;
+    this.expectedGeneration = generation;
+    this.macByGeneration.set(generation, mac);
+    if (options?.signal?.aborted) {
+      this.macByGeneration.delete(generation);
+      if (this.expectedGeneration === generation) this.expectedGeneration = undefined;
+      throw new Error('BLE connect cancelled');
+    }
+    try {
+      if (typeof rawBleBridge.connectTracked === 'function') {
+        await rawBleBridge.connectTracked(mac, generation);
+      } else {
+        await rawBleBridge.connect(mac);
+      }
+    } catch (error) {
+      if (this.macByGeneration.get(generation) === mac) this.macByGeneration.delete(generation);
+      if (this.expectedGeneration === generation) this.expectedGeneration = undefined;
+      throw error;
+    }
+    if (options?.signal?.aborted) {
+      await this.disconnect({ generation }).catch(() => {});
+      throw new Error('BLE connect cancelled');
+    }
+  }
+  async write(data: Uint8Array) {
+    this.preWriteGuard?.();
     this.writesSent += 1;
     // 有操作级 grant 时统一走其帧出口（human 直写，agent 需有效 grant + 帧级一次性标记）。
     const grant = this.grant;
-    if (grant) return writeBleOperationFrame(bridge, this.mac, toHex(data), grant);
-    return bridge.write(this.mac, toHex(data));
+    if (grant) return writeBleOperationFrame(rawBleBridge, this.mac, toHex(data), grant);
+    return rawBleBridge.write(this.mac, toHex(data));
   }
-  disconnect() { return bridge.disconnect(this.mac); }
+  async disconnect(options?: BleTransportDisconnectOptions) {
+    const generation = options?.generation ?? this.expectedGeneration;
+    const mac = (generation !== undefined ? this.macByGeneration.get(generation) : undefined) ?? this.mac;
+    try {
+      if (generation !== undefined && typeof rawBleBridge.disconnectTracked === 'function') {
+        await rawBleBridge.disconnectTracked(mac, generation);
+      } else {
+        await rawBleBridge.disconnect(mac);
+      }
+    } finally {
+      if (generation !== undefined) {
+        if (this.macByGeneration.get(generation) === mac) this.macByGeneration.delete(generation);
+        if (this.expectedGeneration === generation) this.expectedGeneration = undefined;
+      }
+    }
+  }
+  private acceptsEvent(event: { mac?: unknown; generation?: unknown }): boolean {
+    if (typeof event.mac !== 'string' || event.mac.toUpperCase() !== this.mac) return false;
+    if (this.expectedGeneration === undefined) return false;
+    if (event.generation !== this.expectedGeneration) return false;
+    return true;
+  }
   onData(callback: (data: Uint8Array) => void) {
     const sub = this.emitter.addListener('xpeng-ble-data', (value) => {
-      const event = value as unknown as { mac: string; hex: string };
-      if (event.mac.toUpperCase() === this.mac) callback(fromHex(event.hex));
+      const event = value as unknown as { mac?: string; hex?: string; generation?: number };
+      if (!this.acceptsEvent(event) || typeof event.hex !== 'string') return;
+      callback(fromHex(event.hex));
     });
     return () => sub.remove();
   }
   onDisconnect(callback: (reason: string) => void) {
     const sub = this.emitter.addListener('xpeng-ble-disconnect', (value) => {
-      const event = value as unknown as { mac: string; reason: string };
-      if (event.mac.toUpperCase() === this.mac) callback(event.reason);
+      const event = value as unknown as { mac?: string; reason?: string; generation?: number };
+      if (!this.acceptsEvent(event)) return;
+      if (typeof event.reason !== 'string') return;
+      callback(event.reason);
     });
     return () => sub.remove();
   }
@@ -254,6 +332,7 @@ const link = new BleLink(transport, authMaterialFor, {
   // 直接透传会让状态行显示「蓝牙连接已断开」而实际仍连着。
   onStage: (stage) => setOperationStage(stage === 'disconnected' && link.connected ? 'authenticated' : stage),
   isPermanentError: (error) => error instanceof BlePreconditionError,
+  onDiagnostic: (line) => { void bridge.logProximity(line); },
   onStateChange: (state) => {
     if (state.kind === 'connected') {
       syncKeepAlive();
@@ -291,15 +370,12 @@ const link = new BleLink(transport, authMaterialFor, {
     // 只处理并记录一次；真正重新连上才复位。
     if (state.kind === 'connected') {
       disconnectHandled = false;
-    } else if (state.kind !== 'connecting' && !disconnectHandled) {
+    } else if (state.kind !== 'connecting' && state.kind !== 'authenticating' && !disconnectHandled) {
       disconnectHandled = true;
       // 掉线是"为什么突然不判距了"的第一嫌疑，必须留痕。
-      void bridge.logProximity(`link dropped (state=${state.kind}), falling back to scan`);
+      void bridge.logProximity(`link dropped (state=${state.kind} gen=${link.generation}), falling back to scan`);
       linkFeedMac = null;
       void bridge.stopLinkRssiProbe().catch(() => {});
-      if (scanFeatureActive() && !scanRunning && proximityMac) {
-        void startScanUnlessSuppressed().catch(() => {});
-      }
       // 退回扫描态必须把常驻链路真正放掉。
       //
       // 原先只是"退回去扫描"，BleLink 仍 held=true，继续按退避每 10 s 重连一次；
@@ -309,8 +385,15 @@ const link = new BleLink(transport, authMaterialFor, {
       // 释放是安全的：hold() 会在下一次需要时重新建立。
       if (scanFeatureActive()) {
         disconnectHandled = true;
-        void link.release().catch(() => {});
-        void bridge.logProximity('released held link, staying on scan');
+        void (async () => {
+          await link.release().catch(() => {});
+          void bridge.logProximity('released held link, staying on scan');
+          if (scanFeatureActive() && !scanRunning && proximityMac && !link.holding) {
+            await resumeScanIfNeeded('link dropped').catch(() => {});
+          }
+        })();
+      } else if (!scanRunning && proximityMac) {
+        void resumeScanIfNeeded('link dropped').catch(() => {});
       }
     }
     publishState();
@@ -374,6 +457,7 @@ function readyState(): BleV2UiState {
   switch (state.kind) {
     case 'connected': return { phase: 'ready', label: '蓝牙钥匙已连接 · 保持中', connected: true };
     case 'connecting': return { phase: 'connecting', label: '正在连接车辆蓝牙', connected: false };
+    case 'authenticating': return { phase: 'authenticating', label: '正在进行数字钥匙认证', connected: true };
     case 'backoff': return {
       phase: 'backoff',
       label: `蓝牙连接已断开，${Math.round(state.retryInMs / 100) / 10} s 后重连`,
@@ -575,6 +659,8 @@ async function executeV2(options: BleV2CommandOptions) {
   operationStage = undefined;
   operationActive = true;
   transport.setGrant(grant);
+  // 最终写帧前同步复核：覆盖 async 检查与原生 send 之间的禁用/标定/切车/锁态/手动意图/车况变化。
+  transport.setPreWriteGuard?.(options.shouldAbort ? checkShouldAbort : undefined);
   operationAbort = controller;
   const generation = accountGeneration;
   const startedAt = Date.now();
@@ -621,6 +707,7 @@ async function executeV2(options: BleV2CommandOptions) {
     publishState();
     throw error;
   } finally {
+    transport.setPreWriteGuard?.(undefined);
     transport.setGrant(undefined);
     rawGrant.finish();
     operationAbort = undefined;
@@ -641,7 +728,8 @@ async function executeV2(options: BleV2CommandOptions) {
  * 连不上不算准备失败：物料已经在手，失败的是链路。混进 `prepareV2` 的异常分支
  * 会让 UI 报「蓝牙钥匙准备失败」，并把已经取到手的物料判成不可用。
  */
-async function holdLink(mac: string): Promise<void> {
+type HoldLinkOptions = { requestPermission?: boolean };
+async function holdLink(mac: string, options?: HoldLinkOptions): Promise<void> {
   if (rangingCollectorOnly) return;
   const vehicleGen = vehicleGeneration;
   const accountGen = accountGeneration;
@@ -649,11 +737,18 @@ async function holdLink(mac: string): Promise<void> {
   // 置 true；若不复位，本次从未连上就失败时 onStateChange 会跳过释放，BleLink
   // 就留在后台按退避无限重连（2026-12-06 18:19–19:35 空转 76.5 分钟）。
   disconnectHandled = false;
-  try {
-    // 常驻连接要先有蓝牙权限；在这里申请，用户不必先点一次车控再被要求授权。
-    await bridge.requestPermissions();
-  } catch (error) {
-    console.warn('[ble] 蓝牙权限申请失败:', error instanceof Error ? error.message : String(error));
+  // 统一前台合并权限逻辑：仅显式 enabled 请求才走合并申请，其余（prepare/前台恢复/
+  // 扫描到车/标定）只检查状态、绝不重复弹系统权限窗。
+  const permission = options?.requestPermission
+    ? await ensureBleScanPermission().catch(() => null)
+    : (await bridge.permissionStatus().catch(() => null)) ?? {
+      supported: true, granted: false, bluetoothEnabled: false, missing: [],
+    };
+  if (!permission?.granted) {
+    void bridge.logProximity(
+      `hold link skipped: permission not granted missing=${sanitizeMissingPermissions(permission?.missing)}`,
+    );
+    return;
   }
   // 权限弹窗能让用户停在这里几十秒：等它过去再判断，旧车的建链请求到此为止。
   if (vehicleChainStale(vehicleGen, accountGen)) return;
@@ -683,7 +778,8 @@ async function holdLink(mac: string): Promise<void> {
  */
 async function releaseHoldIfOwner(mac: string): Promise<void> {
   const state = link.current;
-  const owner = state.kind === 'connecting' || state.kind === 'connected' || state.kind === 'backoff'
+  const owner = state.kind === 'connecting' || state.kind === 'authenticating'
+    || state.kind === 'connected' || state.kind === 'backoff'
     ? state.mac
     : null;
   if (owner === null || owner !== mac.toUpperCase()) return;
@@ -838,6 +934,7 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
       result: `to=${redactor.hash(vehicle?.vin)} supported=${vehicle ? bleV2Supported(vehicle.vehicleTypeCode) : 'false'}`,
     }),
   );
+  rangingEnableSeq += 1;
   operationAbort?.abort(new Error('BLE V2 vehicle switched during operation'));
   operationAbort = undefined;
   operationError = undefined;
@@ -871,6 +968,8 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   proximityTracker = new ProximityTracker();
   calibration = null;
   suppression = DEFAULT_SUPPRESSION;
+  suppressionGeneration += 1;
+  preciseLocationKnown = null;
   vehicleMoving = null;
   vehicleMovingFlippedAt = null;
   vehicleNotInPark = null;
@@ -882,6 +981,8 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   trustedSafetyState = INITIAL_TRUSTED_SAFETY_STATE;
   vehicleStateRefreshedAt = 0;
   vehicleStateRefreshNotBefore = 0;
+  lastManualControl = null;
+  resetScanHitWindow();
   setContextState({ kind: 'idle' });
 
   await bridge.cancelKeepAliveTimers().catch(() => {});
@@ -963,6 +1064,11 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
   };
   const context = contexts.get(activeAccount(), vin);
   if (!context) throw new Error('BLE V2 vehicle context is not prepared');
+  // 手动/云端/AI/组件触发的 1=解锁 2=闭锁属于人工意图，记录后自动重试遇到反向手动操作即放弃。
+  if (typeof recordManualControl === 'function') {
+    if (commandCode === 1) recordManualControl('unlock');
+    else if (commandCode === 2) recordManualControl('lock');
+  }
   // 门为 false（总开关关闭）：不允许走蓝牙。落一条 disabled 回退诊断后抛错，路由随之走云端。
   if (currentVehicleTypeCode && !effectiveBleEnabled({ vehicleTypeCode: currentVehicleTypeCode })) {
     diagBleFallback({ reason: 'disabled', elapsedMs: Date.now() - startedAt });
@@ -979,13 +1085,29 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
     }
   }
   // 车根本不在广播：蓝牙这条路当前走不通，直接回退云端（终点落一条 outOfRange 诊断）。
-  if (!link.connected) {
+  // 已有常驻链路/连接中（含退避、认证）时绝不走两轮短扫，直接交给 executeV2 复用或即时补连。
+  if (!link.connected && !link.holding) {
     const inRange = await vehicleInBleRange(context.mac);
     // P0-2：扫描返回后先认回合取消，再判 outOfRange；取消绝不能被当成可回退云端的范围错误。
     checkShouldAbort();
     if (!inRange) {
       diagBleFallback({ reason: 'outOfRange', elapsedMs: Date.now() - startedAt });
       throw new BleOutOfRangeError('车辆不在蓝牙范围内');
+    }
+  }
+  // 持链认证中：手控绝不能被当成离车走两轮短扫（扫描还会抢占同一控制器/误报 outOfRange）。
+  // 先做有界等待认证结束再重检；仍未完成则明确报忙态，由路由按失败处理。
+  if (!link.connected && link.authenticating) {
+    void bridge.logProximity(`manual command waiting for link authentication`);
+    const deadline = Date.now() + 6000;
+    while (link.authenticating && Date.now() < deadline) {
+      checkShouldAbort();
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
+    checkShouldAbort();
+    if (link.authenticating) {
+      diagBleFallback({ reason: 'handshake', elapsedMs: Date.now() - startedAt });
+      throw new Error('BLE link authenticating');
     }
   }
   // 进入 executeV2（beginBleOperation 会消费派生票）前最后一次写前取消检查。
@@ -1025,6 +1147,8 @@ let calibration: ProximityCalibration | null = null;
  * 所以没配过的人不会为这个功能付任何耗电。
  */
 let suppression: ProximitySuppression = DEFAULT_SUPPRESSION;
+/** 例外规则代次：规则/定位权限变化即递增，最终写前同步复核据此拒绝旧快照。 */
+let suppressionGeneration = 0;
 let proximityEnabled = false;
 /**
  * 二代「只测距采集」实验模式运行态：与 proximityEnabled 相互独立。
@@ -1104,6 +1228,177 @@ function waitForProximityRetry(delayMs: number): Promise<void> {
 /** 永久性前置错误（权限/蓝牙关闭/设备不支持）重试与回滚都没有意义。 */
 function isPermanentProximityFailure(error: unknown): boolean {
   return error instanceof BlePreconditionError;
+}
+
+/** 单调手控意图序号：只取消「本动作启动之后」新增的手控，不误杀启动前/后续合法新动作。 */
+let manualControlSeq = 0;
+let lastManualControl: { action: ProximityAction; at: number; seq: number } | null = null;
+
+function recordManualControl(action: ProximityAction | null): void {
+  if (!action) return;
+  manualControlSeq += 1;
+  lastManualControl = { action, at: Date.now(), seq: manualControlSeq };
+  // 人工反向操作与旧自动动作结论相反，清掉沉降窗里的旧预期避免挡住新动作。
+  if (lastActionLock && lastActionLock.expectedLocked !== (action === 'lock')) {
+    lastActionLock = null;
+  }
+}
+
+type AutoActionContext = {
+  action: ProximityAction;
+  vin: string;
+  vehicleGen: number;
+  accountGen: number;
+  run: number;
+  startedAt: number;
+  manualSeqAtStart: number;
+  suppressionGenAtStart: number;
+};
+
+class ProximitySafetyBlockedError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`proximity safety blocked: ${reason}`);
+    this.name = 'ProximitySafetyBlockedError';
+    this.reason = reason;
+  }
+}
+
+function isProximitySafetyBlocked(error: unknown): error is ProximitySafetyBlockedError {
+  return error instanceof ProximitySafetyBlockedError
+    || (typeof error === 'object' && error !== null
+      && (error as { name?: unknown }).name === 'ProximitySafetyBlockedError'
+      && typeof (error as { reason?: unknown }).reason === 'string');
+}
+
+/** 固定异常分类：诊断只落固定 token，绝不透传任意异常原文或 MAC。 */
+function actionErrorCode(error: unknown): string {
+  if (isProximitySafetyBlocked(error)) return error.reason;
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error ?? '');
+  if (/timeout|超时/i.test(text)) return 'timeout';
+  if (/permission|denied|权限/i.test(text)) return 'permission_denied';
+  if (/cancel|abort/i.test(text)) return 'cancelled';
+  if (/not connected|未连接/i.test(text)) return 'not_connected';
+  if (/already running|busy/i.test(text)) return 'busy';
+  if (/not supported|unsupported/i.test(text)) return 'unsupported';
+  if (/disconnect|断连|断开/i.test(text)) return 'disconnected';
+  if (/auth|verify|handshake|hmac/i.test(text)) return 'auth_failed';
+  if (/out of range|不在蓝牙范围/i.test(text)) return 'out_of_range';
+  if (/material|no unused/i.test(text)) return 'material_unavailable';
+  if (/cloud|mqtt/i.test(text)) return 'cloud_error';
+  return 'error';
+}
+
+function createAutoActionContext(action: ProximityAction, vin: string, vehicleGen: number, accountGen: number, run: number): AutoActionContext {
+  return {
+    action,
+    vin,
+    vehicleGen,
+    accountGen,
+    run,
+    startedAt: Date.now(),
+    manualSeqAtStart: manualControlSeq,
+    suppressionGenAtStart: suppressionGeneration,
+  };
+}
+
+function autoActionStale(ctx: AutoActionContext): boolean {
+  return vehicleChainStale(ctx.vehicleGen, ctx.accountGen)
+    || proximityVin !== ctx.vin
+    || proximityRun !== ctx.run
+    || !proximityEnabled;
+}
+
+/** 单次自动动作的安全门控；初始尝试与每次重试前共用同一套判据。 */
+function proximityGateBlock(
+  action: ProximityAction,
+  now: number,
+): { reason: string; logReason: string } | null {
+  const moving = vehicleMoving;
+  const movingAge = moving ? now - moving.at : undefined;
+  const seated = vehicleSeated;
+  const seatAge = seated ? now - seated.at : undefined;
+  const notInPark = vehicleNotInPark;
+  const shiftAge = notInPark ? now - notInPark.at : undefined;
+  const movingFlipAge = vehicleMovingFlippedAt === null ? null : now - vehicleMovingFlippedAt;
+  const movingSettling = movingFlipAge !== null && movingFlipAge <= MOVING_FLIP_TRUST_MS;
+  const movingVerdict = movingSettling ? true : (moving?.moving ?? null);
+  const movingAgeArg = movingSettling ? 0 : movingAge;
+  const gate = action === 'unlock'
+    ? decideUnlockGate({
+        moving: movingVerdict,
+        ageMs: movingAgeArg,
+        driverSeated: seated?.seated ?? null,
+        seatAgeMs: seatAge,
+        notInPark: notInPark?.notInPark ?? null,
+        shiftAgeMs: shiftAge,
+      })
+    : decideLockGate({ moving: movingVerdict, ageMs: movingAgeArg });
+  if (gate !== 'block') return null;
+  const movingFresh = moving?.moving === true && (movingAge === undefined || movingAge <= MOVING_STATE_TTL_MS);
+  const seatFresh = seated?.seated === true && (seatAge === undefined || seatAge <= SEAT_STATE_TTL_MS);
+  const shiftFresh = notInPark?.notInPark === true && (shiftAge === undefined || shiftAge <= MOVING_STATE_TTL_MS);
+  if (movingSettling) return { reason: 'vehicle_moving_state_flipped', logReason: 'vehicle moving (state just flipped)' };
+  if (movingFresh) return { reason: 'vehicle_moving', logReason: 'vehicle moving' };
+  if (action === 'unlock' && seatFresh) return { reason: 'driver_seated', logReason: 'driver seated' };
+  if (action === 'unlock' && shiftFresh) return { reason: 'not_in_park', logReason: 'not in park' };
+  return { reason: 'vehicle_moving', logReason: 'vehicle moving' };
+}
+
+function knownLockedState(now: number): boolean | null {
+  if (!vehicleLocked) return null;
+  if (now - vehicleLocked.at > LOCK_STATE_TTL_MS) return null;
+  return vehicleLocked.locked;
+}
+
+/** 自动动作任一阶段共用的同步安全复核：归属/启用态、标定、手控时序、锁态前提、车况门控。 */
+function proximitySafetySyncBlocker(ctx: AutoActionContext, now: number = Date.now()): string | null {
+  if (autoActionStale(ctx)) return 'stale_or_disabled';
+  if (rangingCollectorOnly) return 'ranging_collector';
+  if (calibrating) return 'calibrating';
+  if (suppressionGeneration !== ctx.suppressionGenAtStart) return 'suppression_changed';
+  if (lastManualControl && lastManualControl.seq > ctx.manualSeqAtStart) {
+    return `manual_${lastManualControl.action}`;
+  }
+  const action = ctx.action;
+  const locked = knownLockedState(now);
+  if (action === 'unlock' && locked === false) return 'already_unlocked';
+  if (action === 'lock' && locked === true) return 'already_locked';
+  if (lastActionLock && now - lastActionLock.at <= LOCK_STATE_TTL_MS) {
+    if (action === 'unlock' && lastActionLock.expectedLocked === false) return 'already_unlocked';
+    if (action === 'lock' && lastActionLock.expectedLocked === true) return 'already_locked';
+  }
+  const gate = proximityGateBlock(action, now);
+  if (gate) return gate.reason;
+  return null;
+}
+
+/** 自动动作全路径统一安全复核：先同步判据，再异步抑制探测，返回后再次同步复核。 */
+async function proximitySafetyBlocker(ctx: AutoActionContext): Promise<string | null> {
+  const sync = proximitySafetySyncBlocker(ctx);
+  if (sync) return sync;
+  const suppressed = await isSuppressed();
+  if (suppressed !== null) return `suppressed_${suppressed}`;
+  return proximitySafetySyncBlocker(ctx, Date.now());
+}
+
+function assertProximitySafeNow(ctx: AutoActionContext): void {
+  const blocker = proximitySafetySyncBlocker(ctx);
+  if (blocker) throw new ProximitySafetyBlockedError(blocker);
+}
+
+function logAutoActionCancelled(action: ProximityAction, blocker: string, stage: string): void {
+  if (blocker === 'calibrating') {
+    void bridge.logProximity(`action=${action} abandoned: calibrating`);
+  } else if (blocker === 'vehicle_moving' || blocker === 'vehicle_moving_state_flipped') {
+    void bridge.logProximity(`action=${action} blocked: vehicle moving`);
+  } else if (blocker === 'driver_seated') {
+    void bridge.logProximity(`action=${action} blocked: driver seated`);
+  } else if (blocker === 'not_in_park') {
+    void bridge.logProximity(`action=${action} blocked: not in park`);
+  } else {
+    void bridge.logProximity(`action=${action} ${stage}: ${blocker}`);
+  }
 }
 /** 原生扫描是否真的在跑；与「开关是否打开」是两件事，不能互相代替。 */
 let scanRunning = false;
@@ -1217,7 +1512,7 @@ let vehicleSeatFlippedAt: number | null = null;
  * 这期间用户完全可能切了车——不核对就会把「锁 A 车」的意图发到 B 车上。注入方
  * （`App.tsx`）在真正下发前再比一次当前车 vin，对不上就直接放弃并返回 false。
  */
-let cloudLock: ((expectedVin: string) => Promise<boolean>) | null = null;
+let cloudLock: ((expectedVin: string, assertSafe: () => void) => Promise<boolean>) | null = null;
 
 /**
  * 周期拉一次车辆状态的通道（App 层用 carLink.readStatus 实现）。
@@ -1316,6 +1611,22 @@ async function isSuppressed(): Promise<'wifi' | 'place' | 'unknown' | null> {
   return suppressReason({ rules: suppression, ssid: null, location });
 }
 
+/** 停扫后的统一恢复入口：任何早退/异常/取消都必须按现有条件安全恢复扫描。 */
+async function recoverActionScan(stale: () => boolean, mac: string | undefined): Promise<void> {
+  if (!stale() && !calibrating) {
+    if (
+      decideScanDuringAction({
+        enabled: proximityEnabled,
+        foreground: appForeground,
+        hasMac: Boolean(mac),
+        linkHeld: link.holding,
+      }) === 'resume'
+    ) {
+      await resumeScanIfNeeded('action finished');
+    }
+  }
+}
+
 /** 一条靠近/离开动作：临时连一次、认证、发指令。失败只记录，不打断扫描环。 */
 /**
  * 发一条动作；失败按 RETRY_POLICY 重试。
@@ -1325,10 +1636,10 @@ async function isSuppressed(): Promise<'wifi' | 'place' | 'unknown' | null> {
  * nearby 置 false，于是**再也不重试**——用户看到的是"只解锁、从不闭锁"。
  * 闭锁恰好发生在信号最弱、人正走远的时刻，一次失败就放弃等于功能不成立。
  */
-async function runProximityActionWithRetry(action: ProximityAction, attempt = 1, run = proximityRun): Promise<void> {
-  const vin = proximityVin;
-  const vehicleGen = vehicleGeneration;
-  const accountGen = accountGeneration;
+async function runProximityActionWithRetry(action: ProximityAction, attempt = 1, run = proximityRun, ctx?: AutoActionContext): Promise<void> {
+  const vin = ctx?.vin ?? proximityVin;
+  const vehicleGen = ctx?.vehicleGen ?? vehicleGeneration;
+  const accountGen = ctx?.accountGen ?? accountGeneration;
   /** 这条动作链是否已经不再属于当前这辆车（切车 / 切号 / 判距目标被改）。 */
   const stale = (): boolean => vehicleChainStale(vehicleGen, accountGen) || proximityVin !== vin;
   // 归属/启用态检查：进入重试链（含云端兜底跨 >30s 后的回跳）前，动作必须仍属于
@@ -1347,6 +1658,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     void bridge.logProximity(`action=${action} abandoned: no target vin`);
     return;
   }
+  const activeCtx = ctx ?? createAutoActionContext(action, vin, vehicleGen, accountGen, run);
   const context = contexts.get(activeAccount(), vin);
   if (!context) {
     if (proximityRun === run) proximityBusy = false;
@@ -1354,49 +1666,84 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     return;
   }
   const mac = proximityMac;
-  if (scanRunning) {
-    scanRunning = false;
-    await bridge.stopProximityScan('action starting').catch(() => {});
+  let scanStopped = false;
+  try {
+    if (scanRunning) {
+      scanRunning = false;
+      scanStopped = true;
+      await Promise.resolve().then(() => bridge.stopProximityScan('action starting')).catch(() => {});
+    }
     // 停扫描期间切了车：这条动作属于旧车，立即中止（不能把 A 车的解/闭锁发到 B 车）。
-    if (stale()) {
+    if (scanStopped && stale()) {
       if (proximityRun === run) proximityBusy = false;
       void bridge.logProximity(`action=${action} abandoned: vehicle switched`);
       return;
     }
-  }
-  let failed = false;
-  let message = '';
+    // 首次/每次重试真正下发前统一完整安全复核（锁态/主驾/P 档/行驶/抑制/手控时序/标定/归属）。
+    const attemptBlocker = await proximitySafetyBlocker(activeCtx);
+    if (attemptBlocker !== null) {
+      logAutoActionCancelled(action, attemptBlocker, `attempt ${attempt} cancelled`);
+      if (proximityRun === run) proximityBusy = false;
+      if (
+        attemptBlocker !== 'stale_or_disabled'
+        && !(action === 'unlock' && attemptBlocker === 'already_unlocked')
+        && !(action === 'lock' && attemptBlocker === 'already_locked')
+        && !stale()
+        && proximityRun === run
+      ) {
+        proximityTracker.markActionFailed(action);
+      }
+      return;
+    }
+    let failed = false;
   let lastError: unknown = null;
+  let cancelledReason: string | null = null;
+  let safetyAbort: string | null = null;
+  // executeV2 在取材/握手/命令写帧前多次调用；transport.write 的最后一次求值即最终写前同步拦截。
+  const shouldAbort = (): boolean => {
+    const blocker = proximitySafetySyncBlocker(activeCtx);
+    if (blocker) {
+      safetyAbort = blocker;
+      return true;
+    }
+    return false;
+  };
   try {
-    await executeV2({ ...context, commandCode: action === 'unlock' ? 1 : 2 });
+    await executeV2({ ...context, commandCode: action === 'unlock' ? 1 : 2, shouldAbort });
     // 认证与下发可能跨数秒：切车后这条指令已发到旧车，结果只能丢弃。
     if (stale()) {
       void bridge.logProximity(`action=${action} result dropped: vehicle switched`);
       return;
     }
     void bridge.logProximity(`action=${action} ok${attempt > 1 ? ` (retry ${attempt - 1})` : ''}`);
-    // 动作成功后立刻清空旧车锁缓存并开启短沉降窗，同时让续期时间戳过期以便补拉真值。
-    //
-    // 只清 vehicleStateRefreshedAt 不够：2026-11-27 22:17 实测蓝牙解锁在 54.491 成功，
-    // 但 54.022 刚进来的旧 lock=1 仍留在缓存里、云端 lock=0 要滞后 2.4 s 才到，
-    // 导致下一轮 calibrate 立刻把判距器翻回未解锁，3 秒后连解第二次。
     markActionLockSettling(action);
   } catch (error) {
-    failed = true;
-    lastError = error;
-    message = error instanceof Error ? error.message : String(error);
-    void bridge.logProximity(`action=${action} failed: ${message}`);
+    if (safetyAbort !== null) {
+      cancelledReason = safetyAbort;
+    } else if (isProximitySafetyBlocked(error)) {
+      cancelledReason = error.reason;
+    } else {
+      failed = true;
+      lastError = error;
+      void bridge.logProximity(`action=${action} failed: ${actionErrorCode(error)}`);
+    }
   } finally {
     // 恢复判距；重试期间也要恢复，否则下一次靠近就再也不会触发。
-    // 切车后不能拿旧车的 mac 重启扫描/开探针：那是把旧车重新拉回扫描环。
-    if (!stale()) {
-      if (decideScanDuringAction({ enabled: proximityEnabled, foreground: appForeground, hasMac: Boolean(mac), linkHeld: link.connected }) === 'resume') {
-        scanRunning = true;
-        await bridge.startProximityScan(mac!).catch(() => { scanRunning = false; });
-      }
-    }
+    await recoverActionScan(stale, mac);
   }
   if (stale()) return;
+  if (cancelledReason !== null) {
+    void bridge.logProximity(`action=${action} cancelled before send: ${cancelledReason}`);
+    if (proximityRun === run) proximityBusy = false;
+    if (
+      cancelledReason !== 'stale_or_disabled'
+      && !(action === 'unlock' && cancelledReason === 'already_unlocked')
+      && !(action === 'lock' && cancelledReason === 'already_locked')
+    ) {
+      proximityTracker.markActionFailed(action);
+    }
+    return;
+  }
   if (!failed) {
     // 自动锁车成功要告诉用户：这是发生在后台、人已经走开的动作，不给反馈的话
     // 用户无法确认车到底锁没锁（2026-11-15 就是因为没有反馈，只能掏出官方 App 核对）。
@@ -1412,33 +1759,57 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     // 云端兜底可能跨十几秒（补连 + 下发 + 等回执）。先确认仍属于本轮，再恢复忙锁：
     // TTL 可能已经过期，只更新时间戳而不恢复 proximityBusy 会让入口提前放行。
     if (stale() || proximityRun !== run || !proximityEnabled) return;
+    const preCloudBlocker = await proximitySafetyBlocker(activeCtx);
+    if (preCloudBlocker !== null) {
+      void bridge.logProximity(`action=lock cancelled before cloud send: ${preCloudBlocker}`);
+      if (proximityRun === run) proximityBusy = false;
+      if (preCloudBlocker !== 'stale_or_disabled' && preCloudBlocker !== 'already_locked') {
+        proximityTracker.markActionFailed('lock');
+      }
+      return;
+    }
     proximityBusy = true;
     proximityBusyAt = Date.now();
+    let cloudResult: boolean | null = null;
+    let cloudBlocked: string | null = null;
+    let cloudError: unknown = null;
     try {
-      // 把发起时那一辆车带进去：云端兜底会跨几秒的 await（补连 + 下发 + 回执），
-      // 这期间用户切了车的话，注入方会拒发，不会把「锁 A 车」落到 B 车上。
-      const ok = await cloudLock(vin);
-      if (stale() || proximityRun !== run || !proximityEnabled) {
-        if (proximityRun === run) proximityBusy = false;
-        return;
-      }
-      if (ok) {
-        void bridge.logProximity('action=lock ok (cloud fallback)');
-        void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
-        // 同上：云端锁成功也要立刻清缓存并进入沉降窗，否则会连续重复下发。
-        markActionLockSettling('lock');
-        // 云端兜底成功也是操作成功：executeV2 失败时留下的 operationError 不清，
-        // uiState() 会恒返回 phase:'error'，走远后蓝牙状态一直显示「异常」。
-        operationError = undefined;
-        publishState();
-        return;
-      }
-      void bridge.logProximity('action=lock cloud fallback failed');
+      // 把发起时那一辆车与本次调用的同步守卫一起传进去：云端兜底会跨几秒 await，
+      // 注入方必须在真正 send 前调用本次闭包，交叠轮次绝不共享/清空守卫。
+      const ok = await cloudLock(vin, () => assertProximitySafeNow(activeCtx));
+      cloudResult = ok;
     } catch (error) {
-      void bridge.logProximity(
-        `action=lock cloud fallback error: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      if (isProximitySafetyBlocked(error)) cloudBlocked = error.reason;
+      else cloudError = error;
     }
+    if (stale() || proximityRun !== run || !proximityEnabled) {
+      if (proximityRun === run) proximityBusy = false;
+      return;
+    }
+    if (cloudBlocked !== null) {
+      void bridge.logProximity(`action=lock cancelled before cloud send: ${cloudBlocked}`);
+      if (proximityRun === run) proximityBusy = false;
+      if (cloudBlocked !== 'stale_or_disabled' && cloudBlocked !== 'already_locked') {
+        proximityTracker.markActionFailed('lock');
+      }
+      return;
+    }
+    if (cloudError !== null) {
+      void bridge.logProximity(`action=lock cloud fallback error: ${actionErrorCode(cloudError)}`);
+    }
+    const ok = cloudResult === true;
+    if (ok) {
+      void bridge.logProximity('action=lock ok (cloud fallback)');
+      void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
+      // 同上：云端锁成功也要立刻清缓存并进入沉降窗，否则会连续重复下发。
+      markActionLockSettling('lock');
+      // 云端兜底成功也是操作成功：executeV2 失败时留下的 operationError 不清，
+      // uiState() 会恒返回 phase:'error'，走远后蓝牙状态一直显示「异常」。
+      operationError = undefined;
+      publishState();
+      return;
+    }
+    void bridge.logProximity('action=lock cloud fallback failed');
   }
   // 闭锁重试前若人又回到附近，放弃：不能把人锁在车边。
   // 不再把"车解锁"当成"人回到车边"：车锁着也可能是人站在车旁正准备解锁，
@@ -1469,17 +1840,39 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
   // 重试归属判据只能按轮次：等待后 proximityBusy 必然仍为 true（本链自己持有），
   // 用 proximityBusyActive() 会把本轮自己的重试挡死（原实现的死代码）。
   if (!shouldRetryRun({ run, activeRun: proximityRun, stale: stale(), enabled: proximityEnabled })) return;
+  // 每轮重试都必须重新完整复核安全前置（锁态/主驾/P 档/静止/抑制/手动冲突/标定），
+  // 不能只凭首次触发时的快照盲重发：期间车已被手动解锁或用户已接管时必须放弃。
+  const retryBlocker = await proximitySafetyBlocker(activeCtx);
+  if (retryBlocker !== null) {
+    void bridge.logProximity(`action=${action} retry #${attempt} cancelled: ${retryBlocker}`);
+    if (proximityRun === run) proximityBusy = false;
+    if (
+      retryBlocker !== 'stale_or_disabled'
+      && !(action === 'unlock' && retryBlocker === 'already_unlocked')
+      && !(action === 'lock' && retryBlocker === 'already_locked')
+      && !stale()
+      && proximityRun === run
+      && !isPermanentProximityFailure(lastError)
+    ) {
+      proximityTracker.markActionFailed(action);
+    }
+    return;
+  }
   proximityBusy = true;
   proximityBusyAt = Date.now();
-  try {
-    await runProximityActionWithRetry(action, attempt + 1, run);
+    try {
+      await runProximityActionWithRetry(action, attempt + 1, run, activeCtx);
+    } finally {
+      if (proximityRun === run) proximityBusy = false;
+    }
   } finally {
-    if (proximityRun === run) proximityBusy = false;
+    if (scanStopped) await recoverActionScan(stale, mac);
   }
 }
 
 async function runProximityAction(action: ProximityAction, triggerRssi: number | null = null): Promise<void> {
   if (rangingCollectorOnly) return;
+  if (calibrating) return;
   if (proximityBusyActive()) return;
   const vin = proximityVin;
   if (!vin) return;
@@ -1492,68 +1885,21 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
   proximityBusy = true;
   proximityBusyAt = Date.now();
   const run = ++proximityRun;
+  // 动作启动即固化时间戳/手控序号：仅取消「本动作启动之后」的新增手控意图。
+  const autoCtx = createAutoActionContext(action, vin, vehicleGen, accountGen, run);
   // release 包下 JS 的 console.warn 不进 logcat，触发链只能靠原生打点观察。
   void bridge.logProximity(`action=${action} start`);
   const mac = proximityMac;
-  const suppressed = await isSuppressed();
+  // 首次动作同样走完整安全复核（抑制/标定/锁态/车况/手控/归属），不再只查抑制与行驶。
+  const initialBlocker = await proximitySafetyBlocker(autoCtx);
   // 等 WiFi / 定位那几秒里切了车：这条动作属于旧车，忙锁也要自己复位。
-  if (stale()) {
+  if (stale() || initialBlocker === 'stale_or_disabled') {
     if (proximityRun === run) proximityBusy = false;
     void bridge.logProximity(`action=${action} abandoned: vehicle switched`);
     return;
   }
-  if (suppressed !== null) {
-    // 兜底：抑制条件在扫描期间也可能变（比如中途连上了名单里的 WiFi），那时扫描
-    // 已经在跑，只有这里能拦住。正常路径下被抑制时扫描根本不会启动。
-    void bridge.logProximity(`action=${action} skipped by ${suppressed}`);
-    if (proximityRun === run) proximityBusy = false;
-    return;
-  }
-  // 行驶门控：车在动时人不可能站在车旁，**解锁与闭锁都不做**。
-  // 这是语义判断，不受多径/漏扫/坐标系影响，是本功能里最可靠的一条判据。
-  // 闭锁也挡的理由：车开走时信号本来就在快速变弱，容易被误判成"人走远了"而误锁，
-  // 而人根本没走——这时锁车没有意义，还可能打断正在进行的其他车控。
-  const movingNow = Date.now();
-  const moving = vehicleMoving;
-  const movingAge = moving ? movingNow - moving.at : undefined;
-  const seated = vehicleSeated;
-  const seatAge = seated ? movingNow - seated.at : undefined;
-  const notInPark = vehicleNotInPark;
-  const shiftAge = notInPark ? movingNow - notInPark.at : undefined;
-  // 刚翻转的行驶状态不可信，此时**保守地按"在动"拦住**，而不是当成"没在动"或
-  // "不知道"放行。2026-12-01 21:29:30 实测：车端在真实行驶快照（speed=3.4、
-  // shift=1）之后 68 ms 补推了一条查询前的旧快照（speed=0、shift=4、igon=0），
-  // 把它当真值就在 17 km/h 行驶中解锁了。行驶中误解锁会直接伤人，是这里唯一
-  // 值得用"宁可漏解、不可误开"换取的场景。
-  const movingFlipAge = vehicleMovingFlippedAt === null ? null : movingNow - vehicleMovingFlippedAt;
-  const movingSettling = movingFlipAge !== null && movingFlipAge <= MOVING_FLIP_TRUST_MS;
-  const movingVerdict = movingSettling ? true : (moving?.moving ?? null);
-  const movingAgeArg = movingSettling ? 0 : movingAge;
-  const gate = action === 'unlock'
-    ? decideUnlockGate({
-        moving: movingVerdict,
-        ageMs: movingAgeArg,
-        driverSeated: seated?.seated ?? null,
-        seatAgeMs: seatAge,
-        notInPark: notInPark?.notInPark ?? null,
-        shiftAgeMs: shiftAge,
-      })
-    : decideLockGate({ moving: movingVerdict, ageMs: movingAgeArg });
-  if (gate === 'block') {
-    // 四种否决要分开记：行驶中、翻转保护、人坐在驾驶位、非 P 档是不同原因，事后排查不能混。
-    const movingFresh = moving?.moving === true && (movingAge === undefined || movingAge <= MOVING_STATE_TTL_MS);
-    const seatFresh = seated?.seated === true && (seatAge === undefined || seatAge <= SEAT_STATE_TTL_MS);
-    const shiftFresh = notInPark?.notInPark === true && (shiftAge === undefined || shiftAge <= MOVING_STATE_TTL_MS);
-    const why = movingSettling
-      ? 'vehicle moving (state just flipped)'
-      : movingFresh
-        ? 'vehicle moving'
-        : action === 'unlock' && seatFresh
-          ? 'driver seated'
-          : action === 'unlock' && shiftFresh
-            ? 'not in park'
-            : 'vehicle moving';
-    void bridge.logProximity(`action=${action} blocked: ${why}`);
+  if (initialBlocker !== null) {
+    logAutoActionCancelled(action, initialBlocker, 'cancelled');
     if (proximityRun === run) proximityBusy = false;
     return;
   }
@@ -1568,13 +1914,19 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
     proximityBusy = true;
     proximityBusyAt = Date.now();
     let cloudOk = false;
+    let cloudBlocked: string | null = null;
+    let cloudError: unknown = null;
+    const preCloudBlocker = await proximitySafetyBlocker(autoCtx);
+    if (preCloudBlocker !== null) {
+      void bridge.logProximity(`action=lock cancelled before cloud send: ${preCloudBlocker}`);
+      if (proximityRun === run) proximityBusy = false;
+      return;
+    }
     try {
-      cloudOk = await cloudLock(vin);
+      cloudOk = await cloudLock(vin, () => assertProximitySafeNow(autoCtx));
     } catch (error) {
-      void bridge.logProximity(
-        `action=lock cloud first error: ${error instanceof Error ? error.message : String(error)} -> ble fallback`,
-      );
-      cloudOk = false;
+      if (isProximitySafetyBlocked(error)) cloudBlocked = error.reason;
+      else cloudError = error;
     }
     // 归属/启用态检查（成功分支与转 BLE 前都必过）：切车/切号/关开关或已起新一轮 →
     // 放弃，不并发、不乱序、关开关后不再强发。归属自己时才释放忙锁。
@@ -1582,6 +1934,15 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
       if (proximityRun === run) proximityBusy = false;
       void bridge.logProximity('action=lock cloud first abandoned: stale/superseded/disabled');
       return;
+    }
+    if (cloudBlocked !== null) {
+      void bridge.logProximity(`action=lock cancelled before cloud send: ${cloudBlocked}`);
+      if (proximityRun === run) proximityBusy = false;
+      return;
+    }
+    if (cloudError !== null) {
+      void bridge.logProximity(`action=lock cloud first error: ${actionErrorCode(cloudError)} -> ble fallback`);
+      cloudOk = false;
     }
     if (cloudOk) {
       void bridge.logProximity('action=lock ok (cloud first)');
@@ -1599,21 +1960,58 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
   }
   // 建连前必须停扫描：实测扫描在跑时 GATT 建连直接吃 `133`
   // (GATT_CONN_FAIL_ESTABLISH)，重试也落在同一窗口里失败。两者共用同一个控制器。
-  if (scanRunning) {
-    scanRunning = false;
-    await bridge.stopProximityScan('action starting').catch(() => {});
-    // 停扫描那一下也可能碰上切车：此处再拦一道，不把旧车的动作发出去。
-    if (stale()) {
-      if (proximityRun === run) proximityBusy = false;
-      void bridge.logProximity(`action=${action} abandoned: vehicle switched`);
-      return;
-    }
-  }
+  let scanStopped = false;
   try {
-    await runProximityActionWithRetry(action, 1, run);
+    if (scanRunning) {
+      scanRunning = false;
+      scanStopped = true;
+      await Promise.resolve().then(() => bridge.stopProximityScan('action starting')).catch(() => {});
+      // 停扫描那一下也可能碰上切车：此处再拦一道，不把旧车的动作发出去。
+      if (stale()) {
+        if (proximityRun === run) proximityBusy = false;
+        void bridge.logProximity(`action=${action} abandoned: vehicle switched`);
+        return;
+      }
+    }
+    await runProximityActionWithRetry(action, 1, run, autoCtx);
   } finally {
+    if (scanStopped) await recoverActionScan(stale, mac);
     if (proximityRun === run) proximityBusy = false;
   }
+}
+
+const SCAN_HIT_SUMMARY_ROUNDS = 20;
+let scanHitWindow = {
+  rounds: 0,
+  targetHits: 0,
+  allHits: 0,
+  rssiMin: null as number | null,
+  rssiMax: null as number | null,
+};
+
+function resetScanHitWindow(): void {
+  scanHitWindow = { rounds: 0, targetHits: 0, allHits: 0, rssiMin: null, rssiMax: null };
+}
+
+/** 低频扫描命中汇总：只记轮数/命中数/RSSI 区间，绝不写设备地址或 MAC。 */
+function recordScanHitSummary(rssi: number | null, rawHits: number | undefined): void {
+  const w = scanHitWindow;
+  w.rounds += 1;
+  w.allHits += typeof rawHits === 'number' && Number.isFinite(rawHits) && rawHits > 0
+    ? Math.trunc(rawHits) : 0;
+  if (typeof rssi === 'number') {
+    w.targetHits += 1;
+    w.rssiMin = w.rssiMin === null ? rssi : Math.min(w.rssiMin, rssi);
+    w.rssiMax = w.rssiMax === null ? rssi : Math.max(w.rssiMax, rssi);
+  }
+  if (w.rounds < SCAN_HIT_SUMMARY_ROUNDS) return;
+  if (w.targetHits > 0 || w.allHits > 0) {
+    void bridge.logProximity(
+      `scan hits summary: win=${w.rounds} target=${w.targetHits} all=${w.allHits} ` +
+      `rssi=${w.rssiMin === null ? '?' : w.rssiMin}..${w.rssiMax === null ? '?' : w.rssiMax}`,
+    );
+  }
+  resetScanHitWindow();
 }
 
 const proximityEmitter = new NativeEventEmitter(NativeModules.XpengBle);
@@ -1623,6 +2021,7 @@ proximityEmitter.addListener('xpeng-ble-proximity-rssi', (value) => {
   if (calibrating) return;
   if (!scanFeatureActive() || !proximityMac) return;
   if (event.mac.toUpperCase() !== proximityMac) return;
+  recordScanHitSummary(event.rssi, event.hits);
   if (rangingCollectorOnly) {
     recordRangingRound(event.rssi);
     return;
@@ -1634,7 +2033,13 @@ proximityEmitter.addListener('xpeng-ble-proximity-rssi', (value) => {
   // 而门槛本身需要额外标定、还会让"该精测时没切"。这是自用项目，接受在
   // 有信号/无信号交界处反复建连——建链 1.2~1.7 s，且 ble-link 自带退避，
   // 不会疯狂重试。真正的耗电大头（人在家里且车停得近）已由抑制检查挡住。
-  if (typeof event.rssi === 'number' && !link.connected && !proximityBusyActive()) {
+  if (
+    typeof event.rssi === 'number'
+    && !link.connected
+    && !link.holding
+    && !link.authenticating
+    && !proximityBusyActive()
+  ) {
     void enterLinkMode();
     return;
   }
@@ -1669,6 +2074,11 @@ async function enterLinkMode(): Promise<void> {
   if (rangingCollectorOnly) return;
   const mac = proximityMac;
   if (!mac || link.connected) return;
+  if (link.authenticating) {
+    void bridge.logProximity(`link trigger ignored: authenticating gen=${link.generation}`);
+    return;
+  }
+  if (link.holding) return;
   // 建连失败后 5 秒内不再尝试：扫描马上又会扫到车，否则会变成
   // "扫描→建连失败→退回扫描→再建连失败"的快速循环（车端连接槽被占用时尤其糟）。
   if (decideLinkAttempt({ lastFailureAtMs: lastLinkFailureAt, nowMs: Date.now() }) === 'wait') {
@@ -1700,7 +2110,7 @@ async function enterLinkMode(): Promise<void> {
     void bridge.logProximity('link mode failed, released held link, staying on scan (backoff 5s)');
     if (proximityEnabled && !scanRunning) {
       if (scanChainStale(vehicleGen, accountGen, mac)) return;
-      await startScanUnlessSuppressed().catch(() => {});
+      await resumeScanIfNeeded('link mode failed').catch(() => {});
     }
     return;
   }
@@ -1756,7 +2166,7 @@ async function refreshVehicleStateIfStale(): Promise<void> {
     await refreshVehicleState();
   } catch (error) {
     void bridge.logProximity(
-      `vehicle state refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+      `vehicle state refresh failed: ${actionErrorCode(error)}`,
     );
   }
 }
@@ -1870,8 +2280,10 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
 
 // 连接态 RSSI：与扫描态走同一条判距路径，只是样本来源不同。
 proximityEmitter.addListener('xpeng-ble-link-rssi', (value) => {
-  const event = value as unknown as { rssi: number | null };
+  const event = value as unknown as { rssi: number | null; mac?: string; generation?: number };
   if (!proximityEnabled || !proximityMac) return;
+  if (typeof event.mac === 'string' && event.mac.toUpperCase() !== proximityMac.toUpperCase()) return;
+  if (typeof event.generation === 'number' && event.generation !== link.generation) return;
   if (rangingCollectorOnly) return;
   if (calibrating) return;
   // 用带超时的判断：忙锁若漏复位，这里会永久丢样本、判距静默停摆。
@@ -1960,7 +2372,7 @@ async function startLinkRssiFeed(mac: string): Promise<void> {
   proximityTracker.resetMisses();
   await bridge.startLinkRssiProbe(upper, 1500).catch((error) => {
     void bridge.logProximity(
-      `link rssi probe failed: ${error instanceof Error ? error.message : String(error)}`,
+      `link rssi probe failed: ${actionErrorCode(error)}`,
     );
   });
   if (!scanChainStale(vehicleGen, accountGen, upper)) return;
@@ -2080,13 +2492,82 @@ function logProximityTrigger(action: ProximityAction, rssi: number | null): void
 /** 手动操作也要落盘：事后才能分辨"人点的"和"自动触发的"。 */
 function logUserAction(message: string): void {
   void bridge.logProximity(`user ${message}`);
+  const manual = /^command door\.(lock|unlock)\b/i.exec(message);
+  if (manual) recordManualControl(manual[1].toLowerCase() === 'unlock' ? 'unlock' : 'lock');
+}
+
+const permissionCheckInFlight: { current: Promise<BleConnectPermissions> | null } = { current: null };
+
+function sanitizeMissingPermissions(missing: readonly string[] | undefined): string {
+  if (!missing || missing.length === 0) return '-';
+  return missing.map((item) => String(item).split('.').pop() || 'unknown').join(',');
+}
+
+/**
+ * 前台按需校验并申请蓝牙权限（Android 12+ 即 BLUETOOTH_SCAN/CONNECT 由原生 missing 给出）。
+ * 后台只查状态、绝不弹窗；同一时刻的多个申请合并成一个，避免循环弹窗。
+ */
+function ensureBleScanPermission(): Promise<BleConnectPermissions> {
+  if (permissionCheckInFlight.current) return permissionCheckInFlight.current;
+  const task = ensureBleScanPermissionInner().finally(() => {
+    if (permissionCheckInFlight.current === task) permissionCheckInFlight.current = null;
+  });
+  permissionCheckInFlight.current = task;
+  return task;
+}
+
+async function ensureBleScanPermissionInner(): Promise<BleConnectPermissions> {
+  const empty: BleConnectPermissions = { supported: true, granted: false, bluetoothEnabled: false, missing: [] };
+  const initial = await bridge.permissionStatus().catch(() => null);
+  if (initial?.granted) return initial;
+  if (!appForeground) return initial ?? empty;
+  const before = initial ?? empty;
+  void bridge.logProximity(`permission request start missing=${sanitizeMissingPermissions(before.missing)}`);
+  const after = await bridge.requestPermissions().catch(() => null);
+  const status = after ?? (await bridge.permissionStatus().catch(() => null)) ?? empty;
+  if (status.granted) {
+    void bridge.logProximity('permission granted');
+    return status;
+  }
+  void bridge.logProximity(`permission denied missing=${sanitizeMissingPermissions(status.missing)}`);
+  return status;
+}
+
+/**
+ * 开启自动解闭锁/测距、无持有链路、非标定中且权限已授予时恢复扫描。
+ * 只检查权限状态，不主动申请——后台或前台恢复路径都不允许循环弹窗。
+ */
+async function resumeScanIfNeeded(reason: string): Promise<void> {
+  if (!scanFeatureActive() || calibrating || link.connected || link.holding) return;
+  if (!proximityMac || scanRunning || scanStarting) return;
+  const mac = proximityMac;
+  const vehicleGen = vehicleGeneration;
+  const accountGen = accountGeneration;
+  // 恢复路径永远只 check 不 request：禁止任何恢复路径间接再次弹权限窗。
+  const status = await bridge.permissionStatus().catch(() => null);
+  if (!status?.granted) {
+    void bridge.logProximity(`scan resume skipped: permission not granted (${reason})`);
+    return;
+  }
+  if (scanChainStale(vehicleGen, accountGen, mac)) return;
+  if (!scanFeatureActive() || calibrating || link.connected || link.holding || !proximityMac) return;
+  if (scanRunning || scanStarting || proximityMac !== mac) return;
+  await startScanUnlessSuppressed().catch(() => {});
 }
 
 /**
  * 开启/关闭「靠近自动解闭锁」，并把扫描拉起或停掉。
  * 持久化由设置页负责；这里只做运行态。
  */
-async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void> {
+export type ProximityEnableResult = { ok: boolean; permissionDenied?: boolean; missing?: string[] };
+/** 开关调用代次：权限弹窗期间又关掉/重开时，迟到回包不得覆盖最新意图。 */
+let proximityEnableSeq = 0;
+
+async function setProximityEnabled(
+  enabled: boolean,
+  vin?: string,
+  options?: { requestPermission?: boolean },
+): Promise<ProximityEnableResult | void> {
   // 采集模式与自动解闭锁互斥：采集期间不接管判距开关。
   if (rangingCollectorOnly) return;
   // P0-3：开启必须同时满足「车型开放近场」与「本车蓝牙总开关开着」；关闭无条件放行。
@@ -2094,6 +2575,9 @@ async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void
     const typeCode = currentVehicleTypeCode ?? '';
     if (!proximityAutoUnlockSupported(typeCode) || !effectiveBleEnabled({ vehicleTypeCode: typeCode })) return;
   }
+  const enableSeq = ++proximityEnableSeq;
+  const vehicleGen = vehicleGeneration;
+  const accountGen = accountGeneration;
   proximityEnabled = enabled;
   if (!enabled) {
     proximityMac = undefined;
@@ -2110,6 +2594,41 @@ async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void
   }
   const target = enabled ? (vin ?? proximityVin ?? holdTarget?.vin) : undefined;
   const mac = target && (holdTarget?.vin === target ? holdTarget.mac : contexts.get(activeAccount(), target)?.mac);
+  if (enabled) {
+    // 只有用户明确的前台启用动作（requestPermission=true）可以发起权限申请；
+    // 切车/恢复等自动路径只 check 不 request，绝不重复弹系统权限窗。
+    const permission = options?.requestPermission
+      ? await ensureBleScanPermission()
+      : (await bridge.permissionStatus().catch(() => null)) ?? {
+          supported: true, granted: false, bluetoothEnabled: false, missing: [],
+        };
+    if (
+      enableSeq !== proximityEnableSeq
+      || vehicleGeneration !== vehicleGen
+      || accountGeneration !== accountGen
+    ) return { ok: false };
+    if (calibrating) return { ok: false };
+    if (!permission.granted) {
+      // 拒权可靠回滚：开关/目标/扫描/重试/抑制定时器一并恢复，避免半开静默恢复。
+      proximityEnabled = false;
+      proximityVin = undefined;
+      proximityMac = undefined;
+      scanRecoverPending = false;
+      proximityRun += 1;
+      proximityBusy = false;
+      proximityBusyAt = 0;
+      cancelProximityRetryWait();
+      if (scanRunning) {
+        scanRunning = false;
+        await bridge.stopProximityScan('proximity permission denied').catch(() => {});
+      }
+      await bridge.cancelSuppressionTimer().catch(() => {});
+      void bridge.logProximity(
+        `proximity enable denied: missing=${sanitizeMissingPermissions(permission.missing)}`,
+      );
+      return { ok: false, permissionDenied: true, missing: permission.missing };
+    }
+  }
   // 判据只能是「扫描有没有真的在跑」：开关可能先于物料就绪被拨开，也可能来自冷启动
   // 恢复，那些情况下开关已为「开」而扫描没跑，按开关状态早退会让功能静默失效。
   const action = decideScanAction({ enabled, scanRunning, hasTarget: Boolean(mac), foreground: appForeground, linkConnected: link.connected });
@@ -2118,19 +2637,20 @@ async function setProximityEnabled(enabled: boolean, vin?: string): Promise<void
     proximityVin = undefined;
     await bridge.stopProximityScan('proximity disabled').catch(() => {});
     await bridge.cancelSuppressionTimer().catch(() => {});
-    return;
+    return { ok: true };
   }
-  if (!target || !mac) return;
+  if (!target || !mac) return { ok: true };
   proximityVin = target;
   proximityMac = mac.toUpperCase();
   // 已持有链路时 decideScanAction 返回 none（连接与扫描互斥），但此时不是"什么都
   // 不做"——连接态要接着判距，否则刚打开开关而链路恰好已在，判距永远不启动。
   if (link.connected) {
     await startLinkRssiFeed(mac.toUpperCase()).catch(() => {});
-    return;
+    return { ok: true };
   }
-  if (action === 'none') return;
+  if (action === 'none') return { ok: true };
   await startScanUnlessSuppressed();
+  return { ok: true };
 }
 
 /**
@@ -2170,6 +2690,24 @@ async function startScanUnlessSuppressed(): Promise<void> {
   try {
     const mac = proximityMac;
     if (!mac) return;
+    // 权限未授予时不进入扫描/恢复循环：原生日志只记脱敏后的权限名。
+    const permission = await bridge.permissionStatus().catch(() => null);
+    if (scanChainStale(vehicleGen, accountGen, mac)) {
+      await rollbackStaleScan(mac);
+      return;
+    }
+    if (!permission?.granted) {
+      scanRunning = false;
+      void bridge.logProximity(
+        `scan start skipped: permission not granted missing=${sanitizeMissingPermissions(permission?.missing)} (${rangingCollectorOnly ? 'ranging' : 'proximity'})`,
+      );
+      return;
+    }
+    if (link.holding) {
+      scanRunning = false;
+      void bridge.logProximity(`scan start skipped: link held gen=${link.generation}`);
+      return;
+    }
     const suppressed = await isSuppressed();
     // 定位/读 WiFi 名可能要几秒：这期间切到 B 车的话，这一轮属于 A 车的扫描到此结束，
     // 绝不能把 A 车的 MAC 塞给原生扫描器。
@@ -2235,7 +2773,7 @@ async function startScanUnlessSuppressed(): Promise<void> {
       // scanRunning 置 false 然后放弃，功能从此静默失效。
       scanRunning = false;
       void bridge.logProximity(
-        `scan start failed: ${error instanceof Error ? error.message : String(error)}`,
+        `scan start failed: ${actionErrorCode(error)}`,
       );
       // 失败的同时已经切车：恢复定时器属于旧车，排上去只会给新车徒增一次无谓唤醒。
       if (!scanRecoverPending && !scanChainStale(vehicleGen, accountGen, mac)) {
@@ -2269,7 +2807,9 @@ async function setForeground(foreground: boolean): Promise<void> {
   const accountGen = accountGeneration;
   if (rangingCollectorOnly) {
     // 采集模式只跑扫描态：前后台切换不建链、不改判距开关，仅确保扫描/抑制复查在跑。
-    if (!scanRunning && proximityMac) await startScanUnlessSuppressed().catch(() => {});
+    if (!scanRunning && proximityMac) {
+      await resumeScanIfNeeded('ranging collector').catch(() => {});
+    }
     return;
   }
   if (foreground) {
@@ -2311,7 +2851,7 @@ async function setForeground(foreground: boolean): Promise<void> {
       // 得到 s=? 白白污染判距窗口。2026-11-26 20:48:54 实测：切前台时链路已连上，
       // 却因漏判这一点又起了扫描，连接态与扫描态并存整整 35 分钟。
       if (!scanRunning && !link.connected && proximityMac) {
-        await startScanUnlessSuppressed().catch(() => {});
+        await resumeScanIfNeeded('foreground').catch(() => {});
       }
       return;
     }
@@ -2352,14 +2892,13 @@ async function setForeground(foreground: boolean): Promise<void> {
       linkFeedMac = null;
       await bridge.stopLinkRssiProbe().catch(() => {});
       if (vehicleChainStale(vehicleGen, accountGen)) return;
-      if (!scanRunning) await setProximityEnabled(true);
+      if (!scanRunning) await resumeScanIfNeeded('background').catch(() => {});
     }
     return;
   }
   await link.release().catch(() => {});
   if (vehicleChainStale(vehicleGen, accountGen)) return;
-  // 释放连接后车端才恢复广播（实测），此时才可能扫到车。
-  if (proximityEnabled) await setProximityEnabled(true);
+  // 后台/恢复路径到此为止：只释放连接，绝不调用 setProximityEnabled 之类可能再次弹权限窗的入口。
 }
 
 function applyCalibration(next: ProximityCalibration | null): void {
@@ -2398,62 +2937,91 @@ async function startCalibration(durationMs = 15000): Promise<{
   const accountGen = accountGeneration;
   const stale = (): boolean => vehicleChainStale(vehicleGen, accountGen);
   const run = ++calibrationRun;
-  /** 只回收自己那一轮：新车已经开了一轮的话，`calibrating` 不能被我抹掉。 */
+  // 立即置位（而不是等 holdLink 完成）：标定点击后、建链/认证期间就可能到达
+  // 自动解闭锁触发与重试，必须先挡住，避免两路同时抢占同一个 BleSession。
+  calibrating = true;
+  const current = (): boolean => calibrationRun === run;
+  /** 只回收自己那一轮：新车/新一轮标定已开始的话，`calibrating` 不能被旧链抹掉。 */
   const release = (): void => {
-    if (calibrationRun === run) calibrating = false;
-  };
-  /** 探针只在确实没有别人接手时才停：新车的标定/判距可能已经换上了自己的探针。 */
-  const stopProbeIfOwned = async (): Promise<void> => {
-    if (calibrating) return;
-    if (proximityMac !== undefined && proximityMac !== mac.toUpperCase()) return;
-    await bridge.stopLinkRssiProbe().catch(() => {});
+    if (current()) calibrating = false;
   };
   const aborted = { ok: false, reason: 'vehicle-switched', count: 0 };
-  // 标定要用连接态读数：先确保链路在。没连就建一条（同时把扫描停掉，两者互斥）。
-  if (scanRunning) {
-    scanRunning = false;
-    await bridge.stopProximityScan('calibration start').catch(() => {});
+  const superseded = { ok: false, reason: 'superseded', count: 0 };
+  let sub: { remove(): void } | null = null;
+  let probeStarted = false;
+  let released = false;
+  let restored = false;
+  const restore = async (): Promise<void> => {
+    if (restored || !current() || calibrating || stale()) return;
+    restored = true;
+    if (link.connected) await startLinkRssiFeed(mac).catch(() => {});
+    else if (proximityEnabled) await setProximityEnabled(true).catch(() => {});
+  };
+  try {
+    // 标定要用连接态读数：先确保链路在。没连就建一条（同时把扫描停掉，两者互斥）。
+    if (scanRunning) {
+      scanRunning = false;
+      await bridge.stopProximityScan('calibration start').catch(() => {});
+      if (!current()) return superseded;
+      if (stale()) return aborted;
+    }
+    if (!link.connected) {
+      await holdLink(mac).catch(() => {});
+      if (!current()) return superseded;
+      if (stale()) return aborted;
+      if (!link.connected) return { ok: false, reason: 'no-target', count: 0 };
+    }
+    const samples: number[] = [];
+    // 标定期间由这里独占收集，判距路径不参与（见 feedProximity 的 calibrating 判断）。
+    sub = proximityEmitter.addListener('xpeng-ble-link-rssi', (value) => {
+      const e = value as unknown as { rssi: number | null; mac?: string; generation?: number };
+      if (typeof e.mac === 'string' && e.mac.toUpperCase() !== mac.toUpperCase()) return;
+      if (typeof e.generation === 'number' && e.generation !== link.generation) return;
+      if (typeof e.rssi === 'number') samples.push(e.rssi);
+    });
+    await bridge.startLinkRssiProbe(mac, 500).catch(() => {});
+    probeStarted = true;
+    if (!current()) return superseded;
     if (stale()) return aborted;
-  }
-  if (!link.connected) {
-    await holdLink(mac).catch(() => {});
+    await new Promise<void>((r) => setTimeout(r, durationMs));
+    // 采样窗口里切了车：样本属于旧车，一条都不能拿去算新车的阈值。
+    if (!current()) return superseded;
     if (stale()) return aborted;
-    if (!link.connected) return { ok: false, reason: 'no-target', count: 0 };
-  }
-  const samples: number[] = [];
-  calibrating = true;
-  // 标定期间由这里独占收集，判距路径不参与（见 feedProximity 的 calibrating 判断）。
-  const sub = proximityEmitter.addListener('xpeng-ble-link-rssi', (value) => {
-    const e = value as unknown as { rssi: number | null };
-    if (typeof e.rssi === 'number') samples.push(e.rssi);
-  });
-  await bridge.startLinkRssiProbe(mac, 500).catch(() => {});
-  if (stale()) {
+    await bridge.stopLinkRssiProbe().catch(() => {});
+    probeStarted = false;
+    if (!current()) return superseded;
     sub.remove();
+    sub = null;
     release();
-    await stopProbeIfOwned();
-    return aborted;
+    released = true;
+    if (stale()) return aborted;
+    // 用中位数：抗多径弱值也抗单次强值。12 秒窗口的最强值不代表日常站位强度。
+    const result = buildCalibrationFromMedian(samples);
+    await restore();
+    if (result.ok) return { ok: true, calibration: result.calibration, count: result.calibration.sampleCount };
+    return { ok: false, reason: result.reason, count: result.count };
+  } finally {
+    // 失败/取消/切车都必须清掉标定标记并恢复探针/扫描；旧轮次不碰新一轮状态。
+    // 本次标定自己的订阅必须无条件移除：被新一轮替换时 current() 为假，
+    // 若放进 current() 分支会让旧订阅永久泄漏、持续往旧 samples 数组里塞读数。
+    if (sub) {
+      sub.remove();
+      sub = null;
+    }
+    if (current()) {
+      if (probeStarted) {
+        probeStarted = false;
+        await bridge.stopLinkRssiProbe().catch(() => {});
+      }
+      if (current()) {
+        if (!released) {
+          release();
+          released = true;
+        }
+        await restore();
+      }
+    }
   }
-  await new Promise<void>((r) => setTimeout(r, durationMs));
-  // 采样窗口里切了车：样本属于旧车，一条都不能拿去算新车的阈值。
-  if (stale()) {
-    sub.remove();
-    release();
-    await stopProbeIfOwned();
-    return aborted;
-  }
-  await bridge.stopLinkRssiProbe().catch(() => {});
-  sub.remove();
-  release();
-  // 停探针那一下也可能碰上切车。
-  if (stale()) return aborted;
-  // 用中位数：抗多径弱值也抗单次强值。12 秒窗口的最强值不代表日常站位强度。
-  const result = buildCalibrationFromMedian(samples);
-  // 采完恢复判距：连接还在就继续用连接态判距，不在就退回扫描。
-  if (link.connected) await startLinkRssiFeed(mac);
-  else if (proximityEnabled && !stale()) await setProximityEnabled(true);
-  if (result.ok) return { ok: true, calibration: result.calibration, count: result.calibration.sampleCount };
-  return { ok: false, reason: result.reason, count: result.count };
 }
 
 /** 当前生效阈值（用于界面显示）。 */
@@ -2549,15 +3117,38 @@ async function stopRangingCollector(): Promise<void> {
  * off：立即停扫并 flush。采集模式只复用扫描链（含省电抑制/1.5 s/窗口），
  * 永不进入连接态、永不派发任何自动解闭锁或蓝牙控车指令。
  */
-export async function setRangingCollectorEnabled(vin: string, on: boolean): Promise<void> {
+let rangingEnableSeq = 0;
+
+export async function setRangingCollectorEnabled(vin: string, on: boolean): Promise<ProximityEnableResult> {
   const id = typeof vin === 'string' ? vin.trim() : '';
   if (!on) {
+    rangingEnableSeq += 1;
     await stopRangingCollector();
-    return;
+    return { ok: true };
   }
   if (!experimentalRangingVisible(currentVehicleTypeCode ?? '')) {
+    rangingEnableSeq += 1;
     await stopRangingCollector();
-    return;
+    return { ok: true };
+  }
+  const seq = ++rangingEnableSeq;
+  const vehicleGen = vehicleGeneration;
+  const accountGen = accountGeneration;
+  // 只查不申请：显式用户开启由 App 先调用统一的 requestBleScanPermission，
+  // prepareV2/切车等恢复路径直接走到这里时不弹系统权限窗。
+  const permission = (await bridge.permissionStatus().catch(() => null)) ?? {
+    supported: true, granted: false, bluetoothEnabled: false, missing: [],
+  };
+  if (seq !== rangingEnableSeq || vehicleGeneration !== vehicleGen || accountGeneration !== accountGen) {
+    return { ok: false };
+  }
+  if (!permission.granted) {
+    // 拒权可靠回滚：清掉采集运行态/停扫/恢复原状，并把拒绝结果回传调用方。
+    await stopRangingCollector().catch(() => {});
+    void bridge.logProximity(
+      `ranging scan deferred: permission not granted missing=${sanitizeMissingPermissions(permission.missing)}`,
+    );
+    return { ok: false, permissionDenied: true, missing: permission.missing };
   }
   if (!rangingCollectorEnabled || rangingCollectorVin !== id) {
     flushRangingSummary();
@@ -2571,13 +3162,15 @@ export async function setRangingCollectorEnabled(vin: string, on: boolean): Prom
     linkFeedMac = null;
     await bridge.stopLinkRssiProbe().catch(() => {});
     await link.release().catch(() => {});
+    if (seq !== rangingEnableSeq || vehicleChainStale(vehicleGen, accountGen)) return { ok: false };
   }
   const mac = collectorMacFor(id);
-  if (!id || !mac) return;
+  if (!id || !mac) return { ok: true };
   const upper = mac.toUpperCase();
   if (scanRunning && proximityMac && proximityMac !== upper) {
     scanRunning = false;
     await bridge.stopProximityScan('ranging collector target changed').catch(() => {});
+    if (seq !== rangingEnableSeq || vehicleChainStale(vehicleGen, accountGen)) return { ok: false };
   }
   proximityVin = id;
   proximityMac = upper;
@@ -2589,12 +3182,15 @@ export async function setRangingCollectorEnabled(vin: string, on: boolean): Prom
     linkConnected: false,
   });
   if (action === 'start') await startScanUnlessSuppressed();
+  return { ok: true };
 }
 // <<< ranging-collector:end
 
 export const bleLink = {
   permissions: () => bridge.permissionStatus(),
   requestPermissions: () => bridge.requestPermissions(),
+  /** 用户明确的前台启用动作调用：统一合并的前台权限检查/申请（后台只查不弹）。 */
+  requestBleScanPermission: () => ensureBleScanPermission(),
   scan: (timeoutMs = 5000) => bridge.scan(timeoutMs),
   execute,
   get contextState(): BleV2ContextState { return { ...contextState }; },
@@ -2647,8 +3243,8 @@ export const bleLink = {
   setVehicleLocked(locked: boolean | null) {
     vehicleLocked = locked === null ? null : { locked, at: Date.now() };
   },
-  /** 注入云端锁车兜底（App 层用 carLink.send 实现）。 */
-  setCloudLockFallback(fn: ((expectedVin: string) => Promise<boolean>) | null) { cloudLock = fn; },
+  /** 注入云端锁车兜底（App 层用 carLink.send 实现）；每次调用透传本次同步守卫闭包。 */
+  setCloudLockFallback(fn: ((expectedVin: string, assertSafe: () => void) => Promise<boolean>) | null) { cloudLock = fn; },
   /** 更新驾驶位是否有人；传 null 表示不知道。取值一变就记下翻转时刻。 */
   setVehicleSeated(seated: boolean | null) {
     if (seated !== null && vehicleSeated !== null && vehicleSeated.seated !== seated) {
@@ -2690,7 +3286,11 @@ export const bleLink = {
   logUserAction,
   get calibration() { return calibration; },
   /** 抑制名单（运行时值）；落盘由设置页负责，与开关、标定值同一套约定。 */
-  setSuppression(next: ProximitySuppression) { suppression = next; },
+  setSuppression(next: ProximitySuppression) {
+    suppression = next;
+    suppressionGeneration += 1;
+    preciseLocationKnown = null;
+  },
   get suppression() { return suppression; },
   currentWifiSsid: () => wifiBridge.currentSsid(),
   locationPermission: () => wifiBridge.permissionStatus(),
@@ -2698,6 +3298,7 @@ export const bleLink = {
   requestLocationPermission: async () => {
     const status = await wifiBridge.requestPermissions();
     preciseLocationKnown = null;
+    suppressionGeneration += 1;
     return status;
   },
   currentLocation: (maxAgeMs = 120_000, timeoutMs = 8_000) => wifiBridge.currentLocation(maxAgeMs, timeoutMs),

@@ -20,6 +20,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.*
@@ -123,6 +124,13 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         /** gatt 明细行所需快照：服务/特征 UUID 列表、实际协商 MTU、CCCD 期望类型。 */
         var servicesSummary: String = "-"
         var negotiatedMtu: Int = -1
+        /** 链路代次/阶段/建立时刻：日志里只写代号，绝不写 MAC/VIN。 */
+        var generation: Long = 0L
+        /** JS 连接代次：事件/定向释放按此过滤，旧代次绝不误关新连接。 */
+        var clientGeneration: Long = 0L
+        var phase: String = "idle"
+        var openedAtMs: Long = 0L
+        fun stamp(): String = "gen=$generation phase=$phase t=+" + (SystemClock.elapsedRealtime() - openedAtMs) + "ms"
         val mtuNegotiator = BleMtuNegotiator()
         var mtuTimeout: Runnable? = null
         var cccdKind: String = "-"
@@ -298,6 +306,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             val g = gatt ?: run {
                 emit("xpeng-ble-link-rssi", Arguments.createMap().apply {
                     putString("mac", mac); putNull("rssi"); putString("error", "no-gatt")
+                    putDouble("generation", clientGeneration.toDouble())
                 })
                 return
             }
@@ -307,10 +316,13 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             }
             if (!started) emit("xpeng-ble-link-rssi", Arguments.createMap().apply {
                 putString("mac", mac); putNull("rssi"); putString("error", "not-started")
+                putDouble("generation", clientGeneration.toDouble())
             })
         }
 
         fun close(reason: String) {
+            phase = "closed"
+            if (diagnosticsVerbose) logBleDiag("gatt link ${stamp()} event=close")
             XpengLog.log("ble", "close mac=${LogScrubber.macHash(mac)} reason=$reason")
             clearDeadline()
             resetMtuState()
@@ -332,10 +344,12 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     },
                 )
             }
-            links.remove(mac)
+            // 只移除仍属于本实例的映射：旧实例迟到 close 绝不能从 map 抹掉新代次链路。
+            if (links[mac] === this) links.remove(mac)
             // 只有真的持有过链路才上报：建连第一步就失败时没有对端可断。
             if (old != null) emit("xpeng-ble-disconnect", Arguments.createMap().apply {
                 putString("mac", mac); putString("reason", reason)
+                putDouble("generation", clientGeneration.toDouble())
             })
         }
 
@@ -418,6 +432,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) { handler.post {
                 if (g !== gatt) return@post
                 // 建连结果必须落盘：排查「为什么没连上」时，status 与 state 是唯一的一手事实。
+                if (state == BluetoothProfile.STATE_CONNECTED) phase = "services"
+                else if (state == BluetoothProfile.STATE_DISCONNECTED) phase = "disconnected"
+                if (diagnosticsVerbose) logBleDiag("gatt link ${stamp()} event=conn state=$state status=$status")
                 XpengLog.log("ble", "conn state=$state status=$status mac=${LogScrubber.macHash(g.device.address)}")
                 if (status != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) {
                     if (status == 133 && retryOnEstablishFailure("GATT disconnected: $status")) return@post
@@ -437,6 +454,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             } }
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { handler.post {
                 if (g !== gatt) return@post
+                phase = if (status == BluetoothGatt.GATT_SUCCESS) "mtu" else "failed"
+                if (diagnosticsVerbose) logBleDiag("gatt link ${stamp()} event=services status=$status")
                 XpengLog.log("ble", "services discovered status=$status")
                 if (status != BluetoothGatt.GATT_SUCCESS) { close("Service discovery failed: $status"); return@post }
                 if (v3Discover) { onV3ServicesDiscovered(g); return@post }
@@ -517,6 +536,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                 if (diagnosticsVerbose || v3Discover) {
                     val ok = status == BluetoothGatt.GATT_SUCCESS
                     logBleDiag("gatt services=$servicesSummary mtu=$negotiatedMtu cccd=${if (ok) cccdKind else "fail"}")
+                    if (diagnosticsVerbose) {
+                        phase = if (ok) "ready" else "failed"
+                        logBleDiag("gatt link ${stamp()} event=cccd ok=$ok")
+                    }
                 }
                 if (status != BluetoothGatt.GATT_SUCCESS) close("CCCD write failed: $status") else {
                     clearDeadline(); val p = connecting; connecting = null
@@ -551,6 +574,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
                     putString("mac", g.device.address)
                     if (ok) putInt("rssi", rssi) else putNull("rssi")
                     if (!ok) putInt("status", status)
+                    putDouble("generation", clientGeneration.toDouble())
                 })
             } }
         }
@@ -572,6 +596,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             if (rd == null || wr == null || desc == null) {
                 cccdKind = "-"
                 logBleDiag("gatt services=$servicesSummary mtu=$negotiatedMtu cccd=$cccdKind")
+                if (diagnosticsVerbose) logBleDiag("gatt link ${stamp()} event=gatt matched=false")
                 val result = buildV3Result(g, matched = false)
                 clearDeadline()
                 val pending = connecting
@@ -611,9 +636,16 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             // 明细行：握手 auth 阶段观察 + msgId 去重频次（绝不逐包写，见 observeIncoming）。
             // 仅限车辆数字钥匙链路：充电桩 connectProfile 的字节不是车辆 10B 定长记录，
             // 交给 observeIncoming 会被误解析成 car_n / 0x0800，污染 auth/msgid 观测。
+            if (diagnosticsVerbose) {
+                XpengLog.log(
+                    "ble",
+                    "link ${stamp()} event=rx frame=${BleFrameLabels.label(value, vehicleDigitalKey)} len=${value.size} accepted=true reason=delivered",
+                )
+            }
             if (diagnosticsVerbose && vehicleDigitalKey) observeIncoming(value)
             emit("xpeng-ble-data", Arguments.createMap().apply {
                 putString("mac", g.device.address); putString("hex", value.joinToString("") { "%02x".format(it.toInt() and 255) })
+                putDouble("generation", clientGeneration.toDouble())
             })
         } }
     }
@@ -626,6 +658,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
     /** 按 MAC 索引的活跃链路；同一 MAC 不允许并发两条，不同 MAC 互不阻塞。 */
     private val links = linkedMapOf<String, Link>()
+    /** 原生链路代次：仅用于脱敏诊断，不参与业务判断。 */
+    private var linkGeneration = 0L
 
     /**
      * 后台判距用的常驻扫描。它的计时也必须在原生侧：息屏进 Doze 后 RN 的
@@ -637,6 +671,11 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     private var proximityAllResults = 0
     /** 上一轮窗口内收到的原始广播数（区分"扫到但轮内结果数为 0"与"整轮没递送"）。 */
     private var proximityWindowResults = 0
+    /** 低频扫描命中摘要（20 轮汇总）：只留计数/RSSI 区间，绝不留设备地址。 */
+    private var proximitySummaryRounds = 0
+    private var proximitySummaryHits = 0
+    private var proximitySummaryRssiMin: Int? = null
+    private var proximitySummaryRssiMax: Int? = null
     private val proximityCallback = object : ScanCallback() {
         override fun onScanResult(type: Int, result: ScanResult) { handler.post {
             if (proximityMac == null) return@post
@@ -943,6 +982,9 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
     @ReactMethod fun connect(mac: String, p: Promise) = startConnect(mac, false, 3000, p)
     @ReactMethod fun connectDiagnostic(mac: String, p: Promise) = startConnect(mac, true, 45000, p)
+    /** 带 JS 连接代次的建连：事件与定向释放都按此代次归属，旧代次绝不串扰新连接。 */
+    @ReactMethod fun connectTracked(mac: String, generation: Double, p: Promise) =
+        startConnect(mac, false, 3000, p, if (generation.isFinite()) generation.toLong() else 0L)
 
     /**
      * 探针入口：读一次指定链路的连接态 RSSI，结果走 `xpeng-ble-link-rssi` 事件。
@@ -955,16 +997,17 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         if (link == null) {
             emit("xpeng-ble-link-rssi", Arguments.createMap().apply {
                 putString("mac", mac.uppercase()); putNull("rssi"); putString("error", "no-link")
+                putDouble("generation", 0.0)
             })
         } else {
             link.readRssi()
         }
         p.resolve(null)
     } }
-    private fun startConnect(mac: String, autoConnect: Boolean, timeoutMs: Long, p: Promise) { handler.post {
+    private fun startConnect(mac: String, autoConnect: Boolean, timeoutMs: Long, p: Promise, clientGeneration: Long? = null) { handler.post {
         if (!ready(p)) return@post
         if (!BluetoothAdapter.checkBluetoothAddress(mac)) { p.reject("E_ADDRESS", "Invalid BLE address"); return@post }
-        val link = openLink(mac, p) ?: return@post
+        val link = openLink(mac, p, clientGeneration) ?: return@post
         link.connecting = p; link.armDeadline(timeoutMs); link.attemptsLeft = 3
         link.beginMtuAttempt()
         try { link.gatt = adapter!!.getRemoteDevice(link.mac).connectGatt(ctx, autoConnect, link.callback, BluetoothDevice.TRANSPORT_LE) }
@@ -1088,15 +1131,22 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
     } }
 
     /** 为一条新链路占位；同一 MAC 已有链路时按 E_BUSY 拒绝，不同 MAC 互不阻塞。 */
-    private fun openLink(mac: String, p: Promise): Link? {
+    private fun openLink(mac: String, p: Promise, clientGeneration: Long? = null): Link? {
         val key = mac.uppercase()
-        if (!BleLinks.admit(links.keys, key)) { p.reject("E_BUSY", "BLE operation pending for $key"); return null }
-        return Link(key).also { links[key] = it }
+        if (!BleLinks.admit(links.keys, key)) { p.reject("E_BUSY", "BLE operation pending"); return null }
+        return Link(key).also {
+            it.generation = ++linkGeneration
+            it.clientGeneration = clientGeneration ?: 0L
+            it.openedAtMs = SystemClock.elapsedRealtime()
+            it.phase = "connecting"
+            links[key] = it
+            if (diagnosticsVerbose) logBleDiag("gatt link ${it.stamp()} event=open")
+        }
     }
 
     private fun linkOrReject(mac: String, p: Promise): Link? {
         val link = links[mac.uppercase()]
-        if (link == null) { p.reject("E_NOT_READY", "No BLE link for $mac"); return null }
+        if (link == null) { p.reject("E_NOT_READY", "No BLE link"); return null }
         return link
     }
 
@@ -1153,7 +1203,23 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         link.writes.addLast(Write(bytes, p)); link.drain()
     } }
     @ReactMethod fun disconnect(mac: String, p: Promise) { handler.post {
-        links[mac.uppercase()]?.close("Disconnected by client")
+        val link = links[mac.uppercase()]
+        if (link != null && diagnosticsVerbose) {
+            logBleDiag("gatt link ${link.stamp()} event=disconnect release=executed")
+        }
+        link?.close("Disconnected by client")
+        p.resolve(null)
+    } }
+    /** 定向释放：只关闭同一连接代次持有的链路，迟到释放绝不误关新连接。 */
+    @ReactMethod fun disconnectTracked(mac: String, generation: Double, p: Promise) { handler.post {
+        val gen = if (generation.isFinite()) generation.toLong() else 0L
+        val link = links[mac.uppercase()]
+        if (link != null && link.clientGeneration == gen) {
+            if (diagnosticsVerbose) logBleDiag("gatt link ${link.stamp()} event=disconnect release=executed")
+            link.close("Disconnected by client")
+        } else if (diagnosticsVerbose) {
+            logBleDiag("gatt event=disconnect release=skipped_stale_gen gen=$gen")
+        }
         p.resolve(null)
     } }
     /**
@@ -1356,6 +1422,10 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         proximityRounds = 0
         proximityAllResults = 0
         proximityWindowResults = 0
+        proximitySummaryRounds = 0
+        proximitySummaryHits = 0
+        proximitySummaryRssiMin = null
+        proximitySummaryRssiMax = null
         scanner2 = adapter?.bluetoothLeScanner
         try {
             scanner2!!.startScan(
@@ -1388,7 +1458,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
 
     /** 判距链路的可观测性：release 包下 JS 的 console.warn 不进 logcat。 */
     @ReactMethod fun logProximity(message: String, p: Promise) {
-        XpengLog.log("ble", message)
+        // JS 侧诊断行可能夹带原生异常原文/MAC：落盘前统一走 scrubLine 脱敏。
+        XpengLog.log("ble", LogScrubber.scrubLine(message))
         p.resolve(null)
     }
 
@@ -1796,6 +1867,26 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
             proximityRssi = Int.MIN_VALUE
             proximityWindowResults = 0
             proximityRounds += 1
+            proximitySummaryRounds += 1
+            proximitySummaryHits += windowHits
+            if (rssi != null) {
+                proximitySummaryRssiMin = proximitySummaryRssiMin?.let { minOf(it, rssi) } ?: rssi
+                proximitySummaryRssiMax = proximitySummaryRssiMax?.let { maxOf(it, rssi) } ?: rssi
+            }
+            if (proximitySummaryRounds >= 20) {
+                if (diagnosticsVerbose) {
+                    logBleDiag(
+                        "gatt scan hits summary session=$proximityScanSession win=$proximitySummaryRounds " +
+                            "hits=$proximitySummaryHits rssi=" +
+                            (proximitySummaryRssiMin?.toString() ?: "?") + ".." +
+                            (proximitySummaryRssiMax?.toString() ?: "?"),
+                    )
+                }
+                proximitySummaryRounds = 0
+                proximitySummaryHits = 0
+                proximitySummaryRssiMin = null
+                proximitySummaryRssiMax = null
+            }
             // 每轮读数不再单独落盘：JS 侧在详细日志打开时会把它与判距器内部状态
             // 合成一行写盘（见 feedProximity），合并后一天只需 5 MB 左右；
             // 这里再写一份既重复又会让日志一天内就滚掉。

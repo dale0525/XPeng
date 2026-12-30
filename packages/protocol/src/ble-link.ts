@@ -26,14 +26,19 @@
  */
 import {
   BleSession, type BleCommandAck, type BleCommandOptions, type BleStage, type BleTransport,
+  type BleTransportConnectOptions,
 } from './ble-session.ts';
 import type { TimeoutScheduler } from './timers.ts';
 
 export type BleLinkState =
   | { kind: 'idle' }
   | { kind: 'connecting'; mac: string }
+  | { kind: 'authenticating'; mac: string }
   | { kind: 'connected'; mac: string }
   | { kind: 'backoff'; mac: string; retryInMs: number; attempts: number };
+
+/** 释放动作的可观测结果（只含脱敏 token，绝不带对端地址/帧内容）。 */
+export type BleLinkReleaseResult = 'executed' | 'skipped_stale_gen' | 'error';
 
 /** 一次认证握手所需材料，由调用方每条重新提供（材料一次性）。 */
 export type BleLinkAuthMaterial = {
@@ -88,6 +93,8 @@ export interface BleLinkOptions {
    * 每 30 s 一次的无效重连。
    */
   isPermanentError?(error: unknown): boolean;
+  /** 脱敏链路诊断（代次/阶段/耗时/帧类型与长度/接受或忽略原因/释放结果）。 */
+  onDiagnostic?(line: string): void;
 }
 
 const DEFAULT_BASE_DELAY_MS = 1000;
@@ -121,6 +128,44 @@ export function defaultBleLinkTimers(): BleLinkTimers {
   };
 }
 
+/** 固定诊断错误码白名单：绝不透传任意原始错误消息/帧内容。 */
+const DIAGNOSTIC_TOKENS = new Set([
+  'link_released', 'authentication_failed', 'transport_drop', 'connect_failed',
+  'auth_material_unavailable', 'permanent_error', 'release', 'stale_connect',
+  'stale_release', 'material', 'after_material', 'material_unavailable',
+  'epoch_changed', 'no_slot', 'slot_changed', 'timeout', 'cancelled',
+  'permission_denied', 'unsupported', 'bluetooth_off', 'link_authenticating',
+  'link_not_connected', 'busy', 'auth_failed', 'disconnected', 'other',
+]);
+
+function diagnosticToken(raw: unknown): string {
+  const text = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  if (DIAGNOSTIC_TOKENS.has(text)) return text;
+  const gatt = /^GATT disconnected:\s*(\d+)/i.exec(text);
+  if (gatt) return `gatt_disconnected_${gatt[1]}`;
+  const lower = text.toLowerCase();
+  if (lower.includes('permission')) return 'permission_denied';
+  if (lower.includes('not supported')) return 'unsupported';
+  if (lower.includes('switched off') || lower.includes('bluetooth off')) return 'bluetooth_off';
+  if (lower.includes('authenticating')) return 'link_authenticating';
+  if (lower.includes('not connected')) return 'link_not_connected';
+  if (lower.includes('already running')) return 'busy';
+  if (lower.includes('timeout')) return 'timeout';
+  if (lower.includes('cancelled') || lower.includes('aborted')) return 'cancelled';
+  if (lower.includes('material') || lower.includes('no unused')) return 'material_unavailable';
+  if (lower.includes('disconnect')) return 'disconnected';
+  if (lower.includes('verify') || lower.includes('auth') || lower.includes('invalid') || lower.includes('handshake')) return 'auth_failed';
+  return 'other';
+}
+
+function frameLabel(data: Uint8Array): string {
+  if (data.length < 2) return 'unknown';
+  const kind = ((data[0] << 8) | data[1]) >>> 0;
+  if (kind === 0xef01) return data.length >= 3 && data[2] === 0x04 ? 'auth_appn' : data.length >= 3 && data[2] === 0x10 ? 'auth_verify' : 'unknown';
+  if (kind === 0xed11) return 'command';
+  return 'unknown';
+}
+
 export class BleLink {
   private readonly transport: BleTransport;
   private readonly baseDelayMs: number;
@@ -130,10 +175,30 @@ export class BleLink {
   private readonly onStateChange?: (state: BleLinkState) => void;
   private readonly onStage?: (stage: BleStage) => void;
   private readonly isPermanentError?: (error: unknown) => boolean;
+  private readonly onDiagnostic?: (line: string) => void;
   private readonly session: BleSession;
   private mac = '';
   private held = false;
-  private open = false;
+  /** 底层 GATT 槽当前由本代次占用；只有 release 出结果（executed/error/skipped）后才清。 */
+  private slotGen: number | null = null;
+  /** 当前逻辑连接代次：所有物理连接（含非持链临时连接）共用单调分配器，从 1 起唯一。 */
+  private epoch = 0;
+  private nextConnectionGen = 1;
+  /** 非持链临时连接本次占用的代次；用于把 connect/disconnect/事件过滤绑定到同一实例。 */
+  private activeSessionGen: number | null = null;
+  /** 在途临时操作：hold 必须等它按自己的代次收尾，release 必须取消它。 */
+  private ephemeral?: { gen: number; controller: AbortController; done: Promise<void> };
+  /** hold 请求序号：release/切车递增，等待 ephemeral.done 的旧 hold 醒来后据此作废。 */
+  private holdSeq = 0;
+  private transportOpen = false;
+  private authenticated = false;
+  private authGen: number | null = null;
+  private authAbort?: AbortController;
+  private authPromise?: Promise<void>;
+  private connectAbort?: { gen: number; controller: AbortController };
+  private activeConnect?: { gen: number; promise: Promise<void> };
+  private pendingRelease: Promise<void> = Promise.resolve();
+  private connectionStartedAt = Date.now();
   private attempts = 0;
   private offDrop?: () => void;
   private state: BleLinkState = { kind: 'idle' };
@@ -154,48 +219,125 @@ export class BleLink {
     this.onStateChange = options.onStateChange;
     this.onStage = options.onStage;
     this.isPermanentError = options.isPermanentError;
+    this.onDiagnostic = options.onDiagnostic;
     // 会话层拿到的永远是这层代理：hold 期间它把 connect 变成幂等、把 disconnect
     // 变成空操作，于是 `BleSession` 不用知道自己是在常驻模式下工作。
     this.session = new BleSession({
-      connect: (mac) => this.connectThroughSession(mac),
+      connect: (mac, options) => this.connectThroughSession(mac, options),
       write: (data) => this.transport.write(data),
       disconnect: () => this.disconnectThroughSession(),
-      onData: (cb) => this.transport.onData(cb),
-      onDisconnect: (cb) => this.transport.onDisconnect(cb),
-    }, (stage) => this.onStage?.(stage), options.timeouts);
+      // 旧代次的迟到帧只留一条脱敏诊断，绝不投进新代次的 waiter。
+      onData: (cb) => {
+        const gen = this.currentSessionGen();
+        return this.transport.onData((data) => {
+          if (gen !== this.currentSessionGen() || (this.held && !this.transportOpen)) {
+            this.linkDiag(
+              gen,
+              this.phase,
+              `rx frame=${frameLabel(data)} len=${data.length} accepted=false reason=stale_gen`,
+            );
+            return;
+          }
+          cb(data);
+        });
+      },
+      onDisconnect: (cb) => {
+        const gen = this.currentSessionGen();
+        return this.transport.onDisconnect((reason) => {
+          if (gen !== this.currentSessionGen()) return;
+          cb(reason);
+        });
+      },
+    }, (stage) => this.onStage?.(stage), options.timeouts, (message) => {
+      this.emitDiag(`link ${message} t=+${Math.max(0, Date.now() - this.connectionStartedAt)}ms`);
+    });
   }
 
-  get connected(): boolean { return this.open; }
+  private allocateConnectionGen(): number {
+    const gen = this.nextConnectionGen;
+    this.nextConnectionGen += 1;
+    return gen;
+  }
+  private currentSessionGen(): number {
+    return this.activeSessionGen ?? this.epoch;
+  }
+
+  /** 只有认证完成后才算「已连接可用」；连接中/认证中不是可用链路。 */
+  get connected(): boolean { return this.authenticated && this.transportOpen; }
+  /** 是否处于 held（含连接中/认证中/退避重连），用于扫描与建连互斥判断。 */
+  get holding(): boolean { return this.held; }
+  get authenticating(): boolean { return this.state.kind === 'authenticating' || this.authGen !== null; }
   get current(): BleLinkState { return this.state; }
+  get generation(): number { return this.epoch; }
+  get phase(): 'idle' | 'connecting' | 'authenticating' | 'ready' | 'backoff' {
+    if (this.connected) return 'ready';
+    switch (this.state.kind) {
+      case 'connecting': return 'connecting';
+      case 'authenticating': return 'authenticating';
+      case 'backoff': return 'backoff';
+      default: return 'idle';
+    }
+  }
 
   /**
    * 持有连接。立即发起一次连接并认证；失败不抛给调用方，而是进入退避重连，
    * 因为常驻连接的意义就是「不需要用户再点一次」。
    */
   async hold(mac: string): Promise<void> {
+    const holdSeq = ++this.holdSeq;
+    const pendingEphemeral = this.ephemeral;
+    if (pendingEphemeral) {
+      await pendingEphemeral.done;
+      if (holdSeq !== this.holdSeq) return;
+    }
     const target = mac.toUpperCase();
-    if (this.held && this.mac !== target) await this.release();
+    if (this.held && this.mac !== target) {
+      const releasing = this.release();
+      // release() 入口同步递增 holdSeq；等待关闭期间若外部再次 release/切车，本次 hold 作废。
+      const afterReleaseSeq = this.holdSeq;
+      await releasing;
+      if (this.holdSeq !== afterReleaseSeq) return;
+    }
     this.mac = target;
     this.held = true;
     this.timers.cancelRetry();
-    if (this.open) return;
-    this.offDrop?.();
-    this.offDrop = this.transport.onDisconnect((reason) => this.onDrop(reason));
-    await this.connect();
+    if (this.connected) return;
+    if (this.activeConnect && this.activeConnect.gen === this.epoch) {
+      await this.activeConnect.promise;
+      return;
+    }
+    this.connectionStartedAt = Date.now();
+    await this.startConnect();
   }
 
-  /** 放手：取消退避与重鉴权、断连，之后不再自动重连。 */
-  async release(): Promise<void> {
+  /** 放手：取消退避与重鉴权、断连并归还底层槽，之后不再自动重连；返回可观测的释放结果。 */
+  async release(): Promise<BleLinkReleaseResult> {
+    this.holdSeq += 1;
+    const gen = this.epoch;
+    const slot = this.slotGen;
+    const pendingAuth = this.authPromise;
     this.held = false;
     this.attempts = 0;
     this.timers.cancelRetry();
     this.timers.cancelReauth();
     this.offDrop?.();
     this.offDrop = undefined;
-    if (!this.open) { this.setState({ kind: 'idle' }); return; }
-    this.open = false;
+    this.linkDiag(gen, this.phase, 'event=release_request');
+    this.abortAuth('link released');
+    this.abortConnect('link released');
+    this.abortEphemeral('link released');
+    this.epoch = this.allocateConnectionGen();
+    this.authGen = null;
+    this.authenticated = false;
+    this.transportOpen = false;
     this.setState({ kind: 'idle' });
-    await this.transport.disconnect().catch(() => {});
+    // 槽位先同步标记并真正发起断开，新 hold 的连接任务会等这个释放屏障完成。
+    const releaseTask = slot !== null && this.slotGen === slot
+      ? this.disconnectSlot(slot, 'release')
+      : this.logReleaseWithoutSlot(gen, slot);
+    if (pendingAuth) await pendingAuth.catch(() => {});
+    const outcome = await releaseTask;
+    return outcome;
   }
 
   /**
@@ -203,111 +345,350 @@ export class BleLink {
    *
    * 退避窗口里用户点了车控，不能直接报「未连接」——那会把「保持连接」变成
    * 「连接断了就别用」。这里立刻补一次连接（含认证）再执行，失败才报错。
+   *
+   * 认证未完成时禁止任何命令抢占同一 `BleSession`：直接拒绝为
+   * `BLE link authenticating`，绝不能让两个操作撞成 `already running`。
    */
   async execute(options: BleCommandOptions): Promise<BleCommandAck> {
     if (this.held && options.mac.toUpperCase() !== this.mac) {
       // 手上连着 A 车，用户去控 B 车：不换连接就是往 A 车的链路上发 B 车的指令。
       await this.hold(options.mac);
     }
-    if (this.held && !this.open) {
-      this.timers.cancelRetry();
-      await this.connect();
-      if (!this.open) throw new Error('BLE link is not connected');
-    }
     if (this.held) {
-      // 命令与重鉴权互斥：握手期间 `BleSession.active` 为真，重鉴权排在命令之后。
+      if (this.authenticating) {
+        this.linkDiag(this.epoch, this.phase, 'event=execute_rejected reason=link_authenticating');
+        throw new Error('BLE link authenticating');
+      }
+      if (!this.connected) {
+        this.timers.cancelRetry();
+        await this.startConnect();
+        if (this.authenticating) {
+          this.linkDiag(this.epoch, this.phase, 'event=execute_rejected reason=link_authenticating');
+          throw new Error('BLE link authenticating');
+        }
+        if (!this.connected) throw new Error('BLE link is not connected');
+      }
       this.timers.cancelReauth();
+      this.session.setDiagnosticGeneration(this.epoch);
       try {
         return await this.session.execute(options);
       } finally {
         this.scheduleReauth();
       }
     }
-    return this.session.execute(options);
+    if (this.activeSessionGen !== null) throw new Error('BLE operation already running');
+    const gen = this.allocateConnectionGen();
+    const controller = new AbortController();
+    const callerSignal = options.signal;
+    const forwardAbort = (): void => {
+      if (!controller.signal.aborted) controller.abort(callerSignal?.reason);
+    };
+    if (callerSignal?.aborted) controller.abort(callerSignal.reason);
+    else callerSignal?.addEventListener('abort', forwardAbort, { once: true });
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+    const ephemeral = { gen, controller, done };
+    this.epoch = gen;
+    this.activeSessionGen = gen;
+    this.ephemeral = ephemeral;
+    this.connectionStartedAt = Date.now();
+    this.session.setDiagnosticGeneration(gen);
+    try {
+      return await this.session.execute({ ...options, signal: controller.signal });
+    } finally {
+      callerSignal?.removeEventListener('abort', forwardAbort);
+      if (this.activeSessionGen === gen) this.activeSessionGen = null;
+      if (this.ephemeral === ephemeral) this.ephemeral = undefined;
+      resolveDone();
+    }
   }
 
-  private async connectThroughSession(mac: string): Promise<void> {
+  private async connectThroughSession(mac: string, options?: BleTransportConnectOptions): Promise<void> {
+    const ephemeralGen = this.activeSessionGen;
+    if (ephemeralGen !== null) {
+      const signal = this.ephemeral?.gen === ephemeralGen
+        ? this.ephemeral.controller.signal
+        : options?.signal;
+      await this.transport.connect(mac, { ...options, generation: ephemeralGen, signal });
+      return;
+    }
     if (this.held) {
       // hold 期间连接已由 hold()/退避负责建好；会话只复用，不重建。
-      if (this.open && mac.toUpperCase() === this.mac) return;
-      throw new Error('BLE link is reconnecting');
+      if (this.connected && mac.toUpperCase() === this.mac) return;
+      throw new Error(this.authenticating ? 'BLE link authenticating' : 'BLE link is reconnecting');
     }
-    await this.transport.connect(mac);
+    const gen = this.currentSessionGen();
+    await this.transport.connect(mac, { ...options, generation: gen });
   }
 
   private async disconnectThroughSession(): Promise<void> {
+    // 临时操作必须在收尾时按它自己的代次释放槽位，即使此后已有新 held 标志也不能跳过。
+    const ephemeralGen = this.activeSessionGen;
+    if (ephemeralGen !== null) {
+      if (ephemeralGen <= 0) return;
+      await this.transport.disconnect({ generation: ephemeralGen });
+      return;
+    }
     // hold 期间一条命令结束不能把常驻连接拆掉；断开时机归 release() 与车端。
     if (this.held) return;
-    await this.transport.disconnect();
+    const gen = this.currentSessionGen();
+    if (gen <= 0) return;
+    await this.transport.disconnect({ generation: gen });
   }
 
-  private async connect(): Promise<void> {
-    if (!this.held) return;
+  private startConnect(): Promise<void> {
+    if (this.activeConnect && this.activeConnect.gen === this.epoch) return this.activeConnect.promise;
+    const gen = this.allocateConnectionGen();
+    this.epoch = gen;
+    if (!this.connectAbort || this.connectAbort.gen !== gen) {
+      this.connectAbort = { gen, controller: new AbortController() };
+    }
+    const task = this.connectInner(gen).finally(() => {
+      if (this.activeConnect?.promise === task) this.activeConnect = undefined;
+      if (this.connectAbort?.gen === gen) this.connectAbort = undefined;
+    });
+    this.activeConnect = { gen, promise: task };
+    return task;
+  }
+
+  /** 每一代建连都重新绑定断链监听，避免 failConnection 解绑后自动重连成「聋子链路」。 */
+  private armDropListener(gen: number): void {
+    this.offDrop?.();
+    this.offDrop = this.transport.onDisconnect((reason) => this.onTransportDrop(gen, reason));
+  }
+
+  private async connectInner(gen: number): Promise<void> {
+    if (!this.held || gen !== this.epoch) return;
     this.setState({ kind: 'connecting', mac: this.mac });
+    await this.pendingRelease;
+    if (!this.held || gen !== this.epoch) return;
+    this.slotGen = gen;
+    this.connectionStartedAt = Date.now();
+    this.linkDiag(gen, 'connecting', 'event=connect_start');
+    this.armDropListener(gen);
+    const signal = this.connectAbort?.gen === gen ? this.connectAbort.controller.signal : undefined;
     try {
-      await this.transport.connect(this.mac);
+      await this.transport.connect(this.mac, { signal, generation: gen });
     } catch (error) {
+      if (gen !== this.epoch) {
+        this.linkDiag(gen, this.phase, 'event=connect_stale reason=epoch_changed');
+        await this.releaseStaleSlot(gen, 'stale_connect');
+        return;
+      }
       if (this.isPermanentError?.(error)) {
         // 前置条件不满足时重连只会空转：直接放手，等用户处理后重新 prepare。
         this.held = false;
         this.attempts = 0;
         this.offDrop?.();
         this.offDrop = undefined;
+        this.abortConnect('permanent_error');
+        this.epoch = this.allocateConnectionGen();
+        this.authGen = null;
         this.setState({ kind: 'idle' });
+        await this.disconnectSlot(gen, 'permanent_error');
         return;
       }
-      this.scheduleRetry();
+      this.linkDiag(gen, 'connecting', `event=connect_failed reason=${diagnosticToken(error)}`);
+      await this.failConnection(gen, 'connect_failed');
       return;
     }
-    if (!this.held) {
-      // release() 恰好落在连接途中：不要把连接漏在外面。
-      await this.transport.disconnect().catch(() => {});
+    if (gen !== this.epoch || !this.held) {
+      this.linkDiag(gen, this.phase, 'event=connect_stale reason=epoch_changed');
+      await this.releaseStaleSlot(gen, 'stale_connect');
       return;
     }
-    this.open = true;
+    this.transportOpen = true;
     this.attempts = 0;
-    this.setState({ kind: 'connected', mac: this.mac });
+    this.linkDiag(gen, 'authenticating', 'event=transport_connected');
+    this.setState({ kind: 'authenticating', mac: this.mac });
     // 连上即认证：不发握手车端约 5 s 就断开。认证失败按退避重来。
-    await this.authenticateNow();
-    this.scheduleReauth();
+    await this.authenticateNow(gen);
   }
 
   /** 用一条新材料做一次三段握手；失败时按连接掉线处理（重连会重新认证）。 */
-  private async authenticateNow(): Promise<void> {
-    if (!this.held || !this.open) return;
+  private async authenticateNow(gen: number): Promise<void> {
+    if (!this.held || gen !== this.epoch || !this.transportOpen) return;
+    this.authGen = gen;
+    this.authenticated = false;
+    this.session.setDiagnosticGeneration(gen);
+    this.linkDiag(gen, 'authenticating', 'event=auth_start');
     let material: BleLinkAuthMaterial;
     try {
       material = await this.authMaterial(this.mac);
     } catch (error) {
-      // 取材料失败（网络/账号）不该把连接拖垮到崩溃；退避后重连会再试。
-      this.onDrop(`auth material unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.held || gen !== this.epoch) {
+        this.linkDiag(gen, this.phase, 'event=auth_stale reason=material');
+        return;
+      }
+      this.linkDiag(gen, 'authenticating', `event=auth_failed reason=material_unavailable detail=${diagnosticToken(error)}`);
+      await this.failConnection(gen, 'auth_material_unavailable');
       return;
     }
-    if (!this.held || !this.open) return;
-    try {
-      await this.session.authenticate({ mac: this.mac, ...material });
-    } catch (error) {
-      this.onDrop(`authentication failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (!this.held || gen !== this.epoch || !this.transportOpen) {
+      this.linkDiag(gen, this.phase, 'event=auth_stale reason=after_material');
+      return;
     }
-  }
-
-  private scheduleReauth(): void {
-    if (!this.held || !this.open) return;
-    this.timers.cancelReauth();
-    this.timers.reauth(this.mac, this.reauthIntervalMs, () => { void this.reauthenticate(); });
-  }
-
-  private async reauthenticate(): Promise<void> {
-    if (!this.held || !this.open) return;
-    await this.authenticateNow();
+    const controller = new AbortController();
+    this.authAbort = controller;
+    let ok = false;
+    let failure: unknown = '';
+    let settledPromise: Promise<void> | undefined;
+    try {
+      const authPromise = this.session.authenticate({ mac: this.mac, ...material, signal: controller.signal });
+      settledPromise = authPromise.then(() => undefined, () => undefined);
+      this.authPromise = settledPromise;
+      await authPromise;
+      ok = true;
+    } catch (error) {
+      failure = error;
+    } finally {
+      if (this.authAbort === controller) this.authAbort = undefined;
+      if (this.authGen === gen) this.authGen = null;
+      if (settledPromise !== undefined && this.authPromise === settledPromise) this.authPromise = undefined;
+    }
+    if (!this.held || gen !== this.epoch || !this.transportOpen) {
+      this.linkDiag(gen, this.phase, `event=auth_stale_rejected ok=${ok}`);
+      return;
+    }
+    if (!ok) {
+      this.linkDiag(gen, this.phase, `event=auth_failed reason=${diagnosticToken(failure)}`);
+      await this.failConnection(gen, 'authentication_failed');
+      return;
+    }
+    this.authenticated = true;
+    this.linkDiag(gen, 'ready', 'event=authenticated');
+    this.setState({ kind: 'connected', mac: this.mac });
     this.scheduleReauth();
   }
 
-  private onDrop(_reason: string): void {
-    if (!this.held) return;
+  private scheduleReauth(): void {
+    if (!this.held || !this.connected) return;
     this.timers.cancelReauth();
-    this.open = false;
-    this.scheduleRetry();
+    const gen = this.epoch;
+    this.timers.reauth(this.mac, this.reauthIntervalMs, () => {
+      if (!this.held || gen !== this.epoch || !this.connected) return;
+      void this.reauthenticate(gen);
+    });
+  }
+
+  private async reauthenticate(gen: number): Promise<void> {
+    if (!this.held || gen !== this.epoch || !this.connected) return;
+    this.authenticated = false;
+    this.linkDiag(gen, 'authenticating', 'event=reauth_start');
+    this.setState({ kind: 'authenticating', mac: this.mac });
+    await this.authenticateNow(gen);
+  }
+
+  private abortAuth(reason: string): void {
+    const controller = this.authAbort;
+    this.authAbort = undefined;
+    if (controller && !controller.signal.aborted) {
+      try { controller.abort(new Error(reason)); } catch { /* 忽略 abort 回调异常 */ }
+    }
+  }
+
+  private abortConnect(reason: string): void {
+    const pending = this.connectAbort;
+    this.connectAbort = undefined;
+    if (pending && !pending.controller.signal.aborted) {
+      try { pending.controller.abort(new Error(reason)); } catch { /* 忽略 abort 回调异常 */ }
+    }
+  }
+
+  private abortEphemeral(reason: string): void {
+    const pending = this.ephemeral;
+    if (pending && !pending.controller.signal.aborted) {
+      try { pending.controller.abort(new Error(reason)); } catch { /* 忽略 abort 回调异常 */ }
+    }
+  }
+
+  private onTransportDrop(gen: number, reason: string): void {
+    if (gen !== this.epoch) {
+      this.linkDiag(gen, this.phase, `event=drop_stale reason=${diagnosticToken(reason)}`);
+      return;
+    }
+    if (!this.held) return;
+    this.linkDiag(gen, this.phase, `event=drop reason=${diagnosticToken(reason)}`);
+    void this.failConnection(gen, 'transport_drop');
+  }
+
+  /** 认证失败/异常断连/连接失败统一入口：作废代次、真正释放底层槽、再排退避。 */
+  private failConnection(gen: number, reason: string): Promise<void> {
+    if (gen !== this.epoch) {
+      this.linkDiag(gen, this.phase, `release=skipped_stale_gen reason=${diagnosticToken(reason)}`);
+      return Promise.resolve();
+    }
+    this.timers.cancelReauth();
+    this.authenticated = false;
+    this.transportOpen = false;
+    this.offDrop?.();
+    this.offDrop = undefined;
+    this.abortAuth(reason);
+    this.abortConnect(reason);
+    this.epoch = this.allocateConnectionGen();
+    this.authGen = null;
+    const disconnect = this.disconnectSlot(gen, reason);
+    if (this.held) this.scheduleRetry();
+    return disconnect.then(() => undefined);
+  }
+
+  private logReleaseWithoutSlot(gen: number, slot: number | null): Promise<BleLinkReleaseResult> {
+    const result: BleLinkReleaseResult = 'skipped_stale_gen';
+    this.linkDiag(
+      gen,
+      this.phase,
+      `release=${result} reason=${slot === null ? 'no_slot' : 'slot_changed'}`,
+    );
+    return Promise.resolve(result);
+  }
+
+  /**
+   * 真正归还当前代次的底层 GATT 槽。先同步把 slotGen 置空并立刻发起断连，
+   * 保证后续新 hold 等的是同一个释放屏障；过期代次只记 skipped_stale_gen。
+   */
+  private disconnectSlot(gen: number, reason: string): Promise<BleLinkReleaseResult> {
+    const safeReason = diagnosticToken(reason);
+    if (this.slotGen !== gen) {
+      this.linkDiag(gen, this.phase, `release=skipped_stale_gen reason=${safeReason}`);
+      return Promise.resolve('skipped_stale_gen');
+    }
+    this.slotGen = null;
+    this.linkDiag(gen, this.phase, `release=attempted event=release_attempted reason=${safeReason}`);
+    const task = (async (): Promise<BleLinkReleaseResult> => {
+      let result: BleLinkReleaseResult = 'executed';
+      try {
+        await this.transport.disconnect({ generation: gen });
+      } catch {
+        result = 'error';
+      }
+      this.linkDiag(gen, this.phase, `release=${result} reason=${safeReason}`);
+      return result;
+    })();
+    this.pendingRelease = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  /** 过期代次（如权限检查期间已 release）返回后补一次定向断开，绝不占槽/不误关新代次。 */
+  private releaseStaleSlot(gen: number, reason: string): Promise<void> {
+    if (this.slotGen === gen) return this.disconnectSlot(gen, reason).then(() => undefined);
+    if (this.slotGen !== null) {
+      // 新代次已占槽：旧释放已按代次定向执行过，绝不再发无代次断开误关新链路。
+      this.linkDiag(gen, this.phase, `release=skipped_stale_gen reason=${diagnosticToken(reason)}`);
+      return Promise.resolve();
+    }
+    const safeReason = diagnosticToken(reason);
+    this.linkDiag(gen, this.phase, `release=attempted event=late_connect_cleanup reason=${safeReason}`);
+    const task = (async (): Promise<void> => {
+      let result: BleLinkReleaseResult = 'executed';
+      try {
+        await this.transport.disconnect({ generation: gen });
+      } catch {
+        result = 'error';
+      }
+      this.linkDiag(gen, this.phase, `release=${result} reason=${safeReason}`);
+    })();
+    this.pendingRelease = task.then(() => undefined, () => undefined);
+    return task;
   }
 
   private scheduleRetry(): void {
@@ -316,7 +697,21 @@ export class BleLink {
     const retryInMs = Math.min(this.baseDelayMs * 2 ** this.attempts, this.maxDelayMs);
     this.attempts += 1;
     this.setState({ kind: 'backoff', mac: this.mac, retryInMs, attempts: this.attempts });
-    this.timers.retry(this.mac, retryInMs, () => { void this.connect(); });
+    const gen = this.epoch;
+    this.timers.retry(this.mac, retryInMs, () => {
+      if (!this.held || gen !== this.epoch || this.connected) return;
+      if (this.activeConnect || this.slotGen !== null) return;
+      void this.startConnect();
+    });
+  }
+
+  private emitDiag(line: string): void {
+    try { this.onDiagnostic?.(line); } catch { /* 诊断失败不影响链路 */ }
+  }
+
+  private linkDiag(gen: number, phase: string, fields: string): void {
+    const elapsed = Math.max(0, Date.now() - this.connectionStartedAt);
+    this.emitDiag(`link gen=${gen} phase=${phase} t=+${elapsed}ms ${fields}`);
   }
 
   private setState(next: BleLinkState): void {

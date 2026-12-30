@@ -300,7 +300,7 @@ export function ProximityCalibrationSheet(props: ProximityConfigProps): React.JS
               </Text>
             </View>
             <Text className="text-[11px] font-body text-on-surface-variant text-center pt-1.5 border-t border-outline-variant">
-              请持手机站于期望解锁位置保持不动 · 闭锁阈值自动减 15 dB
+              请持手机站于期望解锁位置保持不动 · 解锁与闭锁共用同一阈值，仅判定停留时长不同
             </Text>
           </View>
 

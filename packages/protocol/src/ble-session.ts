@@ -4,11 +4,23 @@ import { createV2AuthCipher, verifyV2AuthReply } from './ble-v2-verify.ts';
 import { V2VerifyReplyReceiver } from './ble-v2-reply.ts';
 import { createJsTimeoutScheduler, type TimeoutScheduler } from './timers.ts';
 
+export interface BleTransportConnectOptions {
+  /** 取消信号：权限检查/建连返回后若已释放，立即中止，不再调用原生建连。 */
+  signal?: AbortSignal;
+  /** 连接代次：原生/桥接按代次过滤迟到事件与释放，绝不误关新连接。 */
+  generation?: number;
+}
+
+export interface BleTransportDisconnectOptions {
+  /** 只释放该代次持有的原生连接；缺省按旧行为释放当前 MAC 连接。 */
+  generation?: number;
+}
+
 export interface BleTransport {
   /** Resolves only after CCCD subscription succeeds. */
-  connect(mac: string): Promise<void>;
+  connect(mac: string, options?: BleTransportConnectOptions): Promise<void>;
   write(data: Uint8Array): Promise<void>;
-  disconnect(): Promise<void>;
+  disconnect(options?: BleTransportDisconnectOptions): Promise<void>;
   onData(callback: (data: Uint8Array) => void): () => void;
   onDisconnect(callback: (reason: string) => void): () => void;
 }
@@ -61,6 +73,9 @@ export class BleSession {
   private disconnected?: Error;
   private readonly onStage?: (stage: BleStage) => void;
   private readonly timeouts: TimeoutScheduler;
+  private readonly onDiagnostic?: (message: string) => void;
+  private diagnosticGen = 0;
+  private diagnosticStage: BleStage | 'idle' = 'idle';
   /** 本次操作已向车端发出的写帧计数（execute/authenticate 开头清零）。只读暴露给调用方。 */
   private writesSentCount = 0;
 
@@ -71,21 +86,64 @@ export class BleSession {
     transport: BleTransport,
     onStage?: (stage: BleStage) => void,
     timeouts: TimeoutScheduler = createJsTimeoutScheduler(),
+    onDiagnostic?: (message: string) => void,
   ) {
     this.transport = transport;
     this.onStage = onStage;
     this.timeouts = timeouts;
+    this.onDiagnostic = onDiagnostic;
+  }
+
+  /** 链路代次只用于脱敏诊断行（不参与协议判定）；常驻链路每次重连由 BleLink 更新。 */
+  setDiagnosticGeneration(gen: number): void {
+    this.diagnosticGen = Number.isFinite(gen) ? Math.max(0, Math.trunc(gen)) : 0;
+  }
+
+  private emitStage(stage: BleStage): void {
+    this.diagnosticStage = stage;
+    this.onStage?.(stage);
+  }
+
+  /** 帧类型白名单：仅输出已知握手指令/回执类别，未知帧一律 unknown，绝不输出原始字节或明文。 */
+  private frameLabel(frame: Uint8Array): string {
+    if (frame.length < 2) return 'unknown';
+    const kind = ((frame[0] << 8) | frame[1]) >>> 0;
+    switch (kind) {
+      case 0xef01: return 'auth';
+      case 0xed11: return 'command';
+      case 0x0281: return 'verify';
+      case 0x0800: return 'auth_ack';
+      case 0x0070: return 'ack';
+      default: return 'unknown';
+    }
+  }
+
+  private diag(message: string): void {
+    try {
+      this.onDiagnostic?.(`gen=${this.diagnosticGen} phase=${this.diagnosticStage} ${message}`);
+    } catch {
+      // 诊断回调异常不得影响协议收发。
+    }
   }
 
   private receive(data: Uint8Array) {
+    const label = `frame=${this.frameLabel(data)} len=${data.length}`;
     const pending = this.waiter;
-    if (!pending) return;
+    if (!pending) {
+      this.diag(`rx ${label} accepted=false reason=no_waiter`);
+      return;
+    }
     try {
-      if (!pending.accept(data)) return;
+      if (!pending.accept(data)) {
+        this.diag(`rx ${label} accepted=false reason=unexpected_phase`);
+        return;
+      }
+      this.diag(`rx ${label} accepted=true reason=matched`);
       pending.cancel();
       this.waiter = undefined;
       pending.resolve(data);
     } catch (error) {
+      this.diag(`rx ${label} accepted=false reason=invalid_frame`);
       this.fail(error instanceof Error ? error : new Error(String(error)));
     }
   }
@@ -111,11 +169,17 @@ export class BleSession {
     pending.cancel = this.timeouts.schedule(timeoutMs, () => {
       // 旧计时器迟到时 waiter 可能已经换人：只让仍属于本条 exchange 的超时生效。
       if (this.waiter !== pending) return;
+      this.diag(`timeout phase=${this.diagnosticStage} ms=${timeoutMs}`);
       this.fail(new Error('BLE response timeout'));
     });
     // Install the waiter first: a notification may precede onCharacteristicWrite.
     this.writesSentCount += 1;
-    const sent = this.transport.write(frame).catch((error: Error) => { this.fail(error); throw error; });
+    this.diag(`tx frame=${this.frameLabel(frame)} len=${frame.length}`);
+    // 统一包成 Promise：预写守卫同步 throw 也必须进入 Promise.all 的拒绝通道，
+    // 否则 waiter 会被 finally 的 fail() 单独拒绝而产生 unhandledRejection。
+    const sent = Promise.resolve()
+      .then(() => this.transport.write(frame))
+      .catch((error: Error) => { this.fail(error); throw error; });
     const [, data] = await Promise.all([sent, response]);
     return data;
   }
@@ -141,30 +205,51 @@ export class BleSession {
       if (!options.signal?.aborted) this.disconnected = new Error(`BLE disconnected: ${reason}`);
       this.fail(this.disconnected!);
     });
-    let disconnecting: Promise<void> | undefined;
-    const disconnect = () => disconnecting ??= this.transport.disconnect();
+    let connectSettled = false;
+    let connectOpened = false;
+    let abortClosed = false;
+    let abortedDuringConnect = false;
+    let abortDisconnect: Promise<void> | undefined;
+    const disconnect = () => {
+      try {
+        return Promise.resolve(this.transport.disconnect());
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    };
     const abort = () => {
       const reason = options.signal!.reason;
       this.disconnected = reason instanceof Error ? reason : new Error(String(reason));
       this.fail(this.disconnected);
-      // Start closing immediately; finally awaits the same promise and reports close failures.
-      void disconnect().catch(() => {});
+      if (!connectSettled) abortedDuringConnect = true;
+      abortClosed = true;
+      // 记录本次取消触发的断开 Promise，供 finally 等待其真正关闭；但绝不把它
+      // 复用成迟到建连后的补断：若 connect 仍在途且迟到成功打开槽位，
+      // finally 会再发起一次独立的同代次 disconnect。
+      abortDisconnect = disconnect();
+      void abortDisconnect.catch(() => {});
     };
     options.signal?.addEventListener('abort', abort, { once: true });
     const timeout = options.timeoutMs ?? 5000;
     try {
-      this.onStage?.('connecting');
-      await this.transport.connect(options.mac);
-      this.onStage?.('authenticating');
+      this.emitStage('connecting');
+      try {
+        await this.transport.connect(options.mac, { signal: options.signal });
+        connectOpened = true;
+      } finally {
+        connectSettled = true;
+      }
+      this.emitStage('authenticating');
       await this.handshake(options, timeout);
-      this.onStage?.('authenticated');
+      this.emitStage('authenticated');
       let ack: BleCommandAck | undefined;
-      this.onStage?.('command');
+      this.emitStage('command');
       if (options.expectCommandAck === false) {
         // Fire-and-forget: write the frame and return once the write is acknowledged.
         // No server ACK is waited for — RPA activation has none.
         this.writesSentCount += 1;
-        await this.transport.write(options.frame);
+        this.diag(`tx frame=${this.frameLabel(options.frame)} len=${options.frame.length}`);
+        await Promise.resolve().then(() => this.transport.write(options.frame));
         return { commandCode: options.commandCode, code: 200 };
       }
       await this.exchange(options.frame, (data) => {
@@ -181,9 +266,19 @@ export class BleSession {
       this.fail(new Error('BLE operation finished'));
       options.signal?.removeEventListener('abort', abort);
       offData(); offDisconnect();
-      try { await disconnect(); } finally {
+      try {
+        try {
+          // 先等待取消触发的 disconnect 真正完成，避免旧槽尚未关闭就放行下一次 connect。
+          if (abortDisconnect) await abortDisconnect;
+        } finally {
+          // 取消发生在 connect 进行中且迟到建连成功时必须再断一次：早退的
+          // disconnect 可能早于迟到 open，无法清掉后来才占用的同代次槽位；
+          // 其余取消场景早退已闭合或 connect 自己失败，无需重复断开。
+          if (!(abortClosed && (!abortedDuringConnect || !connectOpened))) await disconnect();
+        }
+      } finally {
         this.active = false;
-        this.onStage?.('disconnected');
+        this.emitStage('disconnected');
       }
     }
   }
@@ -216,9 +311,9 @@ export class BleSession {
     options.signal?.addEventListener('abort', abort, { once: true });
     const timeout = options.timeoutMs ?? 5000;
     try {
-      this.onStage?.('authenticating');
+      this.emitStage('authenticating');
       await this.handshake(options, timeout);
-      this.onStage?.('authenticated');
+      this.emitStage('authenticated');
     } finally {
       this.fail(new Error('BLE authenticate finished'));
       options.signal?.removeEventListener('abort', abort);

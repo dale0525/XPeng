@@ -137,7 +137,7 @@ test('App 接线：A/B 开关动作、多车读回、4 处擦除挂载', () => {
   const app = read(APP);
   // A：只调 setRangingCollectorEnabled（纯广播测距，零发令）。
   assert.match(app, /import \{[^}]*setRangingCollectorEnabled[^}]*\} from '\.\/src\/core\/ble'/);
-  assert.match(app, /void setRangingCollectorEnabled\(vin, on\)/);
+  assert.match(app, /const result = await setRangingCollectorEnabled\(vin, on\)/);
   // B：ON 且三代 → runV3ReadOnlyCollection；OFF → resetV3Materials('switch_off')。
   assert.match(app, /void runV3ReadOnlyCollection\(\{ vin, typeCode: code \}\)/);
   assert.ok(app.includes("resetV3Materials('switch_off')"), '开关 OFF 缺少擦除调用');

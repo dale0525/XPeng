@@ -644,6 +644,7 @@ export function decideScanAction(input: {
  */
 export function decideScanDuringAction(input: {
   enabled: boolean;
+  /** 兼容旧调用点；两态架构下前台无链路也必须恢复扫描。 */
   foreground: boolean;
   hasMac: boolean;
   /**
@@ -658,7 +659,9 @@ export function decideScanDuringAction(input: {
   if (!input.enabled || !input.hasMac) return 'stay-stopped';
   // 已持链路：动作后继续用连接态判距，不要切回扫描。
   if (input.linkHeld) return 'stay-stopped';
-  return input.foreground ? 'stay-stopped' : 'resume';
+  // 无链路（动作后已断/临时连接已释放）：前后台都必须恢复扫描，否则功能会在页面
+  // 停留前台或动作失败后静默失明几十秒。前后台不再是扫描互斥条件。
+  return 'resume';
 }
 
 /**

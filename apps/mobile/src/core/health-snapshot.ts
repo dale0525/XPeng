@@ -49,6 +49,8 @@ export const HEALTH_KEY_META_FAIL_TTL_MS = 6 * 3600_000;
 export const HEALTH_REPORT_RANGING_MAX_CHARS = 220;
 export const HEALTH_REPORT_CLOUD_KEY_MAX_CHARS = 150;
 export const HEALTH_REPORT_V3_MAX_CHARS = 220;
+/** 4000 字符总预算下，BLE trace 与 cloud trace 各自优先保留的最少行数（空间不足时再同步缩减）。 */
+export const HEALTH_REPORT_TRACE_MIN_LINES = 4;
 
 /** `statusdrop reason=` 允许的原因 token；其它一律归一为 `-`（不得让行内容带任意文本）。 */
 const STATUS_DROP_REASON_RE = /^[a-z][a-z-]{0,23}$/;
@@ -222,6 +224,63 @@ function sanitizeTraceLine(line: string): string | null {
   return line;
 }
 
+/** GATT 服务/特征 UUID 短形式：标准 16-bit 取第一段后 4 位，厂商自定义特征取第 4 段标识（如 2801/2802）。 */
+function shortGattUuid(raw: string, characteristic: boolean): string {
+  const s = raw.toLowerCase();
+  const standardSuffix = '-0000-1000-8000-00805f9b34fb';
+  if (s.endsWith(standardSuffix) && s.startsWith('0000')) return s.slice(4, 8);
+  const groups = s.split('-');
+  if (groups.length === 5) {
+    if (characteristic && groups[3] && groups[3].length === 4
+      && !['0000', '1000', '8000'].includes(groups[3])) return groups[3];
+    if (groups[0].startsWith('0000') && groups[0].length === 8) return groups[0].slice(4);
+    return groups[0].slice(0, 8);
+  }
+  return s.replace(/[^0-9a-f]/g, '').slice(0, 8) || s.slice(0, 8);
+}
+
+/**
+ * 压缩 `ble gatt services=… mtu=… cccd=…` 行：完整保留 2801/2802 的 props、实际 mtu 与 cccd，
+ * 只把冗长 UUID 缩成 `ed28/2801` 之类的短形式；若仍超过单行上限，优先保留 2801/2802。
+ */
+function compactGattTraceLine(line: string): string {
+  const match = /^(.*?\bgatt)\s+services=(.*?)\s+mtu=(-?\d+)\s+cccd=(\S+)(.*)$/.exec(line);
+  if (!match) return line;
+  const rawServices = match[2];
+  const itemRe = /([0-9a-fA-F:-]{4,36})\/([0-9a-fA-F:-]{4,36})\s+props=((?:[A-Za-z_]+(?:,[A-Za-z_]+)*)|-)/g;
+  const items: Array<{ index: number; text: string; priority: boolean }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = itemRe.exec(rawServices)) !== null) {
+    const chr = shortGattUuid(m[2], true);
+    const text = `${shortGattUuid(m[1], false)}/${chr} props=${m[3]}`;
+    const rawChr = m[2].toLowerCase();
+    const priority = chr === '2801' || chr === '2802' || /(?:^|-)280[12](?:-|$)/.test(rawChr);
+    items.push({ index: items.length, text, priority });
+  }
+  if (items.length === 0) return line;
+  const head = `${match[1]} services=`;
+  const tail = ` mtu=${match[3]} cccd=${match[4]}${match[5]}`;
+  const natural = head + items.map((item) => item.text).join(',') + tail;
+  if (natural.length <= HEALTH_TRACE_LINE_MAX_CHARS) return natural;
+  const ordered = [...items.filter((item) => item.priority), ...items.filter((item) => !item.priority)];
+  // 压缩前先为最坏情况的省略标记 `,(+N)` 预留长度，确保 mtu/cccd 与 props 永不被裁断。
+  const markerReserve = `,(+${items.length})`.length;
+  const budget = HEALTH_TRACE_LINE_MAX_CHARS - markerReserve;
+  const kept: typeof items = [];
+  let used = head.length + tail.length;
+  for (const item of ordered) {
+    const extra = (kept.length > 0 ? 1 : 0) + item.text.length;
+    if (used + extra > budget) continue;
+    kept.push(item);
+    used += extra;
+  }
+  kept.sort((a, b) => a.index - b.index);
+  const omitted = items.length - kept.length;
+  const marker = omitted > 0 ? `,(+${omitted})` : '';
+  const compacted = `${head}${kept.map((item) => item.text).join(',')}${marker}${tail}`;
+  return compacted.length <= HEALTH_TRACE_LINE_MAX_CHARS ? compacted : normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS);
+}
+
 function normalizeTraceList(
   value: unknown,
   maxLines: number,
@@ -236,7 +295,8 @@ function normalizeTraceList(
     if (at === null || line === null) continue;
     const safe = sanitizeTraceLine(line);
     if (safe === null) continue;
-    out.push({ at, line: normalizeLineText(safe, HEALTH_TRACE_LINE_MAX_CHARS) });
+    const compacted = compactGattTraceLine(normalizeLineText(safe, Number.MAX_SAFE_INTEGER));
+    out.push({ at, line: normalizeLineText(compacted, HEALTH_TRACE_LINE_MAX_CHARS) });
   }
   return trimTraceLines(out, maxLines, isPriority);
 }
@@ -1186,7 +1246,9 @@ export function appendTraceLine(
   if (maxLines <= 0) return out.slice(0, 0);
   const at = typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Date.now();
   const rawSource = typeof entry.line === 'string' ? normalizeLineText(entry.line, Number.MAX_SAFE_INTEGER) : '';
-  const rawLine = rawSource ? (sanitizeTraceLine(rawSource) ?? '') : '';
+  const sanitized = rawSource ? (sanitizeTraceLine(rawSource) ?? '') : '';
+  // 超长 GATT 行先压 UUID 并保住 2801/2802/mtu/cccd，再受 180 字符硬上限约束。
+  const rawLine = sanitized ? compactGattTraceLine(sanitized) : '';
   if (!rawLine) return trimTraceLines(out, maxLines, isPriority);
   const base = rawLine.slice(0, cap);
 
@@ -1825,8 +1887,9 @@ function buildReport(
  * 渲染紧凑体检报告（Spec §3.4）。
  *
  * - 输入先 `trimSnapshot`，输出恒 ≤ `HEALTH_REPORT_MAX_CHARS`（4000 字符）；
- * - 超长时从最旧的 BLE trace 行开始丢，再丢 cloudTrace 行（优先淘汰 downlink 行，
- *   保留 cloudcmd/ack/reject/diff 云控证据），段尾标 `…(+N 条已省略)`；
+ * - 超长时给 BLE trace / cloud trace 各留保底行数后交替削减较旧行（每桶内部仍优先
+ *   保留 cloudcmd/ack/reject/diff 云控证据，非优先 downlink 先淘汰），段尾标
+ *   `…(+N 条已省略)`；
  * - 返回前整段再过一道材料段预擦 + redactor（含 8 位 hex 幂等放行与能力键白名单保护），
  *   保证即使调用方塞进脏快照也不输出任何原始敏感值。
  */
@@ -1836,16 +1899,29 @@ export function renderHealthReport(input: HealthReportInput): string {
   const cloudTotal = snap.cloudTrace.length;
   let bleLimit = Math.min(bleTotal, HEALTH_TRACE_MAX_LINES);
   let cloudLimit = Math.min(cloudTotal, HEALTH_CLOUD_TRACE_MAX_LINES);
+  const bleFloor = Math.min(bleTotal, HEALTH_REPORT_TRACE_MIN_LINES);
+  const cloudFloor = Math.min(cloudTotal, HEALTH_REPORT_TRACE_MIN_LINES);
 
   let report = buildReport(input, snap, bleLimit, cloudLimit);
-  while (report.length > HEALTH_REPORT_MAX_CHARS && bleLimit > 0) {
-    bleLimit -= 1;
-    report = buildReport(input, snap, bleLimit, cloudLimit);
-  }
-  while (report.length > HEALTH_REPORT_MAX_CHARS && cloudLimit > 0) {
-    cloudLimit -= 1;
-    report = buildReport(input, snap, bleLimit, cloudLimit);
-  }
+  // 先按“每桶保底 + 交替削减余量”做公平裁剪：谁的行数多先减谁，避免 BLE trace 被
+  // 先削到 0 而 cloud trace 仍占满整段预算。第一阶段保住两桶保底行数；必填字段本身
+  // 就吃掉 4000 预算时，第二阶段再同步把保底降为 0，最后仍由兜底切片守住 4000。
+  let turn = 0;
+  const trimFairly = (bleMin: number, cloudMin: number): void => {
+    while (report.length > HEALTH_REPORT_MAX_CHARS && (bleLimit > bleMin || cloudLimit > cloudMin)) {
+      const bleCan = bleLimit > bleMin;
+      const cloudCan = cloudLimit > cloudMin;
+      const takeBle = bleCan && (!cloudCan
+        || bleLimit > cloudLimit
+        || (bleLimit === cloudLimit && turn % 2 === 0));
+      if (takeBle) bleLimit -= 1;
+      else cloudLimit -= 1;
+      turn += 1;
+      report = buildReport(input, snap, bleLimit, cloudLimit);
+    }
+  };
+  trimFairly(bleFloor, cloudFloor);
+  if (report.length > HEALTH_REPORT_MAX_CHARS) trimFairly(0, 0);
   const redacted = redactReportText(report);
   return redacted.length > HEALTH_REPORT_MAX_CHARS
     ? redacted.slice(0, HEALTH_REPORT_MAX_CHARS)

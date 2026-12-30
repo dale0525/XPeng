@@ -21,7 +21,7 @@ test('附加B：进入 await cloudLock 之前续期忙锁，避免 >30s TTL 放�
   const end = bleSrc.indexOf('// 建连前必须停扫描', start);
   assert.ok(end > start, '找不到云端优先分支的边界');
   const block = bleSrc.slice(start, end);
-  const beforeAwait = block.slice(0, block.indexOf('await cloudLock(vin)'));
+  const beforeAwait = block.slice(0, block.indexOf('await cloudLock(vin,'));
   assert.match(
     beforeAwait,
     /proximityBusy = true;\s*\n\s*proximityBusyAt = Date\.now\(\);/,
@@ -33,7 +33,7 @@ test('附加B：cloudLock 返回后校验轮次/启用态，失败转 BLE 前重
   const start = bleSrc.indexOf("action === 'lock' && cloudLock && shouldPreferCloudLock");
   const end = bleSrc.indexOf('// 建连前必须停扫描', start);
   const block = bleSrc.slice(start, end);
-  const afterAwait = block.slice(block.indexOf('await cloudLock(vin)'));
+  const afterAwait = block.slice(block.indexOf('await cloudLock(vin,'));
   assert.match(
     afterAwait,
     /if \(stale\(\) \|\| proximityRun !== run \|\| !proximityEnabled\) \{/,

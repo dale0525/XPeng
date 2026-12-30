@@ -140,9 +140,10 @@ test('真正决定能不能扫的是「有没有持有链路」，不是前后�
 test('scan resumes after the action only when it should still be running', () => {
   const base = { enabled: true, foreground: false, hasMac: true };
   assert.equal(decideScanDuringAction(base), 'resume');
-  // 动作期间用户把开关关了 / 回到前台 / 没有车 MAC，都不该再起扫描。
+  // 动作期间用户把开关关了 / 没有车 MAC，都不该再起扫描；前台不再单独禁扫，
+  // 只要没持链路就恢复扫描，否则前台动作后可能留下数十秒无扫描盲区。
   assert.equal(decideScanDuringAction({ ...base, enabled: false }), 'stay-stopped');
-  assert.equal(decideScanDuringAction({ ...base, foreground: true }), 'stay-stopped');
+  assert.equal(decideScanDuringAction({ ...base, foreground: true }), 'resume');
   assert.equal(decideScanDuringAction({ ...base, hasMac: false }), 'stay-stopped');
 });
 
@@ -421,8 +422,9 @@ test('后台动作后链路已断：应恢复扫描', () => {
   assert.equal(decideScanDuringAction({ enabled: true, foreground: false, hasMac: true, linkHeld: false }), 'resume');
 });
 
-test('前台动作后：由自动切换管理，不手动起扫', () => {
-  assert.equal(decideScanDuringAction({ enabled: true, foreground: true, hasMac: true, linkHeld: false }), 'stay-stopped');
+test('前台动作后未持链路：恢复扫描，避免前台动作造成扫描盲区', () => {
+  assert.equal(decideScanDuringAction({ enabled: true, foreground: true, hasMac: true, linkHeld: false }), 'resume');
+  assert.equal(decideScanDuringAction({ enabled: true, foreground: true, hasMac: true, linkHeld: true }), 'stay-stopped');
 });
 
 // ── 漏扫窗口在判距环境切换时清空（2026-11-20 实测修复）──

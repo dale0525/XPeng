@@ -1781,3 +1781,77 @@ test('固定段护栏：头 + cloud + ble + ranging + cloudkey + v3（0 trace）
   }
   assert.ok(!report.includes('条已省略'));
 });
+
+// ── 7. v0.23.2：GATT 行压缩与 trace 预算公平 ──
+
+test('GATT 长行压缩：180 字符内保留 2801/2802 props、实际 mtu 与 cccd', () => {
+  const items = [
+    '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-2801-b1a015e46d6c props=WRITE,WRITE_NO_RESPONSE',
+    '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-2802-d3df573ff530 props=NOTIFY',
+    ...Array.from({ length: 8 }, (_, i) =>
+      '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-28' +
+      String(10 + i) + '-000000000000 props=READ,NOTIFY'),
+  ];
+  const long = `ble gatt services=${items.join(',')} mtu=247 cccd=indicate`;
+  assert.ok(long.length > HEALTH_TRACE_LINE_MAX_CHARS + 100, `样本长度 ${long.length}`);
+  const out = appendTraceLine([], { at: NOW, line: long }, HEALTH_TRACE_MAX_LINES, HEALTH_TRACE_LINE_MAX_CHARS);
+  assert.equal(out.length, 1);
+  const line = out[0]!.line;
+  assert.ok(line.length <= HEALTH_TRACE_LINE_MAX_CHARS, `压缩后仍超长：${line.length}`);
+  assert.ok(line.includes('2801 props=WRITE,WRITE_NO_RESPONSE'), line);
+  assert.ok(line.includes('2802 props=NOTIFY'), line);
+  assert.ok(line.includes('mtu=247'), line);
+  assert.ok(line.includes('cccd=indicate'), line);
+  assert.ok(!line.includes('0000ed28-abab-'), 'UUID 应缩成短形式');
+  assert.match(line, /,\(\+\d+\)/, '超出 180 字符时保留省略计数');
+});
+
+test('GATT 极限多服务：预留省略标记空间后仍保留 2801/2802 props、mtu 与完整 cccd', () => {
+  const items = [
+    '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-2801-b1a015e46d6c props=WRITE,WRITE_NO_RESPONSE,NOTIFY',
+    '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-2802-d3df573ff530 props=NOTIFY,INDICATE',
+    ...Array.from({ length: 60 }, (_, i) =>
+      '0000ed28-abab-406d-832d-7ad799b479f7/0000ed28-abab-9c8c-' +
+      String(3000 + i) + '-000000000000 props=READ,WRITE,WRITE_NO_RESPONSE,NOTIFY,INDICATE'),
+  ];
+  const long = `ble gatt services=${items.join(',')} mtu=517 cccd=indicate`;
+  const out = appendTraceLine([], { at: NOW, line: long }, HEALTH_TRACE_MAX_LINES, HEALTH_TRACE_LINE_MAX_CHARS);
+  const line = out[0]!.line;
+  assert.ok(line.length <= HEALTH_TRACE_LINE_MAX_CHARS, `压缩后仍超长：${line.length}`);
+  assert.ok(line.includes('2801 props=WRITE,WRITE_NO_RESPONSE,NOTIFY'), line);
+  assert.ok(line.includes('2802 props=NOTIFY,INDICATE'), line);
+  assert.ok(line.includes('mtu=517'), line);
+  assert.ok(line.includes('cccd=indicate'), line);
+  assert.match(line, /,\(\+\d+\)/);
+});
+
+test('报告预算公平：BLE trace 与云控 trace 各自保底，不因裁剪先归零', () => {
+  const bleTrace: TraceLine[] = Array.from({ length: 24 }, (_, i) => ({
+    at: NOW + i,
+    line: `bleline=${String(i).padStart(2, '0')} vin=${FAKE_VIN} ${'b'.repeat(100)}`,
+  }));
+  const cloudTrace: TraceLine[] = Array.from({ length: 24 }, (_, i) => ({
+    at: NOW + i,
+    line: `cloudcmd cap=trunk cmd=trunk.open ref=${String(i).padStart(8, '0')} src=cloud ${'c'.repeat(80)}`,
+  }));
+  const report = renderHealthReport({
+    appVersion: '0.23.2',
+    appVersionCode: 2302,
+    capturedAt: NOW,
+    modelName: 'P5',
+    typeCode: 'DF',
+    snapshot: baseSnapshot({
+      cloud: { cloudCap: 'cloudcap type=DF marker=mandatory seatHeat=1' },
+      ble: { trace: bleTrace },
+      cloudTrace,
+    }),
+  });
+  assert.ok(report.length <= HEALTH_REPORT_MAX_CHARS, `报告超长：${report.length}`);
+  assert.ok(report.includes('cloudcap type=DF marker=mandatory'), '必填段必须完整保留');
+  const bleLines = report.match(/^  \S+ .*bleline=/gm) ?? [];
+  const cloudLines = report.match(/^  \S+ .*cloudcmd /gm) ?? [];
+  assert.ok(bleLines.length >= 4, `BLE trace 保底不足：${bleLines.length}`);
+  assert.ok(cloudLines.length >= 4, `cloud trace 保底不足：${cloudLines.length}`);
+  assert.ok(report.includes('条已省略'));
+  assert.ok(!report.includes(FAKE_VIN), 'trace 中的 VIN 仍必须脱敏');
+});

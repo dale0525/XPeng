@@ -19,7 +19,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ble = readFileSync(join(ROOT, 'apps/mobile/src/core/ble.ts'), 'utf8');
 
 test('cloud lock fallback success clears operationError and republishes state', () => {
-  const fallbackAt = ble.indexOf('const ok = await cloudLock(vin);');
+  const fallbackAt = ble.indexOf('const ok = await cloudLock(vin, () => assertProximitySafeNow(activeCtx));');
   assert.ok(fallbackAt > 0, '找不到云端闭锁兜底调用');
   const okAt = ble.indexOf('if (ok) {', fallbackAt);
   assert.ok(okAt > fallbackAt, '找不到云端兜底成功分支');

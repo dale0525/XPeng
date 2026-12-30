@@ -393,6 +393,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   // 停在初始值 false（实测 11-24 全天 0 条 vehicle-state 就是这个原因，虽然后来
   // bleLink.setVerboseLog 生效了、sample 有写，但这条诊断行一直是哑的）。
   const verboseLogRef = useRef(false);
+  /** 每次切换自动解闭锁开关递增：权限弹窗期间又关掉/切车时，迟到的授权回包不得把开关写回开。 */
+  const proximityToggleSeqRef = useRef(0);
+  /** 测距采集开关调用代次：拒权/迟到回包不得覆盖更新的开关或切车状态。 */
+  const rangingToggleSeqRef = useRef(0);
   const [calibrationVisible, setCalibrationVisible] = useState(false);
   const [suppression, setSuppression] = useState<ProximitySuppression>(DEFAULT_SUPPRESSION);
   const [suppressionVisible, setSuppressionVisible] = useState(false);
@@ -664,9 +668,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     // 在这里读全局键会把「上一辆车」或「别人的车」的标定先装进运行时。
     // 自动闭锁的云端兜底：BLE 发不出去的锁车改走云端 MQTT（service_type 9 / cmd_type 1）。
     // 闭锁天然发生在人已走远、蓝牙已断的时刻，没有这条退路就会像 2026-11-20 那样锁不上。
-    bleLink.setCloudLockFallback(async (expectedVin) => {
+    bleLink.setCloudLockFallback(async (expectedVin, assertSafe) => {
       // 云端兜底跨几秒 await（补连 + 下发 + 等回执），这期间用户可能已经切了车。
       // 把锁 A 车的意图落到 B 车上是最坏的一种误操作，所以每次下发前现比一次当前车。
+      if (typeof assertSafe !== 'function') {
+        diagLog('cloud lock abandoned: missing safety guard');
+        return false;
+      }
       if (vehicleRef.current?.vin !== expectedVin) {
         diagLog(`cloud lock abandoned: switched away from ${redactor.hash(expectedVin)}`);
         return false;
@@ -683,6 +691,9 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
           return false;
         }
       }
+      // 最终下发前调用本次调用透传的同步安全守卫：禁用/标定/切车/锁态/
+      // 手动意图/例外规则/车况变化立即中止；交叠轮次各自绑定闭包，绝不串用。
+      assertSafe();
       const r = await carLink.send(def);
       if (!r.ok) diagLog(cloudLockFailureLogLine(redactor, r));
       return r.ok;
@@ -1061,8 +1072,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     // 否则会让未开放近场/已关蓝牙的车型在后台静默扫描与自动解闭锁。
     const allowProximity = proximityAutoUnlockSupported(next.vehicleTypeCode) && effectiveBleEnabled(next);
     setProximityEnabled(allowProximity && prefs.autoUnlock);
-    await bleLink.setProximityEnabled(allowProximity && prefs.autoUnlock).catch(() => {});
+    const proximityResult = await bleLink.setProximityEnabled(allowProximity && prefs.autoUnlock).catch(() => undefined);
     if (epoch !== epochRef.current) return;
+    if (proximityResult && proximityResult.permissionDenied) {
+      setProximityEnabled(false);
+      void saveProximityPref(next.vin, 'autoUnlock', false);
+      setNotice('需要「附近设备」权限才能开启靠近自动解闭锁，请在系统设置中允许后重试');
+    }
 
     // 不支持 BLE V2 的车在这里就是空操作，`switchVehicle` 已把蓝牙停干净，只走云控。
     try {
@@ -1449,14 +1465,37 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   }, []);
 
   const toggleProximity = (enabled: boolean) => {
+    const vin = vehicleRef.current?.vin ?? '';
+    const toggleSeq = ++proximityToggleSeqRef.current;
     // 手动操作必须落盘：排查「功能为什么会关着」时，只有记录能证明是谁在什么时候关的。
-    void bleLink.logUserAction(`toggle proximity=${enabled} vin=${redactor.hash(vehicleRef.current?.vin)}`);
-    setProximityEnabled(enabled);
-    // 按车分桶：A 车关、B 车开必须各存各的，否则切回 A 车会静默变成开。
-    void saveProximityPref(vehicleRef.current?.vin ?? '', 'autoUnlock', enabled);
-    void bleLink.setProximityEnabled(enabled).catch((error) => {
-      console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
-    });
+    void bleLink.logUserAction(`toggle proximity=${enabled} vin=${redactor.hash(vin)}`);
+    if (!enabled) {
+      setProximityEnabled(false);
+      // 按车分桶：A 车关、B 车开必须各存各的，否则切回 A 车会静默变成开。
+      void saveProximityPref(vin, 'autoUnlock', false);
+      void bleLink.setProximityEnabled(false).catch((error) => {
+        console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
+      });
+      return;
+    }
+    setProximityEnabled(true);
+    void (async () => {
+      // 仅用户明确的前台启用动作可发起权限申请（统一合并、后台只查不弹）。
+      await bleLink.requestBleScanPermission().catch(() => undefined);
+      if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
+      const result = await bleLink.setProximityEnabled(true).catch((error) => {
+        console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
+        return undefined;
+      });
+      if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
+      if (result && result.permissionDenied) {
+        setProximityEnabled(false);
+        void saveProximityPref(vin, 'autoUnlock', false);
+        setNotice('需要「附近设备」权限才能开启靠近自动解闭锁，请在系统设置中允许后重试');
+        return;
+      }
+      if (!result || result.ok) void saveProximityPref(vin, 'autoUnlock', true);
+    })();
   };
 
   /**
@@ -1476,10 +1515,20 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         // P1-2：重开总开关要恢复 BLE 上下文与近场运行态（以前从未跑过 autoPrepareV2，
         // 点尾门会报 context is not prepared，近场也不会自动恢复）。
         if (proximityAutoUnlockSupported(vehicle.vehicleTypeCode) && effectiveBleEnabled(vehicle)) {
+          // 开启蓝牙钥匙过程中可能在等权限弹窗：沿用自动解闭锁开关序号，
+          // 任何用户新操作（如关闭自动解闭锁）都会作废这里的旧 prefs 回写。
+          const toggleSeq = ++proximityToggleSeqRef.current;
           const prefs = await loadProximityPrefs(vin);
-          if (vehicleRef.current?.vin === vin) {
-            setProximityEnabled(prefs.autoUnlock);
-            await bleLink.setProximityEnabled(prefs.autoUnlock).catch(() => {});
+          if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
+          setProximityEnabled(prefs.autoUnlock);
+          if (prefs.autoUnlock) await bleLink.requestBleScanPermission().catch(() => undefined);
+          if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
+          const proximityResult = await bleLink.setProximityEnabled(prefs.autoUnlock).catch(() => undefined);
+          if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
+          if (proximityResult && proximityResult.permissionDenied) {
+            setProximityEnabled(false);
+            void saveProximityPref(vin, 'autoUnlock', false);
+            setNotice('需要「附近设备」权限才能启用靠近自动解闭锁，请在系统设置中允许后重试');
           }
         }
         await bleLink.autoPrepareV2(vehicle).catch(() => {});
@@ -1496,13 +1545,25 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const changeExpRanging = (on: boolean): void => {
     const vin = expTargetVin;
     if (!vin) return;
+    const seq = ++rangingToggleSeqRef.current;
     setExpRangingEnabled(on);
     void native.storageSet(expRangingKey(vin), on ? '1' : '0').catch(() => {});
     // P1-3：Demo/模拟车型覆盖/active-vin 调试态下只落盘 + 更新 UI，绝不改动真实车辆的采集器。
     if (demo?.isDemoActive() || session.kind !== 'active' || typeOverride || debugActiveVinValid) {
       return;
     }
-    void setRangingCollectorEnabled(vin, on).catch(() => {});
+    void (async () => {
+      // 显式用户开启：先走统一合并的前台权限检查/申请，再启动采集。
+      if (on) await bleLink.requestBleScanPermission().catch(() => undefined);
+      if (rangingToggleSeqRef.current !== seq || vehicleRef.current?.vin !== vin) return;
+      const result = await setRangingCollectorEnabled(vin, on).catch(() => undefined);
+      if (rangingToggleSeqRef.current !== seq || vehicleRef.current?.vin !== vin) return;
+      if (on && result?.permissionDenied) {
+        setExpRangingEnabled(false);
+        void native.storageSet(expRangingKey(vin), '0').catch(() => {});
+        setNotice('需要「附近设备」权限才能开启测距采集，请在系统设置中允许后重试');
+      }
+    })();
   };
 
   /**

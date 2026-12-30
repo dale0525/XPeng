@@ -88,7 +88,7 @@ test('runProximityAction 入口含纵深采集守卫', () => {
 
 test('连接/标定/发令入口全部被采集模式短路', () => {
   for (const sig of [
-    'async function holdLink(mac: string): Promise<void>',
+    'async function holdLink(mac: string, options?: HoldLinkOptions): Promise<void>',
     'async function onLinkEstablished(mac: string): Promise<void>',
     'async function startLinkRssiFeed(mac: string): Promise<void>',
     'async function enterLinkMode(): Promise<void>',
@@ -130,7 +130,8 @@ test('feedProximity dispatch 分支先过 shouldDispatchProximityAction', () => 
 });
 
 test('setRangingCollectorEnabled 导出且切车重置采集状态', () => {
-  assert.match(ble, /export async function setRangingCollectorEnabled\(vin: string, on: boolean\): Promise<void>/);
+  assert.match(ble, /export async function setRangingCollectorEnabled\(vin: string, on: boolean\): Promise<ProximityEnableResult>/);
+  assert.match(ble, /permissionDenied: true/);
   assert.match(ble, /setProximityEnabled,\n\s*setRangingCollectorEnabled,/);
   const sw = extractFunction(ble, 'async function switchVehicle(vehicle: Vehicle | null): Promise<void>');
   assert.match(sw, /clearRangingCollectorState\(\);/, 'switchVehicle 未重置采集状态');
