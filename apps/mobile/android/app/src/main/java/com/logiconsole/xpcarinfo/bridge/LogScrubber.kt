@@ -103,6 +103,10 @@ object LogScrubber {
         "signature", "ticket", "camera_live_url",
         "nickName", "nickname", "userName", "username",
         "clientId", "deviceId", "mac", "authDataList",
+        // 位置 / Wi-Fi 隐私：Wi-Fi SSID 与常用地点名称（Issue #48）。
+        "ssid", "wifiSsid", "wifi_ssid", "wifiName", "wifi_name",
+        "placeName", "place_name", "locationName", "location_name",
+        "matchedPlace.name",
         // 三代（V3）密钥材料键名：authKey(32B)/sessionKey(256B)/hmacKey(16B)/keyId(16B)。
         "authKey", "auth_key", "sessionKey", "session_key", "hmacKey", "hmac_key", "keyId", "key_id",
         // BYOK / 大模型接入：API Key、OpenAI Key、自定义接入点与 Base URL。
@@ -122,11 +126,335 @@ object LogScrubber {
     /** 已经脱敏过的稳定形态：8 位 hex 哈希、`-` 占位或 `***` 掩码，导出时不得二次哈希。 */
     private val ALREADY_SCRUBBED = Regex("""(?:[0-9a-f]{8}|-|\*\*\*)""", IGNORE_CASE)
 
-    private val SENSITIVE = Regex(
-        """(?<![\w-])(?:""" + SENSITIVE_KEYS.joinToString("|") { Regex.escape(it) } +
-            """)"?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s)]|$))("[^"]*"|'[^']*'|[^\s,;}"'&]+)""",
-        IGNORE_CASE,
+    private val SENSITIVE_KEYS_SORTED = SENSITIVE_KEYS
+        .map { it.lowercase() }
+        .sortedByDescending { it.length }
+    private val SENSITIVE_KEYS_WITH_NAME = (SENSITIVE_KEYS_SORTED + "name")
+        .sortedByDescending { it.length }
+    private val SHAPE_VALUE_FULL = Regex("^(?:$SHAPE_VALUE)\\)?${'$'}")
+
+    /** 形状声明必须整值精确匹配（兼容报告外层 `s=keyId:string(32))` 的单个尾 `)`）。 */
+    private fun isShapeDeclaration(value: String): Boolean = SHAPE_VALUE_FULL.matches(value)
+
+    private fun isJsonWhitespace(ch: Char?): Boolean =
+        ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+
+    private fun skipJsonWhitespace(raw: String, start: Int): Int {
+        var i = start
+        while (i < raw.length && isJsonWhitespace(raw[i])) i += 1
+        return i
+    }
+    private val SENSITIVE_QUOTED_STRIP = Regex("""^["']|["']$""")
+    private val MAC_ALREADY = Regex("""^mac:[0-9a-f]{8}$""", IGNORE_CASE)
+    private val MAC_VALUE = Regex("""^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$""")
+
+    private data class ParsedSensitiveValue(
+        val end: Int,
+        val content: String,
+        val quoted: Boolean,
     )
+
+    private data class SensitiveReplacement(
+        val end: Int,
+        val replacement: String,
+    )
+
+    private fun isKeyWordChar(ch: Char): Boolean =
+        ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-'
+
+    private fun findSensitiveKeyAt(raw: String, index: Int, keys: List<String>): String? {
+        if (index > 0 && isKeyWordChar(raw[index - 1])) return null
+        for (key in keys) {
+            if (index + key.length > raw.length) continue
+            if (!raw.regionMatches(index, key, 0, key.length, ignoreCase = true)) continue
+            val after = raw.getOrNull(index + key.length)
+            if (after != null && isKeyWordChar(after)) continue
+            return key
+        }
+        return null
+    }
+
+    /** 判断空白后是否紧跟下一个 `key=value` / `key: value` 字段（避免多词值吃掉 tail=ok）。 */
+    private fun looksLikeNextKeyAssignment(raw: String, start: Int): Boolean {
+        var i = start
+        if (i < raw.length && raw[i] == '\\' && i + 1 < raw.length && (raw[i + 1] == '"' || raw[i + 1] == '\'')) {
+            i += 2
+        } else if (i < raw.length && (raw[i] == '"' || raw[i] == '\'')) {
+            i += 1
+        }
+        val keyStart = i
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (isKeyWordChar(ch) || ch == '.') i += 1 else break
+        }
+        if (i == keyStart) return false
+        if (i < raw.length && (raw[i] == '"' || raw[i] == '\'')) {
+            i += 1
+        } else if (i < raw.length && raw[i] == '\\' && i + 1 < raw.length &&
+            (raw[i + 1] == '"' || raw[i + 1] == '\'')
+        ) {
+            i += 2
+        }
+        i = skipJsonWhitespace(raw, i)
+        return i < raw.length && (raw[i] == ':' || raw[i] == '=')
+    }
+
+    /** 解析敏感键值：支持双/单引号、转义 `\"` `\'` `\\`、二次编码 `\"...\"` 与非引号多词值。 */
+    private fun parseSensitiveValueAt(raw: String, start: Int): ParsedSensitiveValue {
+        if (start >= raw.length) return ParsedSensitiveValue(start, "", false)
+        val first = raw[start]
+        if (first == '\\' && start + 1 < raw.length &&
+            (raw[start + 1] == '"' || raw[start + 1] == '\'')
+        ) {
+            val quote = raw[start + 1]
+            var k = start + 2
+            var end = raw.length
+            var closed = false
+            while (k < raw.length) {
+                val ch = raw[k]
+                if (ch == '\r' || ch == '\n') {
+                    end = k
+                    break
+                }
+                if (ch == '\\' && k + 1 < raw.length && raw[k + 1] == quote && raw[k - 1] != '\\') {
+                    end = k + 2
+                    closed = true
+                    break
+                }
+                if (ch == '\\') {
+                    k += 2
+                    continue
+                }
+                k += 1
+            }
+            val contentEnd = if (closed && end >= start + 4 && raw[end - 1] == quote && raw[end - 2] == '\\') {
+                end - 2
+            } else {
+                end
+            }
+            return ParsedSensitiveValue(end, raw.substring(start + 2, contentEnd), true)
+        }
+        if (first == '"' || first == '\'') {
+            val quote = first
+            var k = start + 1
+            var closed = false
+            while (k < raw.length) {
+                val ch = raw[k]
+                if (ch == '\r' || ch == '\n') break
+                if (ch == '\\' && k + 1 < raw.length) {
+                    k += 2
+                    continue
+                }
+                if (ch == quote) {
+                    closed = true
+                    k += 1
+                    break
+                }
+                k += 1
+            }
+            val contentEnd = if (closed) k - 1 else k
+            return ParsedSensitiveValue(k, raw.substring(start + 1, contentEnd), true)
+        }
+        var k = start
+        while (k < raw.length) {
+            val ch = raw[k]
+            // 非引号值：词内 ASCII 撇号（Bob's Home）不当作引号闭合；仅值首字符是引号才走引号解析。
+            // `&` 仅在后随可选空白并紧跟下一个 key=/key: 赋值时才作为 query 分隔符，否则是值内容。
+            if (ch == ',' || ch == ';' || ch == '}' || ch == ']' ||
+                ch == '\r' || ch == '\n'
+            ) {
+                break
+            }
+            if (ch == '&') {
+                val p = skipJsonWhitespace(raw, k + 1)
+                if (p < raw.length && looksLikeNextKeyAssignment(raw, p)) break
+            }
+            if (ch == ' ' || ch == '\t') {
+                var p = k
+                while (p < raw.length && (raw[p] == ' ' || raw[p] == '\t')) p += 1
+                if (p < raw.length && looksLikeNextKeyAssignment(raw, p)) break
+                k = p
+                continue
+            }
+            k += 1
+        }
+        return ParsedSensitiveValue(k, raw.substring(start, k), false)
+    }
+
+    private fun matchSensitiveKeyValueAt(
+        raw: String,
+        index: Int,
+        key: String,
+    ): SensitiveReplacement? {
+        var j = index + key.length
+        if (j < raw.length && raw[j] == '\\' && j + 1 < raw.length &&
+            (raw[j + 1] == '"' || raw[j + 1] == '\'')
+        ) {
+            j += 2
+        } else if (j < raw.length && (raw[j] == '"' || raw[j] == '\'')) {
+            j += 1
+        }
+        j = skipJsonWhitespace(raw, j)
+        if (j >= raw.length || (raw[j] != ':' && raw[j] != '=')) return null
+        j += 1
+        j = skipJsonWhitespace(raw, j)
+
+        val parsed = parseSensitiveValueAt(raw, j)
+        val end = parsed.end
+        val trimmed = parsed.content.trim()
+        if (!parsed.quoted && isShapeDeclaration(trimmed)) {
+            return SensitiveReplacement(end, raw.substring(index, end))
+        }
+        val originalKey = raw.substring(index, index + key.length)
+        if (key.equals("mac", ignoreCase = true)) {
+            val value = SENSITIVE_QUOTED_STRIP.replace(trimmed, "")
+            if (value == "-" || value == "***" || ALREADY_SCRUBBED.matches(value) || MAC_ALREADY.matches(value)) {
+                return SensitiveReplacement(end, raw.substring(index, end))
+            }
+            if (MAC_VALUE.matches(value)) {
+                return SensitiveReplacement(end, "mac:${macHash(value)}")
+            }
+            return SensitiveReplacement(end, "$originalKey=***")
+        }
+        return SensitiveReplacement(end, "$originalKey=***")
+    }
+
+    private fun redactSensitiveKeyValues(raw: String, includeName: Boolean): String {
+        val keys = if (includeName) SENSITIVE_KEYS_WITH_NAME else SENSITIVE_KEYS_SORTED
+        val out = StringBuilder(raw.length)
+        var cursor = 0
+        var i = 0
+        while (i < raw.length) {
+            val key = findSensitiveKeyAt(raw, i, keys)
+            if (key == null) {
+                i += 1
+                continue
+            }
+            val match = matchSensitiveKeyValueAt(raw, i, key)
+            if (match == null) {
+                i += 1
+                continue
+            }
+            out.append(raw, cursor, i).append(match.replacement)
+            cursor = match.end
+            i = if (match.end > i) match.end else i + 1
+        }
+        out.append(raw, cursor, raw.length)
+        return out.toString()
+    }
+
+    private fun matchedPlaceObjectOpenAt(raw: String, index: Int): Int? {
+        if (index > 0 && isKeyWordChar(raw[index - 1])) return null
+        val token = "matchedplace"
+        if (index + token.length > raw.length) return null
+        if (!raw.regionMatches(index, token, 0, token.length, ignoreCase = true)) return null
+        val after = raw.getOrNull(index + token.length)
+        if (after != null && isKeyWordChar(after)) return null
+        var j = index + token.length
+        if (j < raw.length && raw[j] == '\\' && j + 1 < raw.length &&
+            (raw[j + 1] == '"' || raw[j + 1] == '\'')
+        ) {
+            j += 2
+        } else if (j < raw.length && (raw[j] == '"' || raw[j] == '\'')) {
+            j += 1
+        }
+        j = skipJsonWhitespace(raw, j)
+        if (j >= raw.length || (raw[j] != ':' && raw[j] != '=')) return null
+        j += 1
+        j = skipJsonWhitespace(raw, j)
+        return if (j < raw.length && raw[j] == '{') j else null
+    }
+
+    private fun isWordInternalAsciiApostrophe(raw: String, index: Int): Boolean {
+        if (raw.getOrNull(index) != '\'') return false
+        val prev = raw.getOrNull(index - 1) ?: return false
+        val next = raw.getOrNull(index + 1) ?: return false
+        fun isAsciiAlphaNum(ch: Char): Boolean =
+            ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9'
+        return isAsciiAlphaNum(prev) && isAsciiAlphaNum(next)
+    }
+
+    private fun findMatchingBrace(raw: String, open: Int): Int {
+        var depth = 1
+        var k = open + 1
+        while (k < raw.length) {
+            val ch = raw[k]
+            if (ch == '"' || ch == '\'') {
+                if (isWordInternalAsciiApostrophe(raw, k)) {
+                    k += 1
+                    continue
+                }
+                val quote = ch
+                k += 1
+                while (k < raw.length) {
+                    if (raw[k] == '\\' && k + 1 < raw.length) {
+                        k += 2
+                        continue
+                    }
+                    if (raw[k] == quote) {
+                        k += 1
+                        break
+                    }
+                    k += 1
+                }
+                continue
+            }
+            if (ch == '\\' && k + 1 < raw.length && (raw[k + 1] == '"' || raw[k + 1] == '\'')) {
+                val quote = raw[k + 1]
+                k += 2
+                while (k < raw.length) {
+                    if (raw[k] == '\\' && k + 1 < raw.length && raw[k + 1] == quote && raw[k - 1] != '\\') {
+                        k += 2
+                        break
+                    }
+                    if (raw[k] == '\\') {
+                        k += 2
+                        continue
+                    }
+                    k += 1
+                }
+                continue
+            }
+            if (ch == '{') {
+                depth += 1
+            } else if (ch == '}') {
+                depth -= 1
+                if (depth == 0) return k
+            }
+            k += 1
+        }
+        return -1
+    }
+
+    /** 只对 `matchedPlace` 对象内部的 `name` 字段脱敏，避免误伤无关普通 `"name"` 字段。 */
+    private fun redactMatchedPlaceObjectNames(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var cursor = 0
+        var i = 0
+        while (i < raw.length) {
+            val open = matchedPlaceObjectOpenAt(raw, i)
+            if (open == null) {
+                i += 1
+                continue
+            }
+            val close = findMatchingBrace(raw, open)
+            val end = if (close < 0) raw.length else close
+            val inner = raw.substring(open + 1, end)
+            val redactedInner = redactSensitiveKeyValues(inner, includeName = true)
+            out.append(raw, cursor, open + 1).append(redactedInner)
+            if (close < 0) {
+                // 未闭合/截断对象：保守擦除内部 name 到文本末尾，且不再反复前扫。
+                cursor = raw.length
+                break
+            }
+            out.append('}')
+            cursor = close + 1
+            i = close + 1
+        }
+        out.append(raw, cursor, raw.length)
+        return out.toString()
+    }
+
 
     // ② BLE 原始帧：长度留着（排查需要），帧内容整段擦掉。
     private val FRAME = Regex("""\b([rt]x)\s+(\d+)B\s+[0-9A-Fa-f]+\b""")
@@ -139,6 +467,15 @@ object LogScrubber {
     )
     private val COORD = Regex(
         """\b(lat|latitude|lon|lng|longitude)["']?\s*[:=]\s*["']?-?\d+(?:\.\d+)?["']?""",
+        IGNORE_CASE,
+    )
+    // 裸坐标数组 `[lng, lat]`：支持混合精度与科学计数法并校验经纬度范围；仅在至少一个元素
+    // 含 ≥3 位小数、指数记号或紧跟明确位置键名时擦除，避免误伤 `temps=[21.25, 22.75]`。
+    private val COORD_NUM = """[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"""
+    private val COORD_FRACTION = Regex("""\.(\d+)""")
+    private val COORD_ARRAY = Regex(
+        """((?:^|[^\w-])(?:coords?|coordinates?|geolocation|location|position|geo|latlng|lnglat|geopoint)\b["']?\s*[:=]\s*)?""" +
+            """\[\s*["']?($COORD_NUM)["']?\s*,\s*["']?($COORD_NUM)["']?\s*\]""",
         IGNORE_CASE,
     )
 
@@ -165,23 +502,8 @@ object LogScrubber {
         out = BEARER.replace(out, "Bearer ***")
         out = JWT.replace(out, "jwt:***")
         out = SK_KEY.replace(out, "sk:***")
-        out = SENSITIVE.replace(out) { match ->
-            val text = match.value
-            val sep = text.indexOfFirst { it == ':' || it == '=' }
-            val name = (if (sep >= 0) text.substring(0, sep) else text).trimEnd('"', ' ')
-            val value = match.groupValues[1].trim('"', '\'')
-            val isVinOrMac = name.equals("vin", ignoreCase = true) ||
-                name.equals("mac", ignoreCase = true)
-            // 仅 vin/mac 键的已脱敏值（8 位 hex / `-` / `***`）原样放行；其它敏感键
-            // 即使是 8 位 hex（如 verifyCode）也必须擦成 ***。
-            if (isVinOrMac && ALREADY_SCRUBBED.matches(value)) {
-                match.value
-            } else if (name.equals("mac", ignoreCase = true) && MAC.matches(value)) {
-                "mac:${macHash(value)}"
-            } else {
-                "$name=***"
-            }
-        }
+        out = redactMatchedPlaceObjectNames(out)
+        out = redactSensitiveKeyValues(out, includeName = false)
         out = VIN_KEY.replace(out) { match ->
             val value = match.groupValues[1]
             if (ALREADY_SCRUBBED.matches(value)) match.value else "vin:${vinHash(value)}"
@@ -192,6 +514,29 @@ object LogScrubber {
         out = MOBILE.replace(out, "phone:***")
         out = PLATE.replace(out) { "${it.groupValues[1]}**" }
         out = COORD.replace(out) { "${it.groupValues[1]}=***" }
+        out = COORD_ARRAY.replace(out) { match ->
+            val prefix = match.groupValues[1]
+            val first = match.groupValues[2]
+            val second = match.groupValues[3]
+            val a = first.toDoubleOrNull()
+            val b = second.toDoubleOrNull()
+            val valid = a != null && b != null && (
+                (a >= -180.0 && a <= 180.0 && b >= -90.0 && b <= 90.0) ||
+                    (a >= -90.0 && a <= 90.0 && b >= -180.0 && b <= 180.0)
+                )
+            val highPrecision = { token: String ->
+                val digits = COORD_FRACTION.find(token)?.groupValues?.get(1)?.length ?: 0
+                digits >= 3
+            }
+            val isScientific = first.contains('e', ignoreCase = true) ||
+                second.contains('e', ignoreCase = true)
+            val hasLocationKey = prefix.isNotEmpty()
+            if (valid && (highPrecision(first) || highPrecision(second) || isScientific || hasLocationKey)) {
+                "${prefix}[***,***]"
+            } else {
+                match.value
+            }
+        }
         return out
     }
 

@@ -26,6 +26,9 @@ export * from './ble-v2-routing.ts';
 export * from './ble-v2-verify.ts';
 export * from './cloud-capability.ts';
 
+// 离线地理纯函数（Issue #48）。
+export * from './geo.ts';
+
 // AI 车控助手共享契约与安全闸（Issue #35）。
 export * from './ai-contracts.ts';
 export * from './ai-control-gate.ts';

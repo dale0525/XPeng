@@ -209,6 +209,17 @@ const SENSITIVE_KEYS = [
   'signature',
   'ticket',
   'camera_live_url',
+  // 位置 / Wi-Fi 隐私：Wi-Fi SSID 与常用地点名称（Issue #48）。
+  'ssid',
+  'wifiSsid',
+  'wifi_ssid',
+  'wifiName',
+  'wifi_name',
+  'placeName',
+  'place_name',
+  'locationName',
+  'location_name',
+  'matchedPlace.name',
   // 三代（V3）密钥材料键名：authKey(32B)/sessionKey(256B)/hmacKey(16B)/keyId(16B)。
   'authKey',
   'auth_key',
@@ -220,12 +231,13 @@ const SENSITIVE_KEYS = [
   'key_id',
 ];
 
-/** 正则转义：键名要当字面量匹配，不能当模式用。 */
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-const SENSITIVE_KEY_PATTERN = new RegExp(SENSITIVE_KEYS.map(escapeRegExp).join('|'), 'gi');
+/** 小写敏感键名按长度降序：结构扫描时优先匹配更长键（如 `authDataList` 优先于 `authData`）。 */
+const SENSITIVE_KEYS_SORTED = SENSITIVE_KEYS.map((key) => key.toLowerCase()).sort(
+  (a, b) => b.length - a.length,
+);
+const SENSITIVE_KEYS_WITH_NAME = [...SENSITIVE_KEYS_SORTED, 'name'].sort(
+  (a, b) => b.length - a.length,
+);
 
 /** 小写敏感键名集合：供日志构造函数（vehiclefunctions / statusschema）判定键名是否敏感。 */
 const SENSITIVE_KEY_SET = new Set(SENSITIVE_KEYS.map((key) => key.toLowerCase()));
@@ -257,6 +269,330 @@ const SHAPE_VALUE = String.raw`(?:string\(\d+\)|array\(\d+\)|object\(\d+\)|numbe
  */
 const CHINA_PLATE_PATTERN =
   /([京津冀晋蒙辽吉黑沪苏浙皖闽赣鲁豫鄂湘粤桂琼渝川贵云藏陕甘青宁新])\s?([A-Z][·\- ]?[A-Z0-9]{4,6}[A-Z0-9挂学警港澳]?)/gi;
+
+const KEY_WORD_CHAR = /[A-Za-z0-9_-]/;
+const SHAPE_VALUE_FULL = new RegExp(`^(?:${SHAPE_VALUE})\\)?$`);
+
+/** 形状声明必须整值精确匹配（兼容报告外层 `s=keyId:string(32))` 的单个尾 `)`）。 */
+function isShapeDeclaration(value: string): boolean {
+  return SHAPE_VALUE_FULL.test(value);
+}
+
+function isJsonWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function skipJsonWhitespace(raw: string, start: number): number {
+  let i = start;
+  while (i < raw.length && isJsonWhitespace(raw[i])) i += 1;
+  return i;
+}
+const SENSITIVE_QUOTED_STRIP = /^["']|["']$/g;
+
+function isKeyWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && KEY_WORD_CHAR.test(ch);
+}
+
+function findSensitiveKeyAt(
+  raw: string,
+  index: number,
+  keys: readonly string[],
+): string | null {
+  if (index > 0 && isKeyWordChar(raw[index - 1])) return null;
+  for (const key of keys) {
+    if (index + key.length > raw.length) continue;
+    if (raw.slice(index, index + key.length).toLowerCase() !== key) continue;
+    const after = raw[index + key.length];
+    if (isKeyWordChar(after)) continue;
+    return key;
+  }
+  return null;
+}
+
+/** 判断空白后是否紧跟下一个 `key=value` / `key: value` 字段（用于多词值边界，避免吃掉 tail=ok）。 */
+function looksLikeNextKeyAssignment(raw: string, start: number): boolean {
+  let i = start;
+  if (raw[i] === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i += 2;
+  else if (raw[i] === '"' || raw[i] === "'") i += 1;
+  const keyStart = i;
+  while (i < raw.length && /[A-Za-z0-9_.-]/.test(raw[i]!)) i += 1;
+  if (i === keyStart) return false;
+  if (raw[i] === '"' || raw[i] === "'") i += 1;
+  else if (raw[i] === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i += 2;
+  i = skipJsonWhitespace(raw, i);
+  return raw[i] === ':' || raw[i] === '=';
+}
+
+interface ParsedSensitiveValue {
+  end: number;
+  content: string;
+  quoted: boolean;
+}
+
+/** 解析敏感键后面的值：支持双/单引号、转义 `\"` `\'` `\\`、二次编码 `\"...\"` 与非引号值。 */
+function parseSensitiveValueAt(raw: string, start: number): ParsedSensitiveValue {
+  if (start >= raw.length) return { end: start, content: '', quoted: false };
+
+  // 二次编码 JSON 字符串：`\"value\"`（引号前带反斜杠）。
+  if (raw[start] === '\\' && (raw[start + 1] === '"' || raw[start + 1] === "'")) {
+    const quote = raw[start + 1]!;
+    let k = start + 2;
+    let end = raw.length;
+    while (k < raw.length) {
+      const ch = raw[k]!;
+      if (ch === '\r' || ch === '\n') {
+        end = k;
+        break;
+      }
+      if (ch === '\\' && raw[k + 1] === quote && raw[k - 1] !== '\\') {
+        end = k + 2;
+        break;
+      }
+      if (ch === '\\') {
+        k += 2;
+        continue;
+      }
+      k += 1;
+    }
+    const contentEnd = end >= start + 4 && raw[end - 1] === quote && raw[end - 2] === '\\'
+      ? end - 2
+      : end;
+    return { end, content: raw.slice(start + 2, contentEnd), quoted: true };
+  }
+
+  // 普通双/单引号字符串：`\"` / `\'` / `\\` 转义都跳过，不提前截断。
+  if (raw[start] === '"' || raw[start] === "'") {
+    const quote = raw[start]!;
+    let k = start + 1;
+    let closed = false;
+    while (k < raw.length) {
+      const ch = raw[k]!;
+      if (ch === '\r' || ch === '\n') break;
+      if (ch === '\\' && k + 1 < raw.length) {
+        k += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        k += 1;
+        break;
+      }
+      k += 1;
+    }
+    const end = closed ? k : k;
+    const contentEnd = closed ? k - 1 : k;
+    return { end, content: raw.slice(start + 1, contentEnd), quoted: true };
+  }
+
+  // 非引号值：允许中间空格（多词 SSID/地点名）与词内 ASCII 撇号（如 Bob's Home），
+  // 擦到分隔符、换行、行尾或下一个字段前；仅当值首字符是引号时才走引号解析。
+  // `&` 仅在后随可选空白并紧跟下一个 key=/key: 赋值时才作为 query 分隔符，否则是值内容。
+  let k = start;
+  while (k < raw.length) {
+    const ch = raw[k]!;
+    if (
+      ch === ',' || ch === ';' || ch === '}' || ch === ']' ||
+      ch === '\r' || ch === '\n'
+    ) {
+      break;
+    }
+    if (ch === '&') {
+      const p = skipJsonWhitespace(raw, k + 1);
+      if (p < raw.length && looksLikeNextKeyAssignment(raw, p)) break;
+    }
+    if (ch === ' ' || ch === '\t') {
+      let p = k;
+      while (p < raw.length && (raw[p] === ' ' || raw[p] === '\t')) p += 1;
+      if (p < raw.length && looksLikeNextKeyAssignment(raw, p)) break;
+      k = p;
+      continue;
+    }
+    k += 1;
+  }
+  return { end: k, content: raw.slice(start, k), quoted: false };
+}
+
+interface SensitiveReplacement {
+  end: number;
+  replacement: string;
+}
+
+function matchSensitiveKeyValueAt(
+  raw: string,
+  index: number,
+  key: string,
+  hashFn: (value: string) => string,
+): SensitiveReplacement | null {
+  let j = index + key.length;
+  // 键尾可选的闭合引号（含二次编码 `\"`）。
+  if (raw[j] === '\\' && (raw[j + 1] === '"' || raw[j + 1] === "'")) j += 2;
+  else if (raw[j] === '"' || raw[j] === "'") j += 1;
+  j = skipJsonWhitespace(raw, j);
+  if (raw[j] !== ':' && raw[j] !== '=') return null;
+  j += 1;
+  j = skipJsonWhitespace(raw, j);
+
+  const parsed = parseSensitiveValueAt(raw, j);
+  const end = parsed.end;
+  const trimmed = parsed.content.trim();
+  // 字段形状声明（如 `plateNo:string(7)` / `uid:number`）不是机密，原样放行。
+  if (!parsed.quoted && isShapeDeclaration(trimmed)) {
+    return { end, replacement: raw.slice(index, end) };
+  }
+  const originalKey = raw.slice(index, index + key.length);
+  const lowerKey = key.toLowerCase();
+  if (lowerKey === 'mac') {
+    const value = trimmed.replace(SENSITIVE_QUOTED_STRIP, '');
+    if (
+      value === '-' ||
+      value === '***' ||
+      /^[0-9a-f]{8}$/i.test(value) ||
+      /^mac:[0-9a-f]{8}$/i.test(value)
+    ) {
+      return { end, replacement: raw.slice(index, end) };
+    }
+    if (/^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(value)) {
+      return { end, replacement: `mac:${hashFn(value.replace(/[:-]/g, ''))}` };
+    }
+    return { end, replacement: `${originalKey}=***` };
+  }
+  return { end, replacement: `${originalKey}=***` };
+}
+
+function redactSensitiveKeyValues(
+  raw: string,
+  includeName: boolean,
+  hashFn: (value: string) => string,
+): string {
+  const keys = includeName ? SENSITIVE_KEYS_WITH_NAME : SENSITIVE_KEYS_SORTED;
+  let out = '';
+  let cursor = 0;
+  let i = 0;
+  while (i < raw.length) {
+    const key = findSensitiveKeyAt(raw, i, keys);
+    if (key === null) {
+      i += 1;
+      continue;
+    }
+    const match = matchSensitiveKeyValueAt(raw, i, key, hashFn);
+    if (match === null) {
+      i += 1;
+      continue;
+    }
+    out += raw.slice(cursor, i) + match.replacement;
+    cursor = match.end;
+    i = match.end > i ? match.end : i + 1;
+  }
+  return out + raw.slice(cursor);
+}
+
+/** 找 `matchedPlace` 对象 `{...}` 的起始花括号下标（支持引号/转义引号键）。 */
+function matchedPlaceObjectOpenAt(raw: string, index: number): number | null {
+  if (index > 0 && isKeyWordChar(raw[index - 1])) return null;
+  const token = 'matchedplace';
+  if (index + token.length > raw.length) return null;
+  if (raw.slice(index, index + token.length).toLowerCase() !== token) return null;
+  if (isKeyWordChar(raw[index + token.length])) return null;
+  let j = index + token.length;
+  if (raw[j] === '\\' && (raw[j + 1] === '"' || raw[j + 1] === "'")) j += 2;
+  else if (raw[j] === '"' || raw[j] === "'") j += 1;
+  j = skipJsonWhitespace(raw, j);
+  if (raw[j] !== ':' && raw[j] !== '=') return null;
+  j += 1;
+  j = skipJsonWhitespace(raw, j);
+  return raw[j] === '{' ? j : null;
+}
+
+function isWordInternalAsciiApostrophe(raw: string, index: number): boolean {
+  const ch = raw[index];
+  if (ch !== "'") return false;
+  const prev = raw[index - 1];
+  const next = raw[index + 1];
+  return prev !== undefined && next !== undefined &&
+    /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next);
+}
+
+function findMatchingBrace(raw: string, open: number): number {
+  let depth = 1;
+  let k = open + 1;
+  while (k < raw.length) {
+    const ch = raw[k]!;
+    if (ch === '"' || ch === "'") {
+      if (isWordInternalAsciiApostrophe(raw, k)) {
+        k += 1;
+        continue;
+      }
+      const quote = ch;
+      k += 1;
+      while (k < raw.length) {
+        if (raw[k] === '\\' && k + 1 < raw.length) {
+          k += 2;
+          continue;
+        }
+        if (raw[k] === quote) {
+          k += 1;
+          break;
+        }
+        k += 1;
+      }
+      continue;
+    }
+    if (ch === '\\' && (raw[k + 1] === '"' || raw[k + 1] === "'")) {
+      const quote = raw[k + 1]!;
+      k += 2;
+      while (k < raw.length) {
+        if (raw[k] === '\\' && raw[k + 1] === quote && raw[k - 1] !== '\\') {
+          k += 2;
+          break;
+        }
+        if (raw[k] === '\\') {
+          k += 2;
+          continue;
+        }
+        k += 1;
+      }
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return k;
+    }
+    k += 1;
+  }
+  return -1;
+}
+
+/** 只对 `matchedPlace` 对象内部的 `name` 字段脱敏，避免误伤无关普通 `"name"` 字段。 */
+function redactMatchedPlaceObjectNames(
+  raw: string,
+  hashFn: (value: string) => string,
+): string {
+  let out = '';
+  let cursor = 0;
+  let i = 0;
+  while (i < raw.length) {
+    const open = matchedPlaceObjectOpenAt(raw, i);
+    if (open === null) {
+      i += 1;
+      continue;
+    }
+    const close = findMatchingBrace(raw, open);
+    const end = close < 0 ? raw.length : close;
+    const inner = raw.slice(open + 1, end);
+    const redactedInner = redactSensitiveKeyValues(inner, true, hashFn);
+    out += raw.slice(cursor, open + 1) + redactedInner;
+    if (close < 0) {
+      // 未闭合/截断对象：保守擦除其内部 name 到文本末尾，且不再反复前扫。
+      cursor = raw.length;
+      break;
+    }
+    out += '}';
+    cursor = close + 1;
+    i = close + 1;
+  }
+  return out + raw.slice(cursor);
+}
 
 export function createRedactor(salt: string = createSessionSalt()): DiagnosticRedactor {
   const hash = (value: string | number | null | undefined): string => {
@@ -311,41 +647,11 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     out = out.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, 'jwt:***');
     // ③b BYOK 密钥形状：`sk-` 开头、后跟 ≥16 位 [A-Za-z0-9_-]。裸 Key（无键名）也必须擦。
     out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk:***');
-    // ④ 键值对形式的令牌/密钥/标识：整段值擦成 ***。键名前必须不是字母数字与连字符
-    //   （`(?<![\w-])`），否则 `xp-uid` 会被 `uid` 的子匹配先吃掉一半。
-    out = out.replace(
-      new RegExp(
-        `(?<![\\w-])(?:${SENSITIVE_KEY_PATTERN.source})"?\\s*[:=]\\s*(?!${SHAPE_VALUE}(?:[,;\\s)]|$))` +
-        `("[^"]*"|'[^']*'|[^\\s,;}"'&]+)`,
-        'gi',
-      ),
-      (match) => {
-        const sep = match.search(/[:=]/);
-        const name = (sep >= 0 ? match.slice(0, sep) : match).replace(/["\s]+$/, '');
-        // `mac` 键的值若是 MAC 形状走不可逆短哈希（与形状规则 `mac:…` 及原生
-        // `LogScrubber.kt` 同一口径）：既满足「新增敏感键必须脱敏」，又保持既有
-        // `mac=<hash>` 断言与跨行可关联性；非 MAC 形状的值一律 `***`。
-        // 已经是 `mac:<8hex>` / `mac=<8hex>` 的值原样放行，避免导出时的二次处理
-        // 把 JS 侧已哈希的 MAC 再擦掉/再哈希，导致跨层哈希不一致。
-        if (name.replace(/^["']+/, '').toLowerCase() === 'mac') {
-          const rawValue = (sep >= 0 ? match.slice(sep + 1) : '').trim().replace(/^["']+|["']+$/g, '');
-          // 与 `vin=-` 同口径：无值占位 `-` 与已擦除 `***` 原样放行，不改写成 `mac=***`。
-          if (
-            rawValue === '-' ||
-            rawValue === '***' ||
-            /^[0-9a-f]{8}$/i.test(rawValue) ||
-            /^mac:[0-9a-f]{8}$/i.test(rawValue)
-          ) {
-            return match;
-          }
-          if (/^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(rawValue)) {
-            return `mac:${hash(rawValue.replace(/[:-]/g, ''))}`;
-          }
-          return `${name}=***`;
-        }
-        return `${name}=***`;
-      },
-    );
+    // ④ 结构/转义感知的敏感键值扫描：支持双/单引号、转义 `"`/`\'`/`\\`、二次编码
+    //   JSON 键值、无引号多词值，以及仅对 `matchedPlace` 对象内的 `name` 字段脱敏；
+    //   同时保留后续 JSON/日志字段不被误删。
+    out = redactMatchedPlaceObjectNames(out, hash);
+    out = redactSensitiveKeyValues(out, false, hash);
     // ④b `vin` 键值显式 hash（非 17 位形态的 VIN 也要进哈希）；已是 8 位哈希/形状声明/
     //    类型关键字时保持原样，避免把 `vehicleListLogLine` 里的 `vin=<hash>` 二次哈希。
     out = out.replace(
@@ -397,6 +703,35 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     out = out.replace(
       /(?<![\w-])(lat|latitude|lon|lng|longitude)\b["']?\s*[:=]\s*["']?\s*-?\d+(?:\.\d+)?["']?/gi,
       (_m, key: string) => `${key}=***`,
+    );
+    // ⑪ 裸坐标数组 `[lng, lat]`：支持混合精度与科学计数法，校验经纬度范围；至少一个元素
+    //    含 ≥3 位小数、采用指数记号且解为合法经纬度，或紧跟明确位置键名时才擦除，
+    //    避免误伤 `temps=[21.25, 22.75]` 等 ≤2 位小数遥测数组。
+    out = out.replace(
+      /((?:^|[^\w-])(?:coords?|coordinates?|geolocation|location|position|geo|latlng|lnglat|geopoint)\b["']?\s*[:=]\s*)?\[\s*["']?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)["']?\s*,\s*["']?([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)["']?\s*\]/gi,
+      (
+        match: string,
+        prefix: string | undefined,
+        first: string,
+        second: string,
+      ) => {
+        const a = Number(first);
+        const b = Number(second);
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return match;
+        const validLngLat = a >= -180 && a <= 180 && b >= -90 && b <= 90;
+        const validLatLng = a >= -90 && a <= 90 && b >= -180 && b <= 180;
+        if (!validLngLat && !validLatLng) return match;
+        const tokenHasHighPrecision = (token: string): boolean => {
+          const fraction = token.match(/\.(\d+)/);
+          return fraction ? fraction[1]!.length >= 3 : false;
+        };
+        const isScientific = /[eE]/.test(first) || /[eE]/.test(second);
+        const hasExplicitLocationKey = Boolean(prefix);
+        if (!tokenHasHighPrecision(first) && !tokenHasHighPrecision(second) && !isScientific && !hasExplicitLocationKey) {
+          return match;
+        }
+        return `${prefix ?? ''}[***,***]`;
+      },
     );
     return out;
   };

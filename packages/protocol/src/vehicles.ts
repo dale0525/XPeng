@@ -75,6 +75,13 @@ export interface VehicleStatus {
       hvac_quick_warm_mode: number;
       hvac_quick_cool_mode: number;
       hvac_high_temp_mode: number;
+      /** 方向盘加热（`steering_wheel_heat`；部分车型无此硬件/字段，投影缺失返 null；多车型编码未逐一实证）。 */
+      steering_wheel_heat?: number;
+      /** 后视镜加热（`hvac_mirror_heat_mode`；部分车型无此硬件/字段，投影缺失返 null；多车型编码未逐一实证）。 */
+      hvac_mirror_heat_mode?: number;
+      /** 兼容旧声明的可选字段（旧键未经实证，投影不读取，缺失返 null）。 */
+      steering_heat?: number;
+      mirror_heat?: number;
     };
     charge: {
       battery_soc: number;
@@ -156,7 +163,42 @@ export interface VehicleStatus {
       coordValid: number;
     };
   };
-  digital_vehicle: any;
+  /** `digital_vehicle` 子域（部分帧/车型可能为 null；字段均按可缺省处理）。 */
+  digital_vehicle: VehicleDigitalStatus | null;
+}
+
+/** `digital_vehicle` 域：`parking` / `sentinel` / `charge` / `drive` / `ota` 等（按可缺省声明）。 */
+export interface VehicleDigitalStatus {
+  parking?: {
+    /** READY/上电就绪原始值；路径与 0|1 编码未多车型实证，仅按三态原值投影。 */
+    vehicle_ready?: number;
+    cur_uid?: number;
+    apvoice?: number;
+    [key: string]: unknown;
+  };
+  sentinel?: {
+    cur_uid?: number;
+    /** 哨兵异常震动标记（真实字段 `abnormal_vibration`）。 */
+    abnormal_vibration?: number;
+    /** 哨兵异常震动 `_st` 原始数值（时间单位/语义未实证，不换算）。 */
+    abnormal_vibration_st?: number;
+    [key: string]: unknown;
+  };
+  charge?: {
+    charging_state?: number;
+    charge_connector_status?: number;
+    [key: string]: unknown;
+  };
+  drive?: {
+    latitude?: number;
+    longitude?: number;
+    angle?: number;
+    p_shift_st?: number;
+    [key: string]: unknown;
+  };
+  /** 车机 OTA 状态 JSON 字符串（如 `{"status":99,"timestamp":...}`）或对象；`status` 枚举含义未实证。 */
+  ota?: string | Record<string, unknown> | null;
+  [key: string]: unknown;
 }
 
 export interface MqttAccount {

@@ -18,6 +18,11 @@ import {
   validateAiBaseUrl,
   validateAiProviderConfig,
 } from '../packages/protocol/src/ai-config.ts';
+import {
+  DEFAULT_AI_PRIVACY_SETTINGS,
+  normalizeAiPrivacySettings,
+} from '../packages/protocol/src/ai-contracts.ts';
+import { createAiConfigStore } from '../apps/mobile/src/core/ai-config-store.ts';
 
 test('六组服务商预设：id 齐全且默认 Base URL 均为 https（自定义为空）', () => {
   assert.equal(AI_PROVIDER_PRESETS.length, 6);
@@ -158,4 +163,324 @@ test('maskApiKey：绝不暴露完整明文，短 Key 全掩码', () => {
   const maskedRaw = maskApiKey(raw);
   assert.ok(!maskedRaw.includes(raw));
   assert.ok(maskedRaw.includes('****'));
+});
+
+test('隐私开关契约：默认全关，旧配置缺省/坏值规范化后无损默认为 false', () => {
+  assert.deepEqual(DEFAULT_AI_PRIVACY_SETTINGS, { allowLocation: false, allowWifi: false });
+  for (const raw of [undefined, null, {}, { allowLocation: undefined }, [], 'bad', 42]) {
+    assert.deepEqual(normalizeAiPrivacySettings(raw), { allowLocation: false, allowWifi: false });
+  }
+  // 只接受严格 true，非布尔真值不视为授权。
+  assert.deepEqual(normalizeAiPrivacySettings({ allowLocation: true, allowWifi: 1 }), {
+    allowLocation: true,
+    allowWifi: false,
+  });
+  assert.deepEqual(normalizeAiPrivacySettings({ allowLocation: 'true', allowWifi: true }), {
+    allowLocation: false,
+    allowWifi: true,
+  });
+});
+
+test('aiConfigStore 隐私存储：旧配置升级默认全 false，未配置 BYOK 也可独立落盘且不破坏 apiKey', async () => {
+  // 模拟原生 SharedPreferences：已有旧配置（无隐私键）与加密 apiKey。
+  const prefs: Record<string, string> = {
+    providerId: 'deepseek',
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-chat',
+    reasoningEffort: 'high',
+    apiKeyEnc: 'enc:keep-this-ciphertext',
+  };
+  const calls: string[] = [];
+  const fakeNative = {
+    async getConfigSummary() {
+      return {
+        configured: true,
+        providerId: 'deepseek',
+        baseUrl: 'https://api.deepseek.com',
+        model: 'deepseek-chat',
+        reasoningEffort: 'high' as const,
+        hasApiKey: true,
+        maskedKey: 'sk-****cdef',
+      };
+    },
+    async saveConfig() {
+      throw new Error('隐私开关切换不应触发 saveConfig 表单校验');
+    },
+    async clearConfig() {
+      calls.push('clearConfig');
+    },
+    async getApiKey() {
+      return 'plain-key-should-not-leak';
+    },
+    async isNetworkAvailable() {
+      return true;
+    },
+    async getPrivacySettings() {
+      // 旧配置没有 privacyAllow* 键 → 返回 null/缺省，TS 侧必须规范化为 false。
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+    async setPrivacySettings(settings: Partial<{ allowLocation: boolean; allowWifi: boolean }>) {
+      calls.push('setPrivacySettings');
+      if (typeof settings.allowLocation === 'boolean') {
+        prefs.privacyAllowLocation = settings.allowLocation ? '1' : '0';
+      }
+      if (typeof settings.allowWifi === 'boolean') {
+        prefs.privacyAllowWifi = settings.allowWifi ? '1' : '0';
+      }
+      // 模拟原生：只更新实际传入的键，并返回最新完整双键对象。
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+  };
+  const store = createAiConfigStore(fakeNative);
+  assert.equal(store.isAvailable(), true);
+
+  // 旧配置升级：默认全关。
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: false });
+
+  const seen: Array<{ allowLocation: boolean; allowWifi: boolean }> = [];
+  const unsubscribe = store.subscribePrivacySettings((next) => seen.push({ ...next }));
+  assert.equal(seen.length, 0, '订阅本身不应立即回调');
+
+  // 未配置任何 API Key/Base URL 也能独立切换并立即通知。
+  const saved = await store.setPrivacySettings({ allowLocation: true, allowWifi: false });
+  assert.deepEqual(saved, { allowLocation: true, allowWifi: false });
+  assert.deepEqual(prefs.privacyAllowLocation, '1');
+  assert.deepEqual(prefs.privacyAllowWifi, '0');
+  assert.equal(prefs.apiKeyEnc, 'enc:keep-this-ciphertext', '切换隐私开关不得破坏既有密文');
+  assert.equal(prefs.providerId, 'deepseek');
+  assert.equal(calls.includes('setPrivacySettings'), true);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], { allowLocation: true, allowWifi: false });
+
+  // 相同值重复切换不重复通知。
+  await store.setPrivacySettings({ allowLocation: true, allowWifi: false });
+  assert.equal(seen.length, 1);
+
+  // 只切一个字段时保留另一个字段当前值。
+  const both = await store.setPrivacySettings({ allowWifi: true });
+  assert.deepEqual(both, { allowLocation: true, allowWifi: true });
+  assert.equal(seen.length, 2);
+  assert.equal(prefs.apiKeyEnc, 'enc:keep-this-ciphertext');
+
+  // 取消订阅后不再收到通知。
+  unsubscribe();
+  await store.setPrivacySettings({ allowLocation: false, allowWifi: false });
+  assert.equal(seen.length, 2);
+  assert.equal(prefs.privacyAllowLocation, '0');
+  assert.equal(prefs.privacyAllowWifi, '0');
+  assert.equal(prefs.apiKeyEnc, 'enc:keep-this-ciphertext');
+
+  // getPrivacySettings 从原生同步内存快照。
+  prefs.privacyAllowLocation = '1';
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: true, allowWifi: false });
+  // clearConfig 由原生负责保留隐私开关；TS 不重置内存快照。
+  await store.clearConfig();
+  assert.equal(calls.includes('clearConfig'), true);
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: true, allowWifi: false });
+});
+
+test('aiConfigStore 隐私降级：原生缺失时默认全 false，内存切换仍可通知订阅者', async () => {
+  const store = createAiConfigStore(null);
+  assert.equal(store.isAvailable(), false);
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: false });
+  const seen: unknown[] = [];
+  const unsubscribe = store.subscribePrivacySettings((next) => seen.push(next));
+  assert.deepEqual(await store.setPrivacySettings({ allowLocation: true, allowWifi: true }), {
+    allowLocation: true,
+    allowWifi: true,
+  });
+  assert.equal(seen.length, 1);
+  unsubscribe();
+});
+
+test('aiConfigStore 隐私并发：串行队列 + 原生 Partial 更新避免并发覆盖', async () => {
+  const prefs: Record<string, string> = { privacyAllowLocation: '1', privacyAllowWifi: '0' };
+  const setCalls: Array<Partial<{ allowLocation: boolean; allowWifi: boolean }>> = [];
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const fakeNative = {
+    async getConfigSummary() {
+      throw new Error('unused');
+    },
+    async saveConfig() {
+      throw new Error('unused');
+    },
+    async clearConfig() {},
+    async getApiKey() {
+      return null;
+    },
+    async isNetworkAvailable() {
+      return true;
+    },
+    async getPrivacySettings() {
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+    async setPrivacySettings(settings: Partial<{ allowLocation: boolean; allowWifi: boolean }>) {
+      // 保序记录调用参数并人为延迟：若 TS 侧未串行化，两个 Partial 会并发互相覆盖。
+      setCalls.push({ ...settings });
+      await delay(settings.allowLocation === false ? 20 : 5);
+      if (typeof settings.allowLocation === 'boolean') {
+        prefs.privacyAllowLocation = settings.allowLocation ? '1' : '0';
+      }
+      if (typeof settings.allowWifi === 'boolean') {
+        prefs.privacyAllowWifi = settings.allowWifi ? '1' : '0';
+      }
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+  };
+  const store = createAiConfigStore(fakeNative);
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: true, allowWifi: false });
+
+  const [first, second] = await Promise.all([
+    store.setPrivacySettings({ allowLocation: false }),
+    store.setPrivacySettings({ allowWifi: true }),
+  ]);
+  assert.deepEqual(first, { allowLocation: false, allowWifi: false });
+  assert.deepEqual(second, { allowLocation: false, allowWifi: true });
+  assert.deepEqual(prefs, { privacyAllowLocation: '0', privacyAllowWifi: '1' });
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: true });
+  // 每个请求只传调用方显式指定的键，不补齐未传字段。
+  assert.deepEqual(setCalls, [{ allowLocation: false }, { allowWifi: true }]);
+});
+
+test('aiConfigStore 隐私未 read 直接局部写：不覆盖持久化中的另一项 true', async () => {
+  const prefs: Record<string, string> = { privacyAllowLocation: '1', privacyAllowWifi: '0' };
+  const fakeNative = {
+    async getConfigSummary() {
+      throw new Error('unused');
+    },
+    async saveConfig() {
+      throw new Error('unused');
+    },
+    async clearConfig() {},
+    async getApiKey() {
+      return null;
+    },
+    async isNetworkAvailable() {
+      return true;
+    },
+    async getPrivacySettings() {
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+    async setPrivacySettings(settings: Partial<{ allowLocation: boolean; allowWifi: boolean }>) {
+      if (typeof settings.allowLocation === 'boolean') {
+        prefs.privacyAllowLocation = settings.allowLocation ? '1' : '0';
+      }
+      if (typeof settings.allowWifi === 'boolean') {
+        prefs.privacyAllowWifi = settings.allowWifi ? '1' : '0';
+      }
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+  };
+  const store = createAiConfigStore(fakeNative);
+  // 不先 getPrivacySettings；TS 内存快照仍为 false,false，但只显式写 allowWifi，不得覆盖 allowLocation=true。
+  const result = await store.setPrivacySettings({ allowWifi: true });
+  assert.deepEqual(result, { allowLocation: true, allowWifi: true });
+  assert.deepEqual(prefs, { privacyAllowLocation: '1', privacyAllowWifi: '1' });
+});
+
+test('aiConfigStore 隐私写失败：不更新快照、不通知订阅者且向上 reject', async () => {
+  const prefs: Record<string, string> = { privacyAllowLocation: '0', privacyAllowWifi: '0' };
+  const fakeNative = {
+    async getConfigSummary() {
+      throw new Error('unused');
+    },
+    async saveConfig() {
+      throw new Error('unused');
+    },
+    async clearConfig() {},
+    async getApiKey() {
+      return null;
+    },
+    async isNetworkAvailable() {
+      return true;
+    },
+    async getPrivacySettings() {
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+    async setPrivacySettings() {
+      throw new Error('commit failed');
+    },
+  };
+  const store = createAiConfigStore(fakeNative);
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: false });
+  const seen: unknown[] = [];
+  const unsubscribe = store.subscribePrivacySettings((next) => seen.push(next));
+  await assert.rejects(
+    () => store.setPrivacySettings({ allowLocation: true }),
+    /commit failed/,
+  );
+  assert.equal(seen.length, 0, '写失败不得通知订阅者');
+  // 再读仍为持久化旧值（没有被假成功的内存快照污染）。
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: false });
+  unsubscribe();
+});
+
+test('aiConfigStore 隐私读失败：fail-closed 返回全 false，且不覆盖持久化 true 记录', async () => {
+  const prefs: Record<string, string> = { privacyAllowLocation: '1', privacyAllowWifi: '1' };
+  let failRead = true;
+  const fakeNative = {
+    async getConfigSummary() {
+      throw new Error('unused');
+    },
+    async saveConfig() {
+      throw new Error('unused');
+    },
+    async clearConfig() {},
+    async getApiKey() {
+      return null;
+    },
+    async isNetworkAvailable() {
+      return true;
+    },
+    async getPrivacySettings() {
+      if (failRead) throw new Error('read failed');
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+    async setPrivacySettings(settings: Partial<{ allowLocation: boolean; allowWifi: boolean }>) {
+      if (typeof settings.allowLocation === 'boolean') {
+        prefs.privacyAllowLocation = settings.allowLocation ? '1' : '0';
+      }
+      if (typeof settings.allowWifi === 'boolean') {
+        prefs.privacyAllowWifi = settings.allowWifi ? '1' : '0';
+      }
+      return {
+        allowLocation: prefs.privacyAllowLocation === '1',
+        allowWifi: prefs.privacyAllowWifi === '1',
+      };
+    },
+  };
+  const store = createAiConfigStore(fakeNative);
+  const seen: unknown[] = [];
+  const unsubscribe = store.subscribePrivacySettings((next) => seen.push(next));
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: false, allowWifi: false });
+  assert.equal(seen.length, 0, '读失败不得发布或通知');
+  // 底层持久化 true 记录未被写 false 覆盖；恢复后可读到真实值。
+  assert.deepEqual(prefs, { privacyAllowLocation: '1', privacyAllowWifi: '1' });
+  failRead = false;
+  assert.deepEqual(await store.getPrivacySettings(), { allowLocation: true, allowWifi: true });
+  unsubscribe();
 });

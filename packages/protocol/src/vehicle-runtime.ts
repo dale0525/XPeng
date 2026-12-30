@@ -25,6 +25,11 @@ export interface VehicleRuntime {
   /** 当前账号 uid（字符串，与 MQTT 主题一致）。 */
   uid: string;
   lastStatus: VehicleStatus | null;
+  /**
+   * 最近一次本地采纳状态的时间（ms）。可选：由调用方在采纳状态帧时写入
+   * `Date.now()`，供车况投影输出 `statusReceivedAt` 数据新鲜度；切车/断开清零。
+   */
+  lastStatusAt?: number;
   /** 已采纳过的推送 msg_id，旧报文重放时用来去重。 */
   seenPushIds: Set<string>;
   /** 回执之后的过期推送窗口截止时刻（ms）。 */
@@ -82,6 +87,7 @@ export function resetForSwitch(runtime: VehicleRuntime, nextVin: string, nextUid
   runtime.vin = nextVin.trim();
   runtime.uid = String(nextUid);
   runtime.lastStatus = null;
+  runtime.lastStatusAt = undefined;
   runtime.seenPushIds.clear();
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
@@ -98,6 +104,7 @@ export function resetForDisconnect(runtime: VehicleRuntime): number {
   runtime.vin = '';
   runtime.uid = '';
   runtime.lastStatus = null;
+  runtime.lastStatusAt = undefined;
   runtime.seenPushIds.clear();
   runtime.ignorePushesUntil = 0;
   runtime.statusQueryAt = null;
