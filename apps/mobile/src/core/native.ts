@@ -141,6 +141,88 @@ export function shareLog(headerText: string): Promise<string> {
   return requireLogBridge().shareLog(headerText);
 }
 
+/**
+ * BLE V2 离线材料保险库的原生桥门面（Issue #57 / 3A XpengBleModule 5 个方法）。
+ *
+ * 返回原始字符串/布尔/数量，所有载荷加密与校验都在原生侧完成；JS 侧只负责透传，
+ * 绝不在这里打印 payloadJson 或任何材料内容。读/写/单删缺失时降级；清理/待清重试
+ * 缺失原生方法时必须 reject，绝不能返回 0 伪装成功。
+ */
+interface BleVaultNative {
+  readBleMaterial?(uid: string, vin: string): Promise<string | null>;
+  writeBleMaterial?(uid: string, vin: string, payloadJson: string): Promise<boolean>;
+  deleteBleMaterial?(uid: string, vin: string): Promise<boolean>;
+  clearBleMaterialsForAccount?(uid: string): Promise<number>;
+  retryPendingBleMaterialClears?(): Promise<number>;
+}
+
+const bleVaultBridge = NativeModules.XpengBle as BleVaultNative | undefined;
+
+/** typed Vault 5 方法门面；读写/单删缺失降级（读 null / 写 false / 单删 false），账号清理与待清重试缺失/异常必 reject。 */
+export const bleVaultNative = {
+  async readBleMaterial(uid: string, vin: string): Promise<string | null> {
+    if (!bleVaultBridge || typeof bleVaultBridge.readBleMaterial !== 'function') return null;
+    try {
+      const raw = await bleVaultBridge.readBleMaterial(uid, vin);
+      return typeof raw === 'string' ? raw : null;
+    } catch {
+      return null;
+    }
+  },
+  async writeBleMaterial(uid: string, vin: string, payloadJson: string): Promise<boolean> {
+    if (!bleVaultBridge || typeof bleVaultBridge.writeBleMaterial !== 'function') return false;
+    try {
+      return Boolean(await bleVaultBridge.writeBleMaterial(uid, vin, payloadJson));
+    } catch {
+      return false;
+    }
+  },
+  async deleteBleMaterial(uid: string, vin: string): Promise<boolean> {
+    if (!bleVaultBridge || typeof bleVaultBridge.deleteBleMaterial !== 'function') return false;
+    try {
+      return Boolean(await bleVaultBridge.deleteBleMaterial(uid, vin));
+    } catch {
+      return false;
+    }
+  },
+  async clearBleMaterialsForAccount(uid: string): Promise<number> {
+    if (!bleVaultBridge || typeof bleVaultBridge.clearBleMaterialsForAccount !== 'function') {
+      throw new Error('ble_vault_unavailable');
+    }
+    // 透传原生删除异常：调用失败必须让上层看到 reject，绝不能伪装成「无文件 0」。
+    const count = await bleVaultBridge.clearBleMaterialsForAccount(uid);
+    return typeof count === 'number' && Number.isFinite(count) ? count : -1;
+  },
+  async retryPendingBleMaterialClears(): Promise<number> {
+    if (!bleVaultBridge || typeof bleVaultBridge.retryPendingBleMaterialClears !== 'function') {
+      throw new Error('ble_vault_unavailable');
+    }
+    const count = await bleVaultBridge.retryPendingBleMaterialClears();
+    return typeof count === 'number' && Number.isFinite(count) ? count : -1;
+  },
+};
+
+/** 顶层同名导出：`createNativeBleV2VaultBackend` 惰性 require('./native') 时可直接拾取。 */
+export function readBleMaterial(uid: string, vin: string): Promise<string | null> {
+  return bleVaultNative.readBleMaterial(uid, vin);
+}
+
+export function writeBleMaterial(uid: string, vin: string, payloadJson: string): Promise<boolean> {
+  return bleVaultNative.writeBleMaterial(uid, vin, payloadJson);
+}
+
+export function deleteBleMaterial(uid: string, vin: string): Promise<boolean> {
+  return bleVaultNative.deleteBleMaterial(uid, vin);
+}
+
+export function clearBleMaterialsForAccount(uid: string): Promise<number> {
+  return bleVaultNative.clearBleMaterialsForAccount(uid);
+}
+
+export function retryPendingBleMaterialClears(): Promise<number> {
+  return bleVaultNative.retryPendingBleMaterialClears();
+}
+
 /** 清空日志（只在用户显式点击时调用）。 */
 export async function clearLog(): Promise<void> {
   await requireLogBridge().clearLog();

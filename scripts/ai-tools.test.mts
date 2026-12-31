@@ -2402,6 +2402,7 @@ function createRealBleHarness(blockPoint: 'permissionStatus' | 'materials.take' 
     message: base64Encode(new Uint8Array([1, 2, 3, 4])),
     verifyCode: { code: '00112233445566778899aabbccddeeff', index: 1 },
     release: () => { materialReleases += 1; },
+    confirmSent: () => {},
   };
 
   const sessionTransport = {
@@ -2472,6 +2473,31 @@ function createRealBleHarness(blockPoint: 'permissionStatus' | 'materials.take' 
       return material;
     },
   };
+  const vaultCoordinator = {
+    async prepareWrite() {
+      if (blockPoint === 'materials.take') {
+        gateEntered = true;
+        await gate;
+      }
+      return {
+        material,
+        uid: 'u1',
+        vin: 'LDC61A2A1NG123456',
+        offline: false,
+        remainingAfter: 0,
+        offlineConsumedBefore: false,
+        releaseOnZeroWrite: async () => { material.release(); },
+      };
+    },
+    beginWrite() {},
+    endWrite() {},
+    async handleWriteFailure(_commit: unknown, writesBefore: number | undefined, writesAfter: number) {
+      if (writesBefore !== undefined && writesAfter !== writesBefore) return;
+      material.release();
+    },
+  };
+  const handleAuthRejection = () => {};
+  const isBleAuthenticationRejectedError = () => false;
   const contexts = {
     get: (_account: string, vin: string) => ({
       vin,
@@ -2501,6 +2527,9 @@ function createRealBleHarness(blockPoint: 'permissionStatus' | 'materials.take' 
     publishState: () => {},
     captureNativeBleTrace: async () => {},
     contexts,
+    vaultCoordinator,
+    handleAuthRejection,
+    isBleAuthenticationRejectedError,
     effectiveBleEnabled: () => true,
     bridge,
     BleOutOfRangeError: class BleOutOfRangeError extends Error {},
@@ -2523,6 +2552,7 @@ function createRealBleHarness(blockPoint: 'permissionStatus' | 'materials.take' 
         transport, materials, randomBytes, readBe, link, buildV2Command, base64Decode,
         diagBleCommand, diagBleFallback, bleFallbackReason, publishState, captureNativeBleTrace,
         contexts, effectiveBleEnabled, bridge, BleOutOfRangeError, vehicleInBleRange,
+        vaultCoordinator, handleAuthRejection, isBleAuthenticationRejectedError,
       } = env;
       ${js}
       return {

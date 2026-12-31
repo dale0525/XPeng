@@ -176,6 +176,10 @@ const SENSITIVE_KEYS = [
   'auth_data',
   'verifyCode',
   'verify_code',
+  // BLE 登录材料保险库（Issue #57）：摘要集合、材料 JSON 与保险库字段。
+  'consumedDigests',
+  'payloadJson',
+  'bleVault',
   'privateKey',
   'clientKey',
   'clientCert',
@@ -647,6 +651,8 @@ export function createRedactor(salt: string = createSessionSalt()): DiagnosticRe
     out = out.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, 'jwt:***');
     // ③b BYOK 密钥形状：`sk-` 开头、后跟 ≥16 位 [A-Za-z0-9_-]。裸 Key（无键名）也必须擦。
     out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk:***');
+    // ③c BLE 材料保险库文件名是 uid:vin 的 SHA-256：路径本身也脱敏，不留哈希文件名。
+    out = out.replace(/(\/?)\bble_materials\/[0-9a-fA-F_-]+\.bin/g, (_m, slash: string) => `${slash}ble_materials/<redacted>.bin`);
     // ④ 结构/转义感知的敏感键值扫描：支持双/单引号、转义 `"`/`\'`/`\\`、二次编码
     //   JSON 键值、无引号多词值，以及仅对 `matchedPlace` 对象内的 `name` 字段脱敏；
     //   同时保留后续 JSON/日志字段不被误删。

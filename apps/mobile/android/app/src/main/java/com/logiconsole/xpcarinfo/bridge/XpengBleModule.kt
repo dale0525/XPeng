@@ -22,6 +22,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
@@ -30,11 +33,15 @@ import com.facebook.react.modules.core.PermissionListener
 import com.logiconsole.xpcarinfo.BuildConfig
 import java.io.File
 import java.io.IOException
+import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 
 @SuppressLint("MissingPermission")
 class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBaseJavaModule(ctx) {
@@ -52,6 +59,19 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
      * resolve/reject，所以只把「读写文件 + 起分享 Intent」放进来。
      */
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /**
+     * BLE 材料保险库的独立单线程执行器：不阻塞 JS/UI 主线程，也不与长耗时日志导出
+     * 共用 `ioExecutor`，避免导出 16 MB 日志时把材料读写堵在队列后面。
+     */
+    private val vaultExecutor = Executors.newSingleThreadExecutor()
+    private val bleVault by lazy {
+        BleMaterialVault(
+            File(ctx.filesDir, "ble_materials"),
+            { bleVaultKey(forWrite = false) },
+            { bleVaultKey(forWrite = true) },
+            File(ctx.noBackupFilesDir, "ble_materials_pending.txt"),
+        )
+    }
     private val adapter get() = ctx.getSystemService(BluetoothManager::class.java)?.adapter
     // Defaults are the vehicle digital-key profile. A Bluetooth charging pile uses
     // a different service and characteristic set, so `connectProfile` overrides
@@ -1921,6 +1941,167 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         if (wasRunning) XpengLog.log("ble", "scan stop: $reason")
     }
 
+    private fun keystore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+    /**
+     * 取（或首次生成）BLE 材料专用别名下的 AES-256-GCM 键。
+     *
+     * 别名 `xpeng.ble.v2.v1` 独立于 BYOK 的 `xpeng.ai.v1`，互不影响。
+     * 严格区分「别名不存在 / 确认永久失效」与「临时 Keystore 异常」：
+     * - 仅在 `!containsAlias` 时生成新 key（且仅写操作重建）；
+     * - 仅 `KeyPermanentlyInvalidatedException` / `UnrecoverableKeyException` 等确认
+     *   不可恢复的条目才允许删除 alias，且只在写操作时重建；
+     * - 临时性 `KeyStoreException` / `ProviderException` / 通用异常严禁删除共享 alias，
+     *   直接返回 null，由 [BleMaterialVault] 走安全回退（不崩溃、不落明文）。
+     */
+    private fun bleVaultKey(forWrite: Boolean): SecretKey? {
+        val store = try {
+            keystore()
+        } catch (_: Exception) {
+            return null
+        }
+        val exists = try {
+            store.containsAlias(VAULT_KEY_ALIAS)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!exists) {
+            if (!forWrite) return null
+            return try {
+                generateBleVaultKey()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val existing = try {
+            store.getEntry(VAULT_KEY_ALIAS, null)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            return rebuildBleVaultKey(store, forWrite)
+        } catch (_: UnrecoverableKeyException) {
+            return rebuildBleVaultKey(store, forWrite)
+        } catch (_: Exception) {
+            // 临时性 KeyStoreException / ProviderException 等：严禁删除共享 alias。
+            return null
+        }
+        if (existing is KeyStore.SecretKeyEntry) {
+            return existing.secretKey
+        }
+        // 条目存在却不是 SecretKeyEntry（损坏条目）：按不可恢复处理，仅写操作重建。
+        return rebuildBleVaultKey(store, forWrite)
+    }
+
+    private fun rebuildBleVaultKey(store: KeyStore, forWrite: Boolean): SecretKey? {
+        runCatching { store.deleteEntry(VAULT_KEY_ALIAS) }
+        if (!forWrite) return null
+        return try {
+            generateBleVaultKey()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun generateBleVaultKey(): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                VAULT_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    @ReactMethod fun readBleMaterial(uid: String?, vin: String?, p: Promise) {
+        val account = uid
+        val vehicle = vin
+        if (account.isNullOrBlank() || vehicle.isNullOrBlank()) {
+            p.reject("E_BLE_VAULT_INVALID_ARG", "uid and vin are required")
+            return
+        }
+        vaultExecutor.execute {
+            try {
+                p.resolve(bleVault.read(account, vehicle))
+            } catch (_: Throwable) {
+                p.reject("E_BLE_VAULT_READ_FAILED", "ble material read failed")
+            }
+        }
+    }
+
+    @ReactMethod fun writeBleMaterial(uid: String?, vin: String?, payloadJson: String?, p: Promise) {
+        val account = uid
+        val vehicle = vin
+        val payload = payloadJson
+        if (account.isNullOrBlank() || vehicle.isNullOrBlank() || payload.isNullOrEmpty()) {
+            p.reject("E_BLE_VAULT_INVALID_ARG", "uid, vin and payloadJson are required")
+            return
+        }
+        vaultExecutor.execute {
+            val ok = try {
+                bleVault.write(account, vehicle, payload)
+            } catch (_: IllegalArgumentException) {
+                p.reject("E_BLE_VAULT_INVALID_ARG", "invalid ble material argument")
+                return@execute
+            } catch (_: Throwable) {
+                p.reject("E_BLE_VAULT_WRITE_FAILED", "ble material write failed")
+                return@execute
+            }
+            if (ok) {
+                p.resolve(true)
+            } else {
+                p.reject("E_BLE_VAULT_WRITE_FAILED", "ble material write failed")
+            }
+        }
+    }
+
+    @ReactMethod fun deleteBleMaterial(uid: String?, vin: String?, p: Promise) {
+        val account = uid
+        val vehicle = vin
+        if (account.isNullOrBlank() || vehicle.isNullOrBlank()) {
+            p.reject("E_BLE_VAULT_INVALID_ARG", "uid and vin are required")
+            return
+        }
+        vaultExecutor.execute {
+            try {
+                if (bleVault.delete(account, vehicle)) {
+                    p.resolve(true)
+                } else {
+                    p.reject("E_BLE_VAULT_DELETE_FAILED", "ble material delete failed")
+                }
+            } catch (_: Throwable) {
+                p.reject("E_BLE_VAULT_DELETE_FAILED", "ble material delete failed")
+            }
+        }
+    }
+
+    @ReactMethod fun clearBleMaterialsForAccount(uid: String?, p: Promise) {
+        val account = uid
+        if (account.isNullOrBlank()) {
+            p.reject("E_BLE_VAULT_INVALID_ARG", "uid is required")
+            return
+        }
+        vaultExecutor.execute {
+            try {
+                p.resolve(bleVault.clearForAccount(account))
+            } catch (_: Throwable) {
+                p.reject("E_BLE_VAULT_CLEAR_FAILED", "ble material clear failed")
+            }
+        }
+    }
+
+    @ReactMethod fun retryPendingBleMaterialClears(p: Promise) {
+        vaultExecutor.execute {
+            try {
+                p.resolve(bleVault.retryPendingClears())
+            } catch (_: Throwable) {
+                p.reject("E_BLE_VAULT_CLEAR_FAILED", "ble material clear failed")
+            }
+        }
+    }
+
     override fun invalidate() {
         handler.post {
             try { screenReceiver?.let { ctx.unregisterReceiver(it) } } catch (_: Exception) {}
@@ -1933,6 +2114,7 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         stopProximityLoop("module invalidated")
         stopLinkRssiProbeInternal("module invalidated")
         ioExecutor.shutdown()
+        vaultExecutor.shutdown()
         super.invalidate()
     }
 
@@ -1968,5 +2150,8 @@ class XpengBleModule(private val ctx: ReactApplicationContext) : ReactContextBas
         const val PROXIMITY_REFRESH_MS = 30_000L
         /** 重启扫描时 stop 与 start 之间的间隔，避开部分栈对即时重启的注册失败。 */
         const val PROXIMITY_REFRESH_GAP_MS = 150L
+        /** BLE 材料保险库专用 AndroidKeyStore 别名（独立于 BYOK 的 `xpeng.ai.v1`）。 */
+        const val VAULT_KEY_ALIAS = "xpeng.ble.v2.v1"
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
     }
 }

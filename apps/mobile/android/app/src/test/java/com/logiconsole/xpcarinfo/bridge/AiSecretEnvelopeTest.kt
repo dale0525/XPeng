@@ -82,4 +82,33 @@ class AiSecretEnvelopeTest {
         assertFalse(AiSecretEnvelope.isEnvelope("plain"))
         assertFalse(AiSecretEnvelope.isEnvelope(null))
     }
+
+    @Test
+    fun openResultDistinguishesCorruptFromTransientError() {
+        val key = secretKey()
+        val envelope = AiSecretEnvelope.seal("secret-value", key)
+        assertEquals(AiSecretEnvelope.OpenResult.Ok("secret-value"), AiSecretEnvelope.openResult(envelope, key))
+
+        // 格式问题与错密钥（tag 校验失败）均归类为 Corrupt。
+        assertEquals(
+            AiSecretEnvelope.OpenResult.Corrupt,
+            AiSecretEnvelope.openResult("not-an-envelope", key),
+        )
+        assertEquals(
+            AiSecretEnvelope.OpenResult.Corrupt,
+            AiSecretEnvelope.openResult(AiSecretEnvelope.PREFIX + "!!!not-base64!!!", key),
+        )
+        assertEquals(
+            AiSecretEnvelope.OpenResult.Corrupt,
+            AiSecretEnvelope.openResult(envelope, secretKey(1)),
+        )
+
+        // 密钥算法错配（Cipher.init 抛 InvalidKeyException）→ TransientError，不得当损坏处理。
+        val mismatchedKey = SecretKeySpec(ByteArray(32) { 7 }, "HmacSHA256")
+        assertEquals(
+            AiSecretEnvelope.OpenResult.TransientError,
+            AiSecretEnvelope.openResult(envelope, mismatchedKey),
+        )
+        assertNull(AiSecretEnvelope.open(envelope, mismatchedKey))
+    }
 }

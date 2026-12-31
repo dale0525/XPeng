@@ -1233,3 +1233,46 @@ test('Issue #48 第 3 轮微修：无引号 & 仅以后续 key 赋值为界，�
   assert.ok(placeApostrophe.includes('distanceM: 25'), placeApostrophe);
   assert.ok(placeApostrophe.includes('name=normal'), placeApostrophe);
 });
+
+test('Issue #57 BLE Vault：新增敏感键与 ble_materials 路径 0 泄漏，保留脱敏统计', () => {
+  const redactor = createRedactor('salt-issue57-vault');
+  const authData = 'AUTH_LEAK_' + 'B2fHh4YWJsZS1hdXRoLWRhdGE=';
+  const digest = 'deadbeef'.repeat(8);
+  const verifyCode = 'verify_' + 'B2fHh4YWJsZS1hdXRoLWRhdGE=';
+  const payloadJson = JSON.stringify({ authDataList: [authData], verifyCode });
+  const bleVault = 'vault_secret_' + 'B2fHh4YWJsZS1hdXRoLWRhdGE=';
+  const vaultHash = 'ab12cd34'.repeat(8);
+  const line = `diag: {"authDataList":["${authData}"],"consumedDigests":["${digest}"],"verifyCode":"${verifyCode}","payloadJson":${JSON.stringify(payloadJson)},"bleVault":"${bleVault}"} path=/data/user/0/com.logiconsole.xpcarinfo/files/ble_materials/${vaultHash}.bin action=hydrate ok=1 remaining=37`;
+  const out = redactor.text(line);
+  for (const secret of [authData, digest, verifyCode, payloadJson, bleVault, vaultHash]) {
+    assert.ok(!out.includes(secret), `leaked ${secret.slice(0, 12)}: ${out}`);
+  }
+  assert.ok(out.includes('ble_materials/<redacted>.bin'), out);
+  assert.ok(out.includes('action=hydrate'), out);
+  assert.ok(out.includes('ok=1'), out);
+  assert.ok(out.includes('remaining=37'), out);
+
+  // App 侧 diag redactor 的路径预擦与 protocol 口径一致（相对/绝对路径都擦）。
+  const diagOut = diagRedactor.text(
+    `blevault path=ble_materials/${vaultHash}.bin abs=/files/ble_materials/${vaultHash}.bin`,
+  );
+  assert.ok(!diagOut.includes(vaultHash), diagOut);
+  assert.equal(
+    diagOut.split('ble_materials/<redacted>.bin').length - 1,
+    2,
+    diagOut,
+  );
+
+  // P2-2：与 LogScrubber.kt 同步，含 `_` / `-` 的新旧文件名形态也必须完全脱敏。
+  const legacyName = `${vaultHash}_2-a.bin`;
+  const newName = `${vaultHash}-b_3.bin`;
+  const legacyLine = `path=/files/ble_materials/${legacyName} abs=ble_materials/${newName}`;
+  const protocolOut = redactor.text(legacyLine);
+  const appOut = diagRedactor.text(legacyLine);
+  for (const out of [protocolOut, appOut]) {
+    assert.ok(!out.includes(vaultHash), out);
+    assert.ok(!out.includes('_2-a'), out);
+    assert.ok(!out.includes('-b_3'), out);
+    assert.equal(out.split('ble_materials/<redacted>.bin').length - 1, 2, out);
+  }
+});

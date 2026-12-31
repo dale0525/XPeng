@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import type { ReactNode } from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { UserProfile, Vehicle } from '@xpeng/protocol/src/vehicles';
 import type { AiConfigSummary } from '@xpeng/protocol/src/ai-contracts';
@@ -16,6 +16,10 @@ import {
   v3ControlSupported,
 } from '@xpeng/protocol/src/vehicle-capability';
 import type { LinkState } from '../../core/car';
+import type { BleV2VaultUiState } from '../../core/ble';
+import { formatBleV2VaultStatus } from '../../core/ble-v2-vault';
+import { BLE_V2_MANUAL_DEBOUNCE_MS } from '../../core/ble-v2-refresh-policy';
+import { ConfirmSheet } from '../confirm-sheet';
 import { DEBUG_ACTIVE_VIN_PRESETS, DEBUG_VEHICLE_PRESETS } from '../../core/debug-seams';
 import type { SessionState } from '../../core/session';
 import type { ThemeMode } from '../../core/theme';
@@ -97,6 +101,12 @@ export function SettingsScreen(props: {
   bleKeyEnabled: boolean | null;
   /** 落盘并即时生效的总开关回调（W2 席 App.tsx 传入）。 */
   onBleKeyChange: (on: boolean) => void;
+  /** BLE V2 离线材料保险库展示状态（仅剩余条数/时间/刷新态，不含任何材料内容）。 */
+  bleVault: BleV2VaultUiState;
+  /** 设置页「立即刷新」：走 manual 防抖/强刷策略。 */
+  onRefreshBleVault: () => void;
+  /** 设置页「清除本地凭证」确认后调用；只删当前车辆，反馈由 App setNotice 展示。 */
+  onClearBleVault: () => Promise<void> | void;
   /** 03.6 多车型适配实验室：当前车已持久化的二代只测距开关值（默认关）。 */
   expRangingEnabled: boolean;
   onExpRangingChange: (on: boolean) => void;
@@ -191,6 +201,9 @@ export function SettingsScreen(props: {
     onProximityChange,
     bleKeyEnabled,
     onBleKeyChange,
+    bleVault,
+    onRefreshBleVault,
+    onClearBleVault,
     expRangingEnabled,
     onExpRangingChange,
     expV3Enabled,
@@ -243,6 +256,8 @@ export function SettingsScreen(props: {
   // 车辆档案 / 账号详情默认收起（低频字段不占首屏），可展开查看完整信息。
   const [accountOpen, setAccountOpen] = useState(false);
   const [vehicleOpen, setVehicleOpen] = useState(false);
+  const [clearBleVaultVisible, setClearBleVaultVisible] = useState(false);
+  const [clearingBleVault, setClearingBleVault] = useState(false);
   // 版本行连续点击计数：3 秒内 5 次才切换调试接缝，避免误触（不改变该行显示内容）。
   const versionTapRef = useRef<{ count: number; firstAt: number }>({ count: 0, firstAt: 0 });
   const handleVersionTap = () => {
@@ -285,6 +300,43 @@ export function SettingsScreen(props: {
   const typeCode = capabilityVehicle.vehicleTypeCode;
   const bleKeyTier = bleTier(typeCode);
   const bleKeyUnsupportedReason = unsupportedReason(typeCode);
+  const [bleVaultClock, setBleVaultClock] = useState(0);
+  const manualDebounceLeftMs = bleVault.manualLastAttemptMs !== null
+    ? Math.max(0, BLE_V2_MANUAL_DEBOUNCE_MS - Math.max(0, Date.now() - bleVault.manualLastAttemptMs))
+    : 0;
+  const bleVaultManualInDebounce = manualDebounceLeftMs > 0;
+  useEffect(() => {
+    if (manualDebounceLeftMs <= 0) return;
+    const timer = setTimeout(() => setBleVaultClock((n) => n + 1), manualDebounceLeftMs + 50);
+    return () => clearTimeout(timer);
+  }, [manualDebounceLeftMs, bleVaultClock]);
+  const bleVaultManualSucceeded = bleVault.manualLastSucceededAtMs !== null
+    && bleVault.manualLastAttemptMs !== null
+    && bleVault.manualLastSucceededAtMs >= bleVault.manualLastAttemptMs;
+  const bleVaultGateDisabled =
+    bleKeyEnabled === false || bleKeyTier === 'unsupported' || expV3Enabled;
+  const bleVaultRefreshDisabled =
+    !bleVault.online || bleVault.refreshing || bleVaultManualInDebounce || bleVaultGateDisabled;
+  const bleVaultRefreshLabel = bleVault.refreshing
+    ? '刷新中…'
+    : bleVaultGateDisabled
+      ? '当前不可刷新'
+      : !bleVault.online
+        ? '当前离线，联网后可刷新'
+        : bleVaultManualInDebounce
+          ? (bleVaultManualSucceeded ? '1 分钟内已刷新' : '请 1 分钟后再试')
+          : '立即刷新';
+  const confirmClearBleVault = async () => {
+    if (clearingBleVault) return;
+    setClearingBleVault(true);
+    try {
+      await onClearBleVault();
+    } catch {
+      // 反馈由 App 的 setNotice 统一展示；这里只收拢抽屉状态。
+    }
+    setClearingBleVault(false);
+    setClearBleVaultVisible(false);
+  };
   const proximityOpen = proximityAutoUnlockSupported(typeCode);
   // 03.6 多车型适配实验室：两开关各自独立显隐，车型门禁只经纯函数（无车型码字面量）。
   const showExpRanging = experimentalRangingVisible(typeCode);
@@ -319,6 +371,7 @@ export function SettingsScreen(props: {
         : '30%';
 
   return (
+    <>
     <ScreenScroll bottomInset={bottomInset}>
       {/* 车辆与钥匙：首屏即触达高频操作（切换车辆 / 蓝牙数字钥匙 / 靠近自动解闭锁） */}
       <Group label="车辆与钥匙">
@@ -403,6 +456,55 @@ export function SettingsScreen(props: {
                 </Pressable>
               </View>
             </>
+          ) : null}
+
+          {bleKeyTier === 'verified' || bleKeyTier === 'theoretical' ? (
+            <View className="px-3 py-2.5 border-t border-outline-variant">
+              <View className="flex-row items-center justify-between min-h-[24px]">
+                <Text className="text-[14px] font-body text-on-surface">离线蓝牙凭证</Text>
+                <Text
+                  testID="ble-vault-status"
+                  className="text-[12px] font-label text-on-surface-variant">
+                  {formatBleV2VaultStatus(bleVault.remaining, bleVault.fetchedAtMs)}
+                </Text>
+              </View>
+              {bleVault.hint ? (
+                <Text
+                  testID="ble-vault-hint"
+                  className="text-[11px] font-label text-on-surface-variant mt-1">
+                  {bleVault.hint}
+                </Text>
+              ) : null}
+              <View className="flex-row gap-2 mt-2">
+                <Pressable
+                  testID="ble-vault-refresh"
+                  onPress={onRefreshBleVault}
+                  disabled={bleVaultRefreshDisabled}
+                  accessibilityRole="button"
+                  accessibilityLabel={bleVaultRefreshLabel}
+                  style={bleVaultRefreshDisabled ? { opacity: 0.4 } : undefined}
+                  className="flex-1 min-h-[48px] px-3 py-2 flex-row items-center justify-center gap-1 border border-outline-variant bg-surface-container-low active:translate-y-[1px]">
+                  {bleVault.refreshing ? (
+                    <SpinnerIcon size={12} className="text-on-surface" />
+                  ) : null}
+                  <Text className="text-[11px] font-label text-on-surface text-center">
+                    {bleVaultRefreshLabel}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="ble-vault-clear"
+                  onPress={() => setClearBleVaultVisible(true)}
+                  disabled={clearingBleVault}
+                  accessibilityRole="button"
+                  accessibilityLabel="清除本地凭证"
+                  style={clearingBleVault ? { opacity: 0.4 } : undefined}
+                  className="flex-1 min-h-[48px] px-3 py-2 items-center justify-center border border-outline-variant bg-surface-container-low active:translate-y-[1px]">
+                  <Text className="text-[11px] font-label text-on-surface">
+                    清除本地凭证
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
           ) : null}
 
           {bleKeyTier === 'unsupported' ? (
@@ -1197,6 +1299,26 @@ export function SettingsScreen(props: {
         </View>
       ) : null}
     </ScreenScroll>
+    <ConfirmSheet
+      visible={clearBleVaultVisible}
+      onClose={() => setClearBleVaultVisible(false)}
+      busy={clearingBleVault}
+      icon="vpn_key"
+      title="清除本地蓝牙凭证"
+      body="将删除当前车辆的本机离线蓝牙凭证；重新联网后可再次获取，不影响其他车辆。"
+      facts={[
+        { icon: 'directions_car', label: '仅当前车辆' },
+        { icon: 'sync', label: '联网可重新获取' },
+      ]}
+      confirmLabel="清除本地凭证"
+      busyLabel="清除中…"
+      cancelLabel="取消"
+      onConfirm={() => { void confirmClearBleVault(); }}
+      testID="confirm-clear-ble-vault-sheet"
+      confirmTestID="confirm-clear-ble-vault-confirm"
+      cancelTestID="confirm-clear-ble-vault-cancel"
+    />
+    </>
   );
 }
 

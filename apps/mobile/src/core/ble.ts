@@ -1,11 +1,11 @@
 import { AppState, NativeEventEmitter, NativeModules } from 'react-native';
-import { type BleCommandOptions, type BleStage, type BleTransport, type BleTransportConnectOptions, type BleTransportDisconnectOptions } from '@xpeng/protocol/src/ble-session';
+import { isBleAuthenticationRejectedError, type BleCommandOptions, type BleStage, type BleTransport, type BleTransportConnectOptions, type BleTransportDisconnectOptions } from '@xpeng/protocol/src/ble-session';
 import { BleLink, type BleLinkTimers } from '@xpeng/protocol/src/ble-link';
 import { base64Decode, fromHex, randomBytes, readBe, toHex } from '@xpeng/protocol/src/bytes';
-import { BleV2MaterialService } from '@xpeng/protocol/src/ble-v2-material';
+import { BleV2MaterialService, type BleV2MaterialIncoming } from '@xpeng/protocol/src/ble-v2-material';
 import { buildV2Command, validateV2Command } from '@xpeng/protocol/src/ble-v2-command';
 import { decideRetry, shouldRetryRun } from '@xpeng/protocol/src/proximity-retry';
-import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag, decideBleSwitchForVehicle, isBleSwitchNotReady } from '@xpeng/protocol/src/ble-v2-context';
+import { BleV2ContextService, effectiveBleEnabled, setBleKeyEnabledFlag, decideBleSwitchForVehicle, isBleSwitchNotReady, type BleV2Context } from '@xpeng/protocol/src/ble-v2-context';
 import { bleV2Supported, bleTier, bleKeyConfigOf, proximityAutoUnlockSupported, experimentalRangingVisible } from '@xpeng/protocol/src/vehicle-capability';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import { ProximityTracker, decideScanAction, decideScanDuringAction, decideUnlockGate, decideLockGate, decideLinkAttempt, resolveCalibrationLock, isInCarLockedConfirmation, seatStateTrusted, stepInCarLockState, shouldHoldLinkAfterPrepare, shouldRefreshVehicleState, shouldDispatchProximityAction, summarizeRangingRounds, reduceSafetyState, shouldPreferCloudLock, shouldRunCloudFallback, INITIAL_IN_CAR_LOCK_STATE, INITIAL_TRUSTED_SAFETY_STATE, LOCK_SETTLE_MS, MOVING_FLIP_TRUST_MS, MOVING_STATE_TTL_MS, SEAT_STATE_TTL_MS, IN_CAR_LOCKED_RSSI, shouldLogSample, DEFAULT_PROXIMITY_CONFIG, type InCarLockState, type TrustedSafetyState, type ProximityAction, type ProximityConfig } from '@xpeng/protocol/src/proximity';
@@ -21,8 +21,20 @@ import { ControlGateError, beginBleOperation, writeBleOperationFrame } from '@xp
 import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
 import { native, nativeTimeoutScheduler, xpSetBleDiagnosticsVerbose } from './native';
-import { bleKeyEnabledKey, expRangingKey, parseExpEnabled } from './storage-keys';
+import { bleKeyEnabledKey, expRangingKey, expV3Key, parseExpEnabled } from './storage-keys';
 import { captureNativeBleTrace, recordRangingSummary } from './health-snapshot-store';
+import {
+  BleV2VaultCoordinator,
+  type BleV2ClearAccountResult,
+  type BleV2RefreshOutcome,
+  type BleV2VaultView,
+} from './ble-v2-coordinator';
+import {
+  BleV2VaultStore,
+  createSerialLock,
+  createNativeBleV2VaultBackend,
+} from './ble-v2-vault';
+import type { BleV2RefreshTrigger } from './ble-v2-refresh-policy';
 
 // W3 会从本模块直接调用这两个签名锁定的导出；effectiveBleEnabled 的单一裁决在协议层，
 // 这里原样转出，保证 App/组件/路由拿到的是同一个门。
@@ -253,19 +265,21 @@ let holdTarget: { vin: string; keyMac: string; mac: string } | undefined;
  * 也供 `bleLink.currentTypeCode()` 对外暴露。
  */
 let currentVehicleTypeCode: string | null = null;
+/** 当前选中的车辆 VIN（由 `switchVehicle` 写入；只读，不用于 BLE 上下文寻址）。 */
+let currentVehicleVin: string | null = null;
 
 /**
- * 每条重鉴权取一条新材料并生成独立挑战。材料一次性：`take()` 消耗后不归还，
- * 队列耗尽会自动向服务端补拉。
+ * 每条重鉴权只读取 `verifyCode` 生成独立挑战，**绝不消耗 authData**（修复原 take() 白耗）。
+ * 材料消费只发生在真正要发 BLE V2 写帧前的 `prepareWrite`（先落盘扣减再发帧）。
  */
 async function authMaterialFor(): Promise<{ appN: Uint8Array; keyMac: string; verifyKey: string; verifyRandom: number }> {
   const target = holdTarget;
   if (!target) throw new Error('BLE 常驻连接缺少车辆上下文');
-  const material = await materials.take(activeAccount(), target.vin);
+  const verifyKey = await vaultCoordinator.authVerifyCode(String(activeAccount()), target.vin);
   const appN = randomBytes(4);
   let verifyRandom: number;
   do { verifyRandom = readBe(randomBytes(4), 0, 4); } while (verifyRandom === 0xffffffff);
-  return { appN, keyMac: target.keyMac, verifyKey: material.verifyCode.code, verifyRandom };
+  return { appN, keyMac: target.keyMac, verifyKey, verifyRandom };
 }
 
 /**
@@ -338,6 +352,12 @@ const link = new BleLink(transport, authMaterialFor, {
   onStage: (stage) => setOperationStage(stage === 'disconnected' && link.connected ? 'authenticated' : stage),
   isPermanentError: (error) => error instanceof BlePreconditionError,
   onDiagnostic: (line) => { void bridge.logProximity(line); },
+  onAuthRejected: () => {
+    const target = holdTarget;
+    const session = sessionStore.current;
+    if (!target || session.kind !== 'active') return;
+    handleAuthRejection(String(session.session.uid), target.vin);
+  },
   onStateChange: (state) => {
     if (state.kind === 'connected') {
       syncKeepAlive();
@@ -406,6 +426,19 @@ const link = new BleLink(transport, authMaterialFor, {
 });
 const materials = new BleV2MaterialService((path, body) => sessionStore.call(path, body));
 const contexts = new BleV2ContextService((path, body) => sessionStore.call(path, body), materials);
+const vaultStore = new BleV2VaultStore(createNativeBleV2VaultBackend());
+const vaultLock = createSerialLock();
+const vaultCoordinator = new BleV2VaultCoordinator({
+  store: vaultStore,
+  materials,
+  contexts,
+  lock: vaultLock,
+  fetchContext: (account, vin) => contexts.fetchRemote(account, vin),
+  getGeneration: () => ({ accountGeneration, vehicleGeneration, sessionEpoch }),
+  diagnostic: (line) => diagLog(line),
+  onChange: () => publishVaultState(),
+  onContextActivated: (uid, vin, context) => activateVaultContext(uid, vin, context),
+});
 export type BleV2ContextState = { kind: 'idle' }
   | { kind: 'preparing' | 'ready'; vin: string }
   | { kind: 'error'; vin: string; reason: string };
@@ -415,10 +448,12 @@ export type BleV2UiState = {
   connected: boolean;
   error?: string;
 };
+export type BleV2VaultUiState = BleV2VaultView;
 let contextState: BleV2ContextState = { kind: 'idle' };
 let operationStage: BleStage | undefined;
 let operationError: string | undefined;
 const stateListeners = new Set<(state: BleV2UiState) => void>();
+const vaultListeners = new Set<(state: BleV2VaultUiState) => void>();
 
 const STAGE_LABELS: Record<BleStage, string> = {
   connecting: '正在连接车辆蓝牙',
@@ -488,8 +523,51 @@ function setOperationStage(stage: BleStage) {
   operationStage = stage;
   publishState();
 }
+
+function activeVaultTarget(): { uid: string; vin: string } | null {
+  const state = sessionStore.current;
+  if (state.kind !== 'active') return null;
+  const vin = currentVehicleVin ?? holdTarget?.vin;
+  if (!vin) return null;
+  return { uid: String(state.session.uid), vin };
+}
+
+function currentVaultState(): BleV2VaultUiState {
+  const target = activeVaultTarget();
+  if (target) return vaultCoordinator.getView(target.uid, target.vin);
+  return {
+    hasCache: false,
+    remaining: null,
+    fetchedAtMs: null,
+    online: vaultCoordinator.isOnline(),
+    refreshing: false,
+    manualLastAttemptMs: null,
+    manualLastSucceededAtMs: null,
+    manualCooldownMs: 0,
+    manualInDebounce: false,
+    rejectedStreak: 0,
+    hint: null,
+    lastAction: null,
+    lastReason: null,
+  };
+}
+
+function publishVaultState(): void {
+  const next = currentVaultState();
+  for (const listener of vaultListeners) {
+    try {
+      listener(next);
+    } catch {
+      // UI 监听异常不影响 BLE 主链路。
+    }
+  }
+}
 let accountId: string | number | undefined;
 let accountGeneration = 0;
+/** 会话实例代次：每次 active 账号切换/登出/重登递增，用于隔离旧账号清理与同 uid 新会话。 */
+let sessionEpoch = 0;
+/** 同一 uid + 同一 sessionEpoch 的重复清理入队即去重，确保一次退出只触发一次 clearAccountVault。 */
+const clearAccountVaultByEpoch = new Map<string, Promise<BleV2ClearAccountResult>>();
 /**
  * 车辆代次：切车时递增。
  *
@@ -538,22 +616,464 @@ let operationAbort: AbortController | undefined;
 sessionStore.subscribe(state => {
   const next = state.kind === 'active' ? state.session.uid : undefined;
   if (state.kind !== 'active' || next !== accountId) {
+    sessionEpoch += 1;
+    clearAccountVaultByEpoch.clear();
     accountGeneration++;
     operationAbort?.abort(new Error('BLE V2 account changed during operation'));
     void link.release();
     materials.reset();
     contexts.reset();
+    vaultCoordinator.resetMemory();
     operationError = undefined;
     operationStage = undefined;
     setContextState({ kind: 'idle' });
   }
   accountId = next;
+  publishVaultState();
 });
 
 function activeAccount(): string | number {
   const state = sessionStore.current;
   if (state.kind !== 'active') throw new Error('BLE V2 requires an active account');
   return state.session.uid;
+}
+
+function noRefreshOutcome(reason: 'missing_context' | 'offline' | 'fresh'): BleV2RefreshOutcome {
+  return { decision: { action: 'none', reason, bypassCooldown: false }, attempted: false, ok: false };
+}
+
+/**
+ * 从加密 Vault 装载指定 (uid, vin) 的 bleInfo + 材料快照 + 元数据。
+ * 单飞与代次围栏在协调器内；这里只在仍属于当前账号/当前车时把 bleInfo 装入 holdTarget，
+ * 使 verified 车辆离线冷启动后 holdLink / 靠近解闭锁 / 直线召唤可直接工作。
+ */
+let hydrateVaultInflight: { uid: string; vin: string; promise: Promise<void> } | undefined;
+
+function hydrateVault(uid: string | number, vin: string): Promise<void> {
+  const account = String(uid);
+  if (hydrateVaultInflight && hydrateVaultInflight.uid === account && hydrateVaultInflight.vin === vin) {
+    return hydrateVaultInflight.promise;
+  }
+  const promise = hydrateVaultInternal(account, vin).finally(() => {
+    if (hydrateVaultInflight?.promise === promise) hydrateVaultInflight = undefined;
+  });
+  hydrateVaultInflight = { uid: account, vin, promise };
+  return promise;
+}
+
+async function v3ExperimentEnabled(vin: string): Promise<boolean> {
+  try {
+    return parseExpEnabled(await native.storageGet(expV3Key(vin)));
+  } catch {
+    return false;
+  }
+}
+
+interface VaultGateScope {
+  accountGeneration: number;
+  vehicleGeneration: number;
+  uid: string;
+  vin: string;
+}
+
+/** 联网刷新/激活门禁的同步部分：代次、账号、车辆、车型能力与蓝牙总开关。 */
+function vaultGateSyncAllows(
+  target: { uid: string | number; vin: string },
+  scope: VaultGateScope,
+): boolean {
+  if (scope.accountGeneration !== accountGeneration || scope.vehicleGeneration !== vehicleGeneration) {
+    return false;
+  }
+  if (String(target.uid) !== scope.uid || target.vin !== scope.vin) return false;
+  const session = sessionStore.current;
+  if (session.kind !== 'active' || String(session.session.uid) !== scope.uid) return false;
+  const activeVin = currentVehicleVin ?? holdTarget?.vin;
+  if (!activeVin || activeVin !== scope.vin) return false;
+  const code = currentVehicleTypeCode ?? '';
+  if (!bleV2Supported(code) || !effectiveBleEnabled({ vehicleTypeCode: code })) return false;
+  return true;
+}
+
+/** 自动/手动刷新统一门禁：当前会话 active + VIN 匹配 + 支持 V2（非 V3 实验）+ 蓝牙钥匙开启。 */
+async function vaultGateAllows(
+  target: { uid: string | number; vin: string },
+  scope: VaultGateScope,
+): Promise<boolean> {
+  if (!vaultGateSyncAllows(target, scope)) return false;
+  const v3 = await v3ExperimentEnabled(target.vin);
+  if (v3) return false;
+  // 等待 V3 存储读取期间切号/切车/关开关：必须重新核验同步门禁。
+  return vaultGateSyncAllows(target, scope);
+}
+
+function prepareGateError(
+  account: string | number,
+  vin: string,
+  generation: number,
+  vehicleGen: number,
+): Error | null {
+  if (generation !== accountGeneration) return new Error('BLE V2 account changed during preparation');
+  if (vehicleGen !== vehicleGeneration) return new Error('BLE V2 vehicle switched during preparation');
+  const session = sessionStore.current;
+  if (session.kind !== 'active' || String(session.session.uid) !== String(account)) {
+    return new Error('BLE V2 account changed during preparation');
+  }
+  if (currentVehicleVin && currentVehicleVin !== vin) {
+    return new Error('BLE V2 vehicle switched during preparation');
+  }
+  const code = currentVehicleTypeCode ?? '';
+  if (code && (!bleV2Supported(code) || !effectiveBleEnabled({ vehicleTypeCode: code }))) {
+    return new Error('蓝牙钥匙已关闭');
+  }
+  return null;
+}
+
+/** prepareV2 每个 await 返回后重验账号、车辆、V3 开关与 bleKeyEnabled 门禁。 */
+async function ensurePrepareScope(
+  account: string | number,
+  vin: string,
+  generation: number,
+  vehicleGen: number,
+): Promise<void> {
+  const before = prepareGateError(account, vin, generation, vehicleGen);
+  if (before) throw before;
+  if (await v3ExperimentEnabled(vin)) {
+    throw new Error('当前车辆已开启三代蓝牙实验模式，不使用二代蓝牙凭证');
+  }
+  const after = prepareGateError(account, vin, generation, vehicleGen);
+  if (after) throw after;
+}
+
+const vaultActivationInFlight = new Map<string, Promise<void>>();
+const vaultActivatedKeys = new Set<string>();
+
+/** 同一 (accountGen, vehicleGen, mac) 共享激活任务；不同代次/车辆互不阻断。 */
+function activateVaultContext(account: string, vin: string, context: BleV2Context): Promise<void> {
+  const key = `${accountGeneration}:${vehicleGeneration}:${context.mac}`;
+  const existing = vaultActivationInFlight.get(key);
+  if (existing) return existing;
+  let task!: Promise<void>;
+  task = activateVaultContextInternal(account, vin, context, key).finally(() => {
+    if (vaultActivationInFlight.get(key) === task) vaultActivationInFlight.delete(key);
+  });
+  vaultActivationInFlight.set(key, task);
+  return task;
+}
+
+/**
+ * 统一激活当前车上下文：写入 contexts、同步 holdTarget/MAC，按资格与抑制规则恢复持链与近场扫描。
+ * 调用前必须已通过代次围栏与 Vault 落盘确认。
+ */
+async function activateVaultContextInternal(
+  account: string,
+  vin: string,
+  context: BleV2Context,
+  activationKey: string,
+): Promise<void> {
+  const genAccount = accountGeneration;
+  const genVehicle = vehicleGeneration;
+  const session = sessionStore.current;
+  if (session.kind !== 'active' || String(session.session.uid) !== account) {
+    publishVaultState();
+    return;
+  }
+  if (currentVehicleVin && currentVehicleVin !== vin) {
+    publishVaultState();
+    return;
+  }
+  const code = currentVehicleTypeCode ?? '';
+  if (!bleV2Supported(code) || !effectiveBleEnabled({ vehicleTypeCode: code })) {
+    publishVaultState();
+    return;
+  }
+  if (await v3ExperimentEnabled(vin)) {
+    publishVaultState();
+    return;
+  }
+  if (vehicleChainStale(genVehicle, genAccount)) return;
+  const previousMac = holdTarget?.vin === vin
+    ? holdTarget.mac
+    : (proximityVin === vin ? proximityMac : undefined);
+  const macChanged = Boolean(
+    previousMac && previousMac.toUpperCase() !== context.mac.toUpperCase(),
+  );
+  if (macChanged) {
+    const oldMac = previousMac!.toUpperCase();
+    // P1-3：MAC 变化前先停掉旧原生扫描并重置扫描状态，避免新 MAC 起扫时旧扫描仍在跑。
+    const scanWasActive = scanRunning || scanStarting || proximityMac === oldMac || proximityVin === vin;
+    scanStartRun += 1;
+    scanStarting = false;
+    scanRecoverPending = false;
+    scanRunning = false;
+    if (proximityMac === oldMac) proximityMac = undefined;
+    if (proximityVin === vin) proximityVin = undefined;
+    if (scanWasActive) {
+      await bridge.stopProximityScan('vehicle mac changed').catch(() => {});
+      if (vehicleChainStale(genVehicle, genAccount)) return;
+    }
+    if (linkFeedMac === oldMac) {
+      linkFeedMac = null;
+      await bridge.stopLinkRssiProbe().catch(() => {});
+      if (vehicleChainStale(genVehicle, genAccount)) return;
+    }
+    if (link.holding || link.connected) {
+      await link.release().catch(() => {});
+      if (vehicleChainStale(genVehicle, genAccount)) return;
+    }
+    proximityTracker = new ProximityTracker();
+    resetScanHitWindow();
+    lastRssi = null;
+  }
+  contexts.importContext(account, vin, context);
+  holdTarget = { vin, keyMac: context.keyMac, mac: context.mac };
+  if (contextState.kind !== 'preparing' || contextState.vin !== vin) {
+    setContextState({ kind: 'ready', vin });
+  }
+  if (!suppressionReady) {
+    publishVaultState();
+    return;
+  }
+  if (vaultActivatedKeys.has(activationKey)) {
+    publishVaultState();
+    return;
+  }
+  let suppressedNow = await isSuppressed();
+  if (vehicleChainStale(genVehicle, genAccount)) return;
+  if (suppressedNow === 'stale') suppressedNow = await isSuppressed();
+  if (vehicleChainStale(genVehicle, genAccount)) return;
+  if (suppressedNow === 'stale') return;
+  const suppressedReason = suppressedNow === 'clear' ? null : suppressedNow;
+  const holdEligible = bleTier(currentVehicleTypeCode ?? '') === 'verified';
+  if (holdEligible && shouldHoldLinkAfterPrepare({
+    proximityEnabled,
+    foreground: appForeground,
+    suppressed: suppressedReason !== null,
+  }) && !rangingCollectorOnly && !link.holding && !link.connected) {
+    await holdLink(context.mac);
+    if (vehicleChainStale(genVehicle, genAccount)) return;
+  } else if (suppressedReason !== null) {
+    void bridge.logProximity(`activate: suppressed by ${suppressedReason}, not linking`);
+  }
+  if (proximityEnabled && !vehicleChainStale(genVehicle, genAccount)) {
+    await setProximityEnabled(true, vin);
+  }
+  if (rangingCollectorEnabled && !vehicleChainStale(genVehicle, genAccount)) {
+    await setRangingCollectorEnabled(vin, true);
+  }
+  if (!vehicleChainStale(genVehicle, genAccount)) {
+    vaultActivatedKeys.add(activationKey);
+  }
+  publishVaultState();
+}
+
+/** 偏好/抑制规则就绪后，若 hydrate 已完成则非阻塞触发一次统一激活（幂等，不重复 hold）。 */
+async function activateVaultIfHydrated(): Promise<void> {
+  const session = sessionStore.current;
+  if (session.kind !== 'active') return;
+  const uid = String(session.session.uid);
+  const vin = currentVehicleVin ?? holdTarget?.vin;
+  if (!vin) return;
+  if (!contexts.get(uid, vin)) return;
+  const genAccount = accountGeneration;
+  const genVehicle = vehicleGeneration;
+  const scope: VaultGateScope = { accountGeneration: genAccount, vehicleGeneration: genVehicle, uid, vin };
+  if (!(await vaultGateAllows({ uid, vin }, scope))) return;
+  if (vehicleChainStale(genVehicle, genAccount)) return;
+  const suppressed = await isSuppressed();
+  if (suppressed !== 'clear') return;
+  if (vehicleChainStale(genVehicle, genAccount)) return;
+  if (!(await vaultGateAllows({ uid, vin }, scope))) return;
+  const latest = contexts.get(uid, vin);
+  if (!latest) return;
+  await activateVaultContext(uid, vin, latest);
+}
+
+async function hydrateVaultInternal(account: string, vin: string): Promise<void> {
+  const genAccount = accountGeneration;
+  const genVehicle = vehicleGeneration;
+  try {
+    await vaultCoordinator.hydrate(account, vin);
+  } catch {
+    return;
+  }
+  if (genAccount !== accountGeneration || genVehicle !== vehicleGeneration) return;
+  const context = contexts.get(account, vin);
+  if (!context) {
+    publishVaultState();
+    return;
+  }
+  // 只完成上下文/凭证装载；抑制与偏好就绪后才由激活逻辑决定是否 holdLink。
+  await activateVaultContext(account, vin, context);
+}
+
+async function maybeRefreshVault(
+  trigger: BleV2RefreshTrigger,
+  explicit?: { uid?: string | number; vin?: string },
+): Promise<BleV2RefreshOutcome> {
+  const target = explicit?.uid !== undefined && explicit.vin
+    ? { uid: explicit.uid, vin: explicit.vin }
+    : activeVaultTarget();
+  if (!target) return noRefreshOutcome('missing_context');
+  // P1-1：首个 await 之前固定代次/账号/车辆，之后每步重验。
+  const scope: VaultGateScope = {
+    accountGeneration,
+    vehicleGeneration,
+    uid: String(target.uid),
+    vin: target.vin,
+  };
+  if (!(await vaultGateAllows(target, scope))) {
+    return noRefreshOutcome('missing_context');
+  }
+  if (!vaultGateSyncAllows(target, scope)) {
+    return noRefreshOutcome('missing_context');
+  }
+  return vaultCoordinator.maybeRefresh(target.uid, target.vin, trigger);
+}
+
+function setNetworkAvailable(available: boolean): void {
+  const wasOnline = vaultCoordinator.isOnline();
+  vaultCoordinator.setNetworkAvailable(available);
+  publishVaultState();
+  if (available && !wasOnline) {
+    void maybeRefreshVault('network_online').catch(() => {});
+  }
+}
+
+async function clearCurrentVehicleVault(): Promise<boolean> {
+  const session = sessionStore.current;
+  if (session.kind !== 'active') return false;
+  const target = activeVaultTarget();
+  if (!target) return false;
+  const genAccount = accountGeneration;
+  const genVehicle = vehicleGeneration;
+  const deleted = await vaultCoordinator.clearVehicle(target.uid, target.vin);
+  if (genAccount !== accountGeneration || genVehicle !== vehicleGeneration) {
+    publishVaultState();
+    return deleted;
+  }
+  if (holdTarget?.vin === target.vin) holdTarget = undefined;
+  if (contextState.kind === 'ready' && contextState.vin === target.vin) {
+    setContextState({ kind: 'idle' });
+  }
+  publishVaultState();
+  return deleted;
+}
+
+function clearAccountVault(
+  targetUid?: string | number | null,
+): Promise<BleV2ClearAccountResult> {
+  const session = sessionStore.current;
+  const activeUid = session.kind === 'active' ? String(session.session.uid) : null;
+  const target = targetUid === undefined || targetUid === null
+    ? activeUid
+    : String(targetUid);
+  if (!target) return Promise.resolve({ ok: true, count: 0 });
+  // P1-2：入队时立即固定本次会话代次；绝不在等待前序清理完成后才读取 sessionEpoch。
+  const targetEpoch = sessionEpoch;
+  const dedupeKey = `${target}:${targetEpoch}`;
+  const existing = clearAccountVaultByEpoch.get(dedupeKey);
+  if (existing) return existing;
+  // P1-7：协调器按 uid 严格串行清理，并在入队瞬间挂出该 uid 的清理屏障；
+  // 这里立即调用内部实现，确保排队清理也在入队时就登记屏障并固定 targetEpoch。
+  const run = clearAccountVaultInternal(target, targetEpoch).catch(() => {
+    diagLog('blevault clear_account ok=0 reason=native_delete_failed');
+    return { ok: false, count: 0 };
+  });
+  clearAccountVaultByEpoch.set(dedupeKey, run);
+  return run;
+}
+
+async function clearAccountVaultInternal(
+  target: string,
+  targetEpoch: number,
+): Promise<BleV2ClearAccountResult> {
+  const sessionAtStart = sessionStore.current;
+  const activeUidAtStart = sessionAtStart.kind === 'active'
+    ? String(sessionAtStart.session.uid)
+    : null;
+  // 仅当当前仍是入队时那个会话实例且活跃账号正是被清理账号时，才作废在途代次/中止操作。
+  if (sessionEpoch === targetEpoch && activeUidAtStart === target) {
+    accountGeneration += 1;
+    operationAbort?.abort(new Error('BLE V2 account vault cleared'));
+    operationAbort = undefined;
+  }
+  let result: BleV2ClearAccountResult;
+  try {
+    result = await vaultCoordinator.clearAccount(target, targetEpoch);
+  } catch {
+    result = { ok: false, count: 0 };
+  }
+  if (!result.ok) {
+    diagLog('blevault clear_account ok=0 reason=native_delete_failed');
+  }
+  // await 后重新核验当前活跃账号与会话代次：清旧 A 不打断 B，不 reset 同 uid 新会话。
+  const currentSession = sessionStore.current;
+  const currentUid = currentSession.kind === 'active'
+    ? String(currentSession.session.uid)
+    : null;
+  const sameSession = sessionEpoch === targetEpoch && currentUid === target;
+  if (sameSession) {
+    void link.release();
+    materials.reset();
+    contexts.reset();
+    vaultCoordinator.resetMemory();
+    holdTarget = undefined;
+    operationError = undefined;
+    operationStage = undefined;
+    setContextState({ kind: 'idle' });
+  }
+  publishVaultState();
+  return result;
+}
+
+/**
+ * 只触发原生待清理 tag 重试（原生 noBackupFilesDir 持久化），绝不从 JS 传入旧 uid，
+ * 因此不会错误清理同 uid 的新会话，也不递增账号代次/abort/清空内存。
+ */
+async function retryPendingVaultClears(): Promise<BleV2ClearAccountResult> {
+  const result = await vaultStore.retryPendingClears();
+  if (!result.ok) {
+    diagLog('blevault retry_pending_clear ok=0 reason=native_delete_failed');
+  }
+  return result;
+}
+
+function handleAuthRejection(account: string, vin: string): void {
+  const genAccount = accountGeneration;
+  const genVehicle = vehicleGeneration;
+  try {
+    void (async () => {
+      try {
+        await vaultCoordinator.recordRejection(account, vin);
+        publishVaultState();
+        if (genAccount !== accountGeneration || genVehicle !== vehicleGeneration) return;
+        const session = sessionStore.current;
+        if (session.kind !== 'active' || String(session.session.uid) !== account) return;
+        if (currentVehicleVin && currentVehicleVin !== vin) return;
+        if (vaultCoordinator.isOnline()) {
+          void maybeRefreshVault('rejection', { uid: account, vin }).catch(() => {});
+        }
+      } catch {
+        // 拒收记录失败不得覆盖原始控制结果。
+      }
+    })();
+  } catch {
+    // 诊断/元数据更新失败不影响车控回执。
+  }
+}
+
+function handleV2Ack(account: string, vin: string, code: number): void {
+  try {
+    if (code === 200) {
+      vaultCoordinator.noteAckSuccess(account, vin);
+      publishVaultState();
+      return;
+    }
+    if (code === 163) return;
+    handleAuthRejection(account, vin);
+  } catch {
+    // 诊断/元数据更新失败不影响车控回执。
+  }
 }
 
 async function execute(options: BleCommandOptions) {
@@ -587,6 +1107,7 @@ async function readBleKeyFlag(vin: string | null | undefined): Promise<string | 
  */
 async function syncVehicleBleFlag(vehicle: Vehicle): Promise<void> {
   currentVehicleTypeCode = vehicle.vehicleTypeCode;
+  currentVehicleVin = vehicle.vin;
   setBleKeyEnabledFlag(await readBleKeyFlag(vehicle.vin));
 }
 
@@ -637,7 +1158,7 @@ function bleFallbackReason(error: unknown): 'outOfRange' | 'connectTimeout' | 'h
   const msg = error instanceof Error ? error.message : String(error);
   if (name === 'BleOutOfRangeError' || /不在蓝牙范围内/.test(msg)) return 'outOfRange';
   if (/蓝牙钥匙已关闭/.test(msg)) return 'disabled';
-  if (/material|getXpKeyAuthData|getVerifyCode|no unused/i.test(msg)) return 'materials';
+  if (/material|getXpKeyAuthData|getVerifyCode|no unused|离线蓝牙凭证|本地离线蓝牙凭证/.test(msg)) return 'materials';
   if (/timeout/i.test(msg)) return operationStage === 'connecting' ? 'connectTimeout' : 'handshake';
   if (/acknowledgement code/i.test(msg)) return 'ack';
   return 'handshake';
@@ -689,42 +1210,62 @@ async function executeV2(options: BleV2CommandOptions) {
   operationAbort = controller;
   const generation = accountGeneration;
   const startedAt = Date.now();
-  let material: Awaited<ReturnType<typeof materials.take>> | undefined;
+  let commit: Awaited<ReturnType<typeof vaultCoordinator.prepareWrite>> | undefined;
   // 本次操作开始前累计的写帧数；只有与结束时相等（= 本次一帧都没发）才允许归还材料。
   let writesBefore: number | undefined;
+  let writeStarted = false;
   try {
-    material = await materials.take(account, options.vin);
-    // P0-2：材料返回后、任何握手/命令写帧前检查回合是否已取消；取消时 finally 会归还材料。
+    // 先原子扣减并等待加密 Vault 落盘确认（锁内完成），再释放锁进入 BLE 射频 IO。
+    commit = await vaultCoordinator.prepareWrite(account, options.vin);
+    writesBefore = transport.writesSent;
+    // P0-2：材料返回后、任何握手/命令写帧前检查回合是否已取消；取消时finally 会归还材料。
     checkShouldAbort();
     if (generation !== accountGeneration) throw new Error('BLE V2 account changed during request');
+    const sendMaterial = commit.material;
     const appN = randomBytes(4);
     let verifyRandom: number;
     do { verifyRandom = readBe(randomBytes(4), 0, 4); } while (verifyRandom === 0xffffffff);
-    writesBefore = transport.writesSent;
     checkShouldAbort();
-    const ack = await link.execute({
-      mac: options.mac,
-      keyMac: options.keyMac,
-      commandCode: options.commandCode,
-      timeoutMs: options.timeoutMs,
-      appN,
-      verifyKey: material.verifyCode.code,
-      verifyRandom,
-      signal: controller.signal,
-      expectCommandAck: options.expectCommandAck,
-      frame: buildV2Command(base64Decode(material.message), options.commandCode, options.messageId),
-    });
+    vaultCoordinator.beginWrite(account, options.vin);
+    writeStarted = true;
+    let ack;
+    try {
+      ack = await link.execute({
+        mac: options.mac,
+        keyMac: options.keyMac,
+        commandCode: options.commandCode,
+        timeoutMs: options.timeoutMs,
+        appN,
+        verifyKey: sendMaterial.verifyCode.code,
+        verifyRandom,
+        signal: controller.signal,
+        expectCommandAck: options.expectCommandAck,
+        frame: buildV2Command(base64Decode(sendMaterial.message), options.commandCode, options.messageId),
+      });
+      commit.material.confirmSent();
+    } finally {
+      if (writeStarted) {
+        writeStarted = false;
+        vaultCoordinator.endWrite(account, options.vin);
+      }
+    }
     // ack 之后落一条控车回执诊断（等 0x70 时才带 msgId；RPA 激活无 0x70，省略）。
     diagBleCommand({
       commandCode: options.commandCode,
       ackCode: ack.code,
       ...(options.expectCommandAck === false ? {} : { msgId: '0x70' }),
     });
+    // 车端拒收/成功回执驱动离线凭证状态与后续强刷（脱敏统计在协调器内）。
+    if (typeof handleV2Ack === 'function') handleV2Ack(String(account), options.vin, ack.code);
     return ack;
   } catch (error) {
-    // 只有「本次一帧写帧都没发出去」才把材料归还队首；一旦发过写帧绝不归还（防重放）。
-    if (material && (writesBefore === undefined || transport.writesSent === writesBefore)) {
-      material.release();
+    // 鉴权拒收（仅明确拒收，排除普通断连/超时/超距）计入拒收计数并触发强刷。
+    if (generation === accountGeneration && isBleAuthenticationRejectedError(error)) {
+      handleAuthRejection(String(account), options.vin);
+    }
+    // 写前零写帧才归还队首并落盘；一旦发过写帧绝不归还（防重放）。
+    if (commit) {
+      await vaultCoordinator.handleWriteFailure(commit, writesBefore, transport.writesSent).catch(() => {});
     }
     diagBleFallback({ reason: bleFallbackReason(error), elapsedMs: Date.now() - startedAt });
     operationError = error instanceof Error ? error.message : String(error);
@@ -732,6 +1273,7 @@ async function executeV2(options: BleV2CommandOptions) {
     publishState();
     throw error;
   } finally {
+    if (writeStarted) vaultCoordinator.endWrite(account, options.vin);
     transport.setPreWriteGuard?.(undefined);
     transport.setGrant(undefined);
     rawGrant.finish();
@@ -828,23 +1370,72 @@ async function rollbackStaleScan(mac: string): Promise<void> {
 
 async function prepareV2(vin: string) {
   const account = activeAccount();
+  // P1-1：首个 await 之前固定账号/车辆代次，每次 await 后重验门禁。
   const generation = accountGeneration;
   const vehicleGen = vehicleGeneration;
+  await ensurePrepareScope(account, vin, generation, vehicleGen);
   operationError = undefined;
   operationStage = undefined;
   setContextState({ kind: 'preparing', vin });
   try {
-    const context = await contexts.prepare(account, vin);
-    // 账号切换或切车都在这里作废：旧车的物料/上下文落地后绝不能写进新车状态。
-    if (generation !== accountGeneration) throw new Error('BLE V2 account changed during preparation');
-    if (vehicleGen !== vehicleGeneration) throw new Error('BLE V2 vehicle switched during preparation');
-    holdTarget = { vin, keyMac: context.keyMac, mac: context.mac };
+    // 先装载加密 Vault（包含 bleInfo / verifyCode / authDataList），离线已有有效缓存时不发 HTTP。
+    await hydrateVault(account, vin);
+    await ensurePrepareScope(account, vin, generation, vehicleGen);
+    const hadMaterial = materials.hasMaterial(account, vin);
+    const cachedContext = contexts.get(account, vin);
+    let fetchedContext: BleV2Context | undefined;
+    let freshContext = false;
+    if (!cachedContext) {
+      if (!vaultCoordinator.isOnline()) {
+        throw new Error('当前离线，无法获取蓝牙车辆上下文');
+      }
+      // P1-2：纯拉取候选，不在落盘确认前写入活动上下文缓存。
+      fetchedContext = await contexts.fetchRemote(account, vin);
+      await ensurePrepareScope(account, vin, generation, vehicleGen);
+      freshContext = true;
+    }
+    let materialIncoming: BleV2MaterialIncoming | undefined;
+    let freshMaterial = false;
+    if (!hadMaterial && vaultCoordinator.isOnline()) {
+      // 只准备不消费：纯拉取候选，不写活动队列。
+      materialIncoming = await materials.prepareAppend(account, vin);
+      await ensurePrepareScope(account, vin, generation, vehicleGen);
+      freshMaterial = true;
+    }
+    // P1①：取回上下文候选后网络恰好切离线，材料不齐且无已提交缓存可回退时必须失败，
+    // 严禁把未提交的 fetchedContext 写入 contexts/holdTarget 或置 ready。
+    if (freshContext && !freshMaterial && !hadMaterial) {
+      throw new Error('当前离线，无法获取蓝牙凭证');
+    }
+    const hasCandidates = freshContext || freshMaterial;
+    // 是否走提交路径只取决于是否取回了候选（不取决于此刻是否仍在线）。
+    if (hasCandidates) {
+      const outcome = await vaultCoordinator.recordPrepareSuccess(account, vin, {
+        freshContext,
+        freshMaterial,
+        context: fetchedContext,
+        materialIncoming,
+      });
+      await ensurePrepareScope(account, vin, generation, vehicleGen);
+      if (!outcome.ok) {
+        throw new Error(outcome.reason === 'save_failed'
+          ? '本地离线蓝牙凭证保存失败，请稍后重试'
+          : outcome.reason === 'empty_after_dedupe'
+            ? '服务端未返回可用的蓝牙凭证，请稍后重试'
+            : 'BLE V2 准备已过期，请重试');
+      }
+    }
+    // 只接受已提交缓存；绝不回退到未落盘的 fetchedContext。
+    const readyContext = contexts.get(account, vin);
+    if (!readyContext) {
+      throw new Error(freshContext ? '蓝牙凭证尚未提交，请稍后重试' : 'BLE V2 context is not prepared');
+    }
     const materialShape = materials.describe(account, vin);
     diagLog(
       blePrepareLogLine(redactor, {
         phase: 'prepare',
         vin,
-        mac: context.mac,
+        mac: readyContext.mac,
         cardNo: materialShape?.cardNo ?? null,
         authDataCount: materialShape?.authDataCount ?? null,
         verifyShape: materialShape?.verifyShape ?? null,
@@ -852,51 +1443,12 @@ async function prepareV2(vin: string) {
       }),
     );
     setContextState({ kind: 'ready', vin });
-    // 命中抑制（WiFi/地点）或已由判距两态机接管时，不再抢先 holdLink，
-    // 避免凌晨在家续期或前台抑制态下强行建连（2026-12-03 04:41 实测连吃 9 次 GATT 133）。
-    let suppressedNow = await isSuppressed();
+    await activateVaultContext(String(account), vin, readyContext);
+    await ensurePrepareScope(account, vin, generation, vehicleGen);
     if (vehicleChainStale(vehicleGen, generation)) {
       throw new Error('BLE V2 vehicle switched during preparation');
     }
-    if (suppressedNow === 'stale') suppressedNow = await isSuppressed();
-    if (vehicleChainStale(vehicleGen, generation)) {
-      throw new Error('BLE V2 vehicle switched during preparation');
-    }
-    if (suppressedNow === 'stale') {
-      throw new Error('BLE V2 suppression changed during preparation');
-    }
-    const suppressedReason = suppressedNow === 'clear' ? null : suppressedNow;
-    // P1-1：只有已实车验证（verified/DF）在准备阶段主动常驻；理论车型（含 DG）交给
-    // 近场两态机按需建连，其余理论车型单次命令一次性连接（BleSession finally 必断）。
-    const holdEligible = bleTier(currentVehicleTypeCode ?? '') === 'verified';
-    if (holdEligible && shouldHoldLinkAfterPrepare({
-      proximityEnabled,
-      foreground: appForeground,
-      suppressed: suppressedReason !== null,
-    })) {
-      await holdLink(context.mac);
-      // holdLink 自己会识别过期并放掉链路；这里再拦一道，确保过期的上下文不继续往
-      // 新车状态里写「ready」。
-      if (vehicleChainStale(vehicleGen, generation)) {
-        throw new Error('BLE V2 vehicle switched during preparation');
-      }
-    } else if (suppressedReason !== null) {
-      void bridge.logProximity(`prepare: suppressed by ${suppressedReason}, not linking`);
-    }
-    // 开关可能在物料就绪之前就打开了（设置页先拨、车辆列表后到），这里补拉起扫描。
-    // 拉起扫描会写 `proximityVin/proximityMac`：必须确认这一次准备仍属于当前车辆，
-    // 否则等于把旧车的扫描目标又装回新车状态里。
-    if (proximityEnabled && !vehicleChainStale(vehicleGen, generation)) {
-      await setProximityEnabled(true, vin);
-    }
-    // 只测距采集同理：物料未就绪时先记着开关，这里补起纯广播扫描。
-    if (rangingCollectorEnabled && !vehicleChainStale(vehicleGen, generation)) {
-      await setRangingCollectorEnabled(vin, true);
-    }
-    if (vehicleChainStale(vehicleGen, generation)) {
-      throw new Error('BLE V2 vehicle switched during preparation');
-    }
-    return context;
+    return readyContext;
   } catch (error) {
     if (generation === accountGeneration && vehicleGen === vehicleGeneration) {
       setContextState({ kind: 'error', vin, reason: error instanceof Error ? error.message : String(error) });
@@ -937,6 +1489,7 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   // 代次先行：切车期间旧车的异步回调（物料拉取、建链、认证）落地时必须能认出自己过期。
   vehicleGeneration += 1;
   currentVehicleTypeCode = vehicle?.vehicleTypeCode ?? null;
+  currentVehicleVin = vehicle?.vin ?? null;
   // 总开关：切车即读回该车存储里的原始值（缺省/读失败=开），同步进协议层单一门。
   setBleKeyEnabledFlag(await readBleKeyFlag(vehicle?.vin ?? null));
   const rangingStored = vehicle
@@ -1001,6 +1554,7 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   proximityTracker = new ProximityTracker();
   calibration = null;
   suppression = DEFAULT_SUPPRESSION;
+  suppressionReady = false;
   suppressionGeneration += 1;
   lastSuppressionReason = null;
   lastRssi = null;
@@ -1037,10 +1591,28 @@ async function switchVehicle(vehicle: Vehicle | null): Promise<void> {
   if (vehicle && rangingStored && experimentalRangingVisible(code)) {
     await setRangingCollectorEnabled(vehicle.vin, true);
   }
+  // 切车只切换激活车辆并装载新车自己的加密 Vault，绝不删除旧车保险库文件。
+  if (vehicle && bleV2Supported(code)) {
+    const session = sessionStore.current;
+    if (session.kind === 'active') {
+      void hydrateVault(String(session.session.uid), vehicle.vin).catch(() => {});
+    }
+  }
+  publishVaultState();
 }
 
 async function autoPrepareV2(vehicle: Vehicle): Promise<void> {
   if (!effectiveBleEnabled(vehicle)) return;
+  const generation = accountGeneration;
+  const vehicleGen = vehicleGeneration;
+  // 离线禁止 prepareV2 发起任何 HTTP（离线冷启动由 hydrateFromVault 走本地 Vault）。
+  if (!vaultCoordinator.isOnline()) return;
+  if (await v3ExperimentEnabled(vehicle.vin)) return;
+  if (generation !== accountGeneration || vehicleGen !== vehicleGeneration) return;
+  const session = sessionStore.current;
+  if (session.kind !== 'active') return;
+  if (currentVehicleVin && currentVehicleVin !== vehicle.vin) return;
+  if (currentVehicleTypeCode && !effectiveBleEnabled({ vehicleTypeCode: currentVehicleTypeCode })) return;
   await prepareV2(vehicle.vin);
 }
 
@@ -1098,7 +1670,13 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
   const checkShouldAbort = (): void => {
     if (shouldAbort?.()) throw new Error('BLE operation cancelled before send');
   };
-  const context = contexts.get(activeAccount(), vin);
+  const account = activeAccount();
+  let context = contexts.get(account, vin);
+  if (!context) {
+    // 离线冷启动/快速点击时先装载本地 Vault（纯本地，不发 HTTP）。
+    await hydrateVault(String(account), vin);
+    context = contexts.get(account, vin);
+  }
   if (!context) throw new Error('BLE V2 vehicle context is not prepared');
   // 手动/云端/AI/组件触发的 1=解锁 2=闭锁属于人工意图，记录后自动重试遇到反向手动操作即放弃。
   if (typeof recordManualControl === 'function') {
@@ -1183,6 +1761,8 @@ let calibration: ProximityCalibration | null = null;
  * 所以没配过的人不会为这个功能付任何耗电。
  */
 let suppression: ProximitySuppression = DEFAULT_SUPPRESSION;
+/** 当前车偏好（含抑制规则）是否已由 App 装载；未装载前不擅自 holdLink/起扫。 */
+let suppressionReady = false;
 /** 例外规则代次：规则/定位权限变化即递增，最终写前同步复核据此拒绝旧快照。 */
 let suppressionGeneration = 0;
 /** 权限检查代次：权限缓存失效/新探测启动即递增，旧探测结果不得回写缓存。 */
@@ -2744,6 +3324,7 @@ async function setProximityEnabled(
   if (!target || !mac) return { ok: true };
   proximityVin = target;
   proximityMac = mac.toUpperCase();
+  if (appForeground) void maybeRefreshVault('proximity_online').catch(() => {});
   // 已持有链路时 decideScanAction 返回 none（连接与扫描互斥），但此时不是"什么都
   // 不做"——连接态要接着判距，否则刚打开开关而链路恰好已在，判距永远不启动。
   if (link.connected) {
@@ -2923,6 +3504,7 @@ async function startScanUnlessSuppressed(): Promise<void> {
  */
 async function setForeground(foreground: boolean): Promise<void> {
   appForeground = foreground;
+  if (foreground) void maybeRefreshVault('foreground').catch(() => {});
   // 前后台切换横跨多个 await（停扫、排定时器、读抑制、释放链路）。这期间切了车，
   // 旧车的这些操作绝不能落到新车上（尤其是放掉新车链路、改保活通知、排定时器）。
   // 入口锁代次，每个 await 返回后立即复检。
@@ -3327,6 +3909,18 @@ export const bleLink = {
     listener(uiState());
     return () => { stateListeners.delete(listener); };
   },
+  get vaultState(): BleV2VaultUiState { return currentVaultState(); },
+  subscribeVault(listener: (state: BleV2VaultUiState) => void) {
+    vaultListeners.add(listener);
+    listener(currentVaultState());
+    return () => { vaultListeners.delete(listener); };
+  },
+  hydrateFromVault: (uid: string | number, vin: string) => hydrateVault(uid, vin),
+  maybeRefreshVault: (trigger: BleV2RefreshTrigger) => maybeRefreshVault(trigger),
+  setNetworkAvailable,
+  clearCurrentVehicleVault,
+  clearAccountVault,
+  retryPendingVaultClears,
   prepareV2,
   autoPrepareV2,
   syncVehicleBleFlag,
@@ -3415,9 +4009,15 @@ export const bleLink = {
   /** 抑制名单（运行时值）；落盘由设置页负责，与开关、标定值同一套约定。 */
   setSuppression(next: ProximitySuppression) {
     suppression = next;
+    suppressionReady = true;
     suppressionGeneration += 1;
     preciseLocationKnown = null;
     permissionCheckGeneration += 1;
+    // P1-4 / P1②：偏好变化后旧抑制代次下的已激活 key 失效，非阻塞统一触发一次激活。
+    for (const key of vaultActivatedKeys) {
+      if (key.startsWith(`${accountGeneration}:${vehicleGeneration}:`)) vaultActivatedKeys.delete(key);
+    }
+    void activateVaultIfHydrated().catch(() => {});
   },
   get suppression() { return suppression; },
   currentWifiSsid: () => wifiBridge.currentSsid(),

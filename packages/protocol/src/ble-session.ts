@@ -60,6 +60,19 @@ export type BleCommandOptions = BleHandshakeOptions & {
 
 export interface BleCommandAck { code: number; commandCode: number }
 
+/** 车端明确拒绝鉴权（不是普通断连/超时/超距）。 */
+export class BleAuthenticationRejectedError extends Error {
+  constructor(message = 'BLE authentication rejected') {
+    super(message);
+    this.name = 'BleAuthenticationRejectedError';
+  }
+}
+
+export function isBleAuthenticationRejectedError(error: unknown): error is BleAuthenticationRejectedError {
+  return error instanceof BleAuthenticationRejectedError
+    || (error instanceof Error && error.name === 'BleAuthenticationRejectedError');
+}
+
 export type BleStage = 'connecting' | 'authenticating' | 'authenticated' | 'command' | 'disconnected';
 
 type Waiter = { accept(data: Uint8Array): boolean; resolve(data: Uint8Array): void;
@@ -339,17 +352,34 @@ export class BleSession {
       deriveAuth1Payload(options.appN, carN, options.keyMac)),
       (data) => this.findRecord(data, 8, 0) !== undefined, timeout, options.signal);
     const authRecord = this.findRecord(auth, 8, 0)!;
-    if (authRecord[2] !== 1) throw new Error(`BLE authentication rejected: ${authRecord[2].toString(16).padStart(2, '0')}`);
+    if (authRecord[2] !== 1) {
+      throw new BleAuthenticationRejectedError(
+        `BLE authentication rejected: ${authRecord[2].toString(16).padStart(2, '0')}`,
+      );
+    }
     const cipher = await createAuthCipher(options.appN, carN);
     if (cipher.length !== 16) throw new Error('BLE auth cipher must be sixteen bytes');
     const replyReceiver = v2Cipher ? new V2VerifyReplyReceiver() : undefined;
-    await this.exchange(buildTbox(0xed, 0x11, 0, concat(cipher, [0xe0])), (data) => {
-      if (!replyReceiver) return this.findRecord(data, 2, 0x81) !== undefined;
-      // 0x0281 is only status; fragments may arrive with, before, or without it.
-      const replyCipher = replyReceiver.accept(data);
-      if (!replyCipher) return false;
-      verifyV2AuthReply(options.verifyKey!, options.verifyRandom!, replyCipher);
-      return true;
-    }, timeout, options.signal);
+    let verifyRejection: unknown;
+    try {
+      await this.exchange(buildTbox(0xed, 0x11, 0, concat(cipher, [0xe0])), (data) => {
+        if (!replyReceiver) return this.findRecord(data, 2, 0x81) !== undefined;
+        // 0x0281 is only status; fragments may arrive with, before, or without it.
+        const replyCipher = replyReceiver.accept(data);
+        if (!replyCipher) return false;
+        try {
+          verifyV2AuthReply(options.verifyKey!, options.verifyRandom!, replyCipher);
+        } catch (error) {
+          verifyRejection = error;
+          throw error;
+        }
+        return true;
+      }, timeout, options.signal);
+    } catch (error) {
+      if (verifyRejection !== undefined && error === verifyRejection) {
+        throw new BleAuthenticationRejectedError('BLE authentication rejected: vehicle verification failed');
+      }
+      throw error;
+    }
   }
 }
