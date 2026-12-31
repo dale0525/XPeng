@@ -183,19 +183,39 @@ function StatusChip({
   );
 }
 
-export function OfflineBanner({ onRetry }: { onRetry: () => void }) {
+export function OfflineBanner({
+  onRetry,
+  message = '云端连接已断开',
+  retryLabel = '重试',
+  retryAccessibilityLabel = '重试连接',
+  retrying = false,
+}: {
+  onRetry: () => void;
+  /** 默认保持既有「云端连接已断开」；冷启动离线降级传非阻断说明文案。 */
+  message?: string;
+  retryLabel?: string;
+  retryAccessibilityLabel?: string;
+  /** 重试在途态：禁用按钮防重复点击。 */
+  retrying?: boolean;
+}) {
   return (
     <View className="w-full flex-row items-center justify-between px-4 py-2 bg-error-container border-b border-hairline">
-      <Text className="flex-1 text-[12px] font-body font-medium text-on-error-container" numberOfLines={1}>
-        云端连接已断开
+      <Text
+        className="flex-1 text-[12px] font-body font-medium text-on-error-container"
+        numberOfLines={2}>
+        {message}
       </Text>
       <Pressable
         onPress={onRetry}
+        disabled={retrying}
         accessibilityRole="button"
-        accessibilityLabel="重试连接"
+        accessibilityLabel={retrying ? '正在重试联网' : retryAccessibilityLabel}
+        accessibilityState={{ disabled: retrying }}
         className="min-h-[44px] min-w-[44px] flex-row items-center justify-end gap-1">
         <Text className="text-[14px] font-icon text-on-error-container">{Icon.refresh}</Text>
-        <Text className="text-[11px] font-label font-bold text-on-error-container">重试</Text>
+        <Text className="text-[11px] font-label font-bold text-on-error-container">
+          {retrying ? '重试中…' : retryLabel}
+        </Text>
       </Pressable>
     </View>
   );

@@ -110,7 +110,7 @@ test('切车（含演示态提前 return）与登出路径隔离 AI 会话', () 
   );
   assert.ok(directSwitchIdx > 0, '未找到直接切号分支');
   assert.match(
-    app.slice(directSwitchIdx, directSwitchIdx + 600),
+    app.slice(directSwitchIdx, directSwitchIdx + 1200),
     /aiController\.reset\(\)/,
     '直接切号分支未隔离 AI 会话',
   );

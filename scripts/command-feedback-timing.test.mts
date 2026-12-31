@@ -182,7 +182,10 @@ test('F8 Sheet footer 接上 dismiss（Climate / Trunk / Body 含远程启动）
   assert.match(trunk, /onDismiss=\{runner\.feedback \? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\) : undefined\}/);
   const body = readApp('src/ui/screens/BodySecuritySheet.tsx');
   assert.match(body, /onDismissRemoteFeedback\?: \(\) => void;/);
-  assert.match(body, /const dismissFeedback = remoteShown\s*\n?\s*\? onDismissRemoteFeedback\s*\n?\s*: runner\.feedback\s*\n?\s*\? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\)\s*\n?\s*: undefined;/);
+  assert.match(
+    body,
+    /const dismissFeedback = offlineFeedback\s*\n?\s*\? \(\) => setOfflineFeedback\(null\)\s*\n?\s*: remoteShown\s*\n?\s*\? onDismissRemoteFeedback\s*\n?\s*: runner\.feedback\s*\n?\s*\? \(\) => runner\.dismissFeedback\(runner\.feedback\?\.id\)\s*\n?\s*: undefined;/,
+  );
   assert.match(body, /<FeedbackBar[\s\S]{0,200}onDismiss=\{dismissFeedback\}/);
   const app = readApp('App.tsx');
   assert.match(app, /remoteFeedback=\{remoteFeedback\}\s*\n\s*onDismissRemoteFeedback=\{\(\) => setRemoteFeedback\(null\)\}/);

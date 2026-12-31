@@ -2,7 +2,7 @@ import type * as React from 'react';
 import { useEffect, useState } from 'react';
 import { Image, Pressable, Text, View } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { bleTrunkSupported, straightSummonSupported, toKeyTypeCode, isLegacyMonaUnsupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleFindCarViaBle, bleTrunkSupported, straightSummonSupported, toKeyTypeCode, isLegacyMonaUnsupported } from '@xpeng/protocol/src/vehicle-capability';
 import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { effectiveQuickCommands, type CustomCommandId } from '../../core/quick-commands';
 import { usePalette, useScheme } from '../../core/theme';
@@ -96,6 +96,10 @@ export function ControlScreen(props: {
   remoteFeedback?: RemoteFeedbackView | null;
   /** 关闭远程启动反馈条（App 持有其状态，时长与车控条各自独立）。 */
   onDismissRemoteFeedback?: () => void;
+  /** 离线降级态：当前无法连接小鹏云（仅近车蓝牙、蓝牙私桩与已缓存信息可用）。 */
+  cloudOffline?: boolean;
+  /** 纯云端能力离线点击时的提示出口（未传时回退既有 onUnsupported）。 */
+  onOfflineBlocked?: (feature: string) => void;
 }): React.JSX.Element {
   const {
     vehicle,
@@ -120,6 +124,8 @@ export function ControlScreen(props: {
     onRemoteStartPress,
     remoteFeedback,
     onDismissRemoteFeedback,
+    cloudOffline = false,
+    onOfflineBlocked,
   } = props;
 
   const palette = usePalette();
@@ -158,11 +164,34 @@ export function ControlScreen(props: {
     });
   const bleV2 = bleTrunkSupported(judgeCode);
   const summonSupported = straightSummonSupported(judgeCode);
+  // 本地蓝牙链路可用（已连上或数字钥匙材料/V2 上下文已就绪）；
+  // 离线态只有本地路由确实可执行时才放行，否则点击应给出离线提示。
+  const bleLinkReady = bleConnected || bleContextReady;
   // 理论车型不常驻建连，但材料就绪时尾门可单次按需建连。
-  const trunkLinkReady = bleConnected || bleContextReady;
+  const trunkLinkReady = bleLinkReady;
   // 尾门支持 = 蓝牙（二代）或 云端 mqttTrunk 任一为真。云端-only 不要求蓝牙就绪。
   const trunkSupported = bleV2 || caps.mqttTrunk;
   const summonBlocked = bleKeyEnabled === false || !bleConnected;
+  const offline = cloudOffline === true;
+  const offlineBlocked = (feature: string): void => {
+    if (onOfflineBlocked) {
+      onOfflineBlocked(feature);
+      return;
+    }
+    onUnsupported(`${feature}（离线不可用）`);
+  };
+  /**
+   * 本地蓝牙可执行的快捷指令：离线时仍放行；其余纯云端指令给出明确离线提示。
+   * 门锁/车窗走二代蓝牙命令码，闪灯需车型支持蓝牙寻车，尾门需车型支持蓝牙尾门；
+   * 蓝牙钥匙总开关明确关闭或 V2 蓝牙上下文未就绪时不放行（离线无法回退云端）。
+   */
+  const isLocalBleQuick = (id: CustomCommandId): boolean => {
+    if (bleKeyEnabled === false || !bleLinkReady) return false;
+    if (id === 'doorLock' || id === 'windowClose' || id === 'windowVent') return true;
+    if (id === 'flash') return bleFindCarViaBle(judgeCode);
+    if (id === 'tailgateOpen') return bleV2;
+    return false;
+  };
 
   const remoteTemp = h?.hvac_temp;
   // 远端目标温度变化（含弹窗重开后的新快照）时清掉本地乐观值，避免卡在旧预设。
@@ -215,6 +244,10 @@ export function ControlScreen(props: {
   }
 
   function runQuick(id: CustomCommandId) {
+    if (offline && !isLocalBleQuick(id)) {
+      offlineBlocked(QUICK_META[id].label);
+      return;
+    }
     if (id === 'tailgateOpen') {
       if (!trunkSupported) {
         onUnsupported('电动尾门');
@@ -260,14 +293,38 @@ export function ControlScreen(props: {
   }
 
   async function changeTemp(delta: number) {
+    if (offline) {
+      offlineBlocked('空调温度调节');
+      return;
+    }
     if (tempPending) return;
     const next = await runner.changeTemp(targetTemp ?? 22, delta);
     setTemp(next);
   }
 
   const openRemoteView = () => {
+    if (offline) {
+      offlineBlocked('远程查看');
+      return;
+    }
     if (isOwner) onRemoteView();
     else onUnsupported('远程查看（仅车主可用）');
+  };
+
+  const openClimate = () => {
+    if (offline) {
+      offlineBlocked('空调与温控');
+      return;
+    }
+    onOpenClimate();
+  };
+
+  const handleRemoteStartPress = () => {
+    if (offline) {
+      offlineBlocked('远程启动');
+      return;
+    }
+    onRemoteStartPress();
   };
 
   const activeFor = (id: CustomCommandId): boolean => {
@@ -425,9 +482,9 @@ export function ControlScreen(props: {
                 <RemoteStartKeycap
                   key={id}
                   remoteStart={remoteStart}
-                  available={remoteStartAvailable}
-                  reason={remoteStartReason}
-                  onPress={onRemoteStartPress}
+                  available={remoteStartAvailable && !offline}
+                  reason={offline ? '当前无法连接小鹏云，远程启动暂不可用' : remoteStartReason}
+                  onPress={handleRemoteStartPress}
                 />
               );
             }
@@ -537,7 +594,7 @@ export function ControlScreen(props: {
       {/* 空调与温控凹槽：外层普通 View，左右两区平级，避免嵌套 Pressable 手势穿透 */}
       <View className="mt-4 flex-row items-center justify-between bg-inset border border-outline-variant rounded-lg pl-3.5 pr-2.5 py-2.5">
         <Pressable
-          onPress={onOpenClimate}
+          onPress={openClimate}
           accessibilityRole="button"
           accessibilityLabel="打开空调与温控"
           className="flex-1 min-h-[44px] justify-center active:translate-y-[1px]">

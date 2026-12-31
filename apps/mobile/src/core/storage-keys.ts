@@ -35,6 +35,8 @@ export const StorageKey = {
   widgetSnapshot: 'widget.snapshot',
   /** 按账号保存的当前活跃车 vin 的前缀；完整键见 `selectedVinKey`。 */
   selectedVin: 'vehicle.selectedVin',
+  /** 按账号保存的车辆档案本地缓存（离线冷启动用）；完整键见 `vehicleCacheKey`。 */
+  vehicleCache: 'vehicle.cache',
   /** 远程启动授权窗口的到期时刻（ms），按车分桶；完整键见 `remoteStartExpiresAtKey`。 */
   remoteStartExpiresAt: 'vehicle.remoteStartExpiresAt',
   /** 调试接缝总开关（设置页读写）。 */
@@ -83,6 +85,12 @@ export const PROXIMITY_LEGACY_KEY: Record<ProximityPrefKind, string> = {
 export function selectedVinKey(uid: string | number): string {
   const id = typeof uid === 'number' ? String(uid) : uid.trim();
   return `${StorageKey.selectedVin}.${id}`;
+}
+
+/** 按账号隔离的车辆档案缓存键；uid 为数字或字符串都能生成同一个键。 */
+export function vehicleCacheKey(uid: string | number): string {
+  const id = typeof uid === 'number' ? String(uid) : uid.trim();
+  return `${StorageKey.vehicleCache}.${id}`;
 }
 
 /**

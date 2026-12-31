@@ -366,7 +366,7 @@ test('尾门入口（车身页 + 桌面组件）走 bleTrunkSupported + effectiv
   // 未连蓝牙”三种原因才置灰。车身页不得再以 isP5BleV2Vehicle（仅 P5）判尾门。
   const body = read('src/ui/screens/BodySecuritySheet.tsx');
   assert.ok(!body.includes('isP5BleV2Vehicle'), '车身页仍用 isP5BleV2Vehicle 判尾门');
-  assert.match(body, /import \{ bleTrunkSupported \} from '@xpeng\/protocol\/src\/vehicle-capability'/);
+  assert.match(body, /import \{[^}]*\bbleTrunkSupported\b[^}]*\} from '@xpeng\/protocol\/src\/vehicle-capability'/);
   assert.match(body, /import \{ resolveCloudCapabilities, type CloudCapabilities \} from '@xpeng\/protocol\/src\/cloud-capability'/);
   // 尾门门禁 = 蓝牙能力(二代) 或 云端 mqttTrunk 任一；DF(P5) 的 mqttTrunk 能力表恒 false，仍仅 BLE。
   assert.match(body, /const trunkBleCapable = bleTrunkSupported\(judgeCode\);/);
@@ -375,7 +375,8 @@ test('尾门入口（车身页 + 桌面组件）走 bleTrunkSupported + effectiv
   assert.ok(!body.includes('effectiveBleEnabled'), '车身页仍在直读 effectiveBleEnabled 模块全局');
   assert.match(body, /const trunkBleEnabled = bleKeyEnabled !== false;/);
   // P1-1：理论车型不常驻，尾门用「连接或材料就绪」触发单次按需建连。
-  assert.match(body, /const trunkLinkReady = bleConnected \|\| bleContextReady;/);
+  assert.match(body, /const bleLinkReady = bleConnected \|\| bleContextReady;/);
+  assert.match(body, /const trunkLinkReady = bleLinkReady;/);
   // 仅无云端通道（!caps.mqttTrunk）时才附加蓝牙门禁；云端兜底车型蓝牙关/未就绪不置灰。
   assert.match(
     body,

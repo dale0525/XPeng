@@ -29,6 +29,7 @@ export type SessionState =
   | { kind: 'relogin'; reason: string };
 
 type Listener = (s: SessionState) => void;
+export type SessionInvalidatedListener = (uid: number | string | null) => void;
 
 class SessionStore {
   private state: SessionState = { kind: 'loading' };
@@ -38,6 +39,10 @@ class SessionStore {
   private deviceIdValue = '';
   private lastRefreshAt = 0;
   private readonly requestQueue = new SerialCallQueue();
+  private invalidatedListeners = new Set<SessionInvalidatedListener>();
+  private lastInvalidatedUidValue: number | string | null = null;
+  /** 会话生命周期代次：init / adopt / logout 与转入 relogin 时递增，在途异步结果据此丢弃。 */
+  private lifecycleGen = 0;
 
   get deviceId(): string {
     return this.deviceIdValue;
@@ -58,6 +63,31 @@ class SessionStore {
     return () => this.listeners.delete(fn);
   }
 
+  /** 最近一次会话失效（relogin / 显式 logout）前捕获的账号 uid；无则 null。 */
+  get lastInvalidatedUid(): number | string | null {
+    return this.lastInvalidatedUidValue;
+  }
+
+  /**
+   * 订阅会话失效事件（因过期/拒收转入 relogin 或显式 logout），回调收到失效前捕获的 uid。
+   * 不依赖界面生命周期，Headless 入口也能据 uid 清理账号缓存。返回取消订阅函数。
+   */
+  onSessionInvalidated(fn: SessionInvalidatedListener): () => void {
+    this.invalidatedListeners.add(fn);
+    return () => this.invalidatedListeners.delete(fn);
+  }
+
+  private notifyInvalidated(uid: number | string | null): void {
+    this.lastInvalidatedUidValue = uid;
+    for (const fn of this.invalidatedListeners) {
+      try {
+        fn(uid);
+      } catch {
+        // 清理监听失败不得阻断会话态切换。
+      }
+    }
+  }
+
   private set(s: SessionState) {
     this.state = s;
     for (const fn of this.listeners) fn(s);
@@ -65,14 +95,19 @@ class SessionStore {
 
   /** 设备号首次启动生成一次并固定：密钥池与设备指纹都依赖它。 */
   async init(): Promise<void> {
+    this.lifecycleGen += 1;
+    const gen = this.lifecycleGen;
     let di = await native.storageGet(StorageKey.deviceId);
+    if (gen !== this.lifecycleGen) return;
     if (!di) {
       di = randomDeviceId();
       await native.storageSet(StorageKey.deviceId, di);
+      if (gen !== this.lifecycleGen) return;
     }
     this.deviceIdValue = di;
 
     const raw = await native.storageGet(StorageKey.session);
+    if (gen !== this.lifecycleGen) return;
     if (!raw) {
       xpLog('init', 'no saved session -> anonymous');
       this.set({ kind: 'anonymous' });
@@ -85,26 +120,38 @@ class SessionStore {
     const rtRemain = Number.isFinite(saved.session.refreshExpiresAt) ? String(saved.session.refreshExpiresAt - Date.now()) : 'n/a(legacy)';
     xpLog('init', `coldStart=${action} atRemainMs=${atRemain} rtRemainMs=${rtRemain}`);
     if (action === 'relogin') {
+      if (gen !== this.lifecycleGen) return;
+      this.lifecycleGen += 1;
+      const reloginGen = this.lifecycleGen;
+      this.notifyInvalidated(saved.session.uid ?? null);
       await native.storageRemove(StorageKey.session);
+      if (reloginGen !== this.lifecycleGen) return;
       this.set({ kind: 'relogin', reason: '登录已失效，请重新登录' });
       return;
     }
     if (action === 'refresh') {
       // 先续期再置 active：避免 App 首屏业务请求与预热各触发一次 refresh。
       // 瞬时断网时 refreshNowUnqueued 会回落为 active，认证失效则已切 relogin。
+      // 入队前固定代次：排队期间若已 adopt 新会话，旧冷启续期必须整体丢弃。
+      const startGen = this.lifecycleGen;
       try {
-        await this.requestQueue.run(() => this.refreshNowUnqueued(saved.session));
+        await this.requestQueue.run(() => this.refreshNowUnqueued(saved.session, startGen));
       } catch {
         // 状态已在 refreshNowUnqueued 中按失败类型落定
       }
+      if (gen !== this.lifecycleGen) return;
     } else {
+      if (gen !== this.lifecycleGen) return;
       this.set({ kind: 'active', session: saved.session, lastRefreshAt: saved.lastRefreshAt });
     }
     if (this.state.kind === 'active') this.startTimer();
   }
 
   async adopt(session: Session): Promise<void> {
-    await this.persist(session);
+    this.lifecycleGen += 1;
+    const gen = this.lifecycleGen;
+    const persisted = await this.persist(session, gen);
+    if (!persisted || gen !== this.lifecycleGen) return;
     this.set({ kind: 'active', session, lastRefreshAt: Date.now() });
     xpLog('adopt', `login atExpiresInS=${Math.round((session.expiresAt - Date.now()) / 1000)} rtExpiresInS=${Math.round((session.refreshExpiresAt - Date.now()) / 1000)}`);
     this.startTimer();
@@ -115,6 +162,7 @@ class SessionStore {
    * 与续期。不落盘、不启动续期定时器——演示态不依赖任何真实网络。
    */
   adoptDemoSession(session: Session): void {
+    this.lifecycleGen += 1;
     this.stopTimer();
     this.lastRefreshAt = Date.now();
     this.set({ kind: 'active', session, lastRefreshAt: this.lastRefreshAt });
@@ -122,8 +170,13 @@ class SessionStore {
   }
 
   async logout(): Promise<void> {
+    this.lifecycleGen += 1;
+    const gen = this.lifecycleGen;
+    const uid = this.state.kind === 'active' ? this.state.session.uid : null;
+    this.notifyInvalidated(uid ?? null);
     this.stopTimer();
     await native.storageRemove(StorageKey.session);
+    if (gen !== this.lifecycleGen) return;
     xpLog('logout', 'session cleared');
     this.set({ kind: 'anonymous' });
   }
@@ -148,6 +201,9 @@ class SessionStore {
     body?: unknown,
     opts?: { retryOnExpired?: boolean },
   ): Promise<T> {
+    // 发起业务请求前固定代次：请求在途期间若已登出/换号/重登，过期重试触发的续期
+    // 不得捕获新会话的代次并去覆盖或踢掉新会话。
+    const startGen = this.lifecycleGen;
     const s = this.state;
     if (s.kind !== 'active') throw new Error('未登录');
     try {
@@ -162,7 +218,7 @@ class SessionStore {
       if (e instanceof ApiError && e.code === CODE_TOKEN_EXPIRED) {
         if (opts?.retryOnExpired === false) throw e;
         xpLog('call', `code=${e.code} desc=${e.desc} -> refresh and retry once`);
-        const renewed = await this.refreshNowUnqueued(s.session);
+        const renewed = await this.refreshNowUnqueued(s.session, startGen);
         const r = await this.api.call(path, {
           deviceId: this.deviceIdValue,
           accessToken: renewed.accessToken,
@@ -184,22 +240,44 @@ class SessionStore {
     });
   }
 
-  private async refreshNowUnqueued(current: Session): Promise<Session> {
+  private async refreshNowUnqueued(current: Session, startGen?: number): Promise<Session> {
+    const gen = startGen ?? this.lifecycleGen;
     const started = Date.now();
+    if (gen !== this.lifecycleGen) {
+      xpLog('refresh', `stale start discarded costMs=${Date.now() - started}`, 'w');
+      throw new Error('会话已变更，已丢弃过期续期结果');
+    }
     xpLog('refresh', `start atLen=${current.accessToken.length} rtLen=${current.refreshToken.length} rtIsJwt=${current.refreshToken.startsWith('eyJ')}`);
     try {
       const next = await refreshSession(this.api, this.deviceIdValue, current);
-      await this.persist(next);
+      if (gen !== this.lifecycleGen) {
+        xpLog('refresh', `stale success discarded costMs=${Date.now() - started}`, 'w');
+        throw new Error('会话已变更，已丢弃过期续期结果');
+      }
+      const persisted = await this.persist(next, gen);
+      if (!persisted || gen !== this.lifecycleGen) {
+        xpLog('refresh', `stale success discarded costMs=${Date.now() - started}`, 'w');
+        throw new Error('会话已变更，已丢弃过期续期结果');
+      }
       this.lastRefreshAt = Date.now();
       this.set({ kind: 'active', session: next, lastRefreshAt: this.lastRefreshAt });
       xpLog('refresh', `ok costMs=${Date.now() - started} newAtLen=${next.accessToken.length} newRtLen=${next.refreshToken.length} atExpiresInS=${Math.round((next.expiresAt - this.lastRefreshAt) / 1000)} rtExpiresInS=${Math.round((next.refreshExpiresAt - this.lastRefreshAt) / 1000)}`);
       return next;
     } catch (e) {
+      // 续期期间已登出/重登/进入 relogin：这是旧会话的任务，彻底丢弃，
+      // 不得停新会话的定时器、不得把新会话踢回 relogin、不得通知失效。
+      if (gen !== this.lifecycleGen) {
+        const staleReason = e instanceof ApiError ? `${e.code} ${e.desc}` : String(e);
+        xpLog('refresh', `stale failure discarded costMs=${Date.now() - started} reason=${staleReason}`, 'w');
+        throw e;
+      }
       const reason = e instanceof ApiError ? `${e.code} ${e.desc}` : String(e);
       const decision = decideRefreshFailure(e);
       if (decision === 'relogin') {
+        this.lifecycleGen += 1;
         this.stopTimer();
         xpLog('refresh', `FAIL costMs=${Date.now() - started} reason=${reason} -> relogin`, 'w');
+        this.notifyInvalidated(current.uid ?? null);
         this.set({ kind: 'relogin', reason });
       } else {
         xpLog('refresh', `FAIL costMs=${Date.now() - started} reason=${reason} -> keep-active`, 'w');
@@ -213,12 +291,16 @@ class SessionStore {
     }
   }
 
-  private async persist(session: Session) {
+  private async persist(session: Session, gen?: number): Promise<boolean> {
+    if (gen !== undefined && gen !== this.lifecycleGen) return false;
     await native.storageSet(
       StorageKey.session,
       JSON.stringify({ session, lastRefreshAt: Date.now() }),
     );
+    if (gen !== undefined && gen !== this.lifecycleGen) return false;
     await native.storageSet(StorageKey.lastRefresh, String(Date.now()));
+    if (gen !== undefined && gen !== this.lifecycleGen) return false;
+    return true;
   }
 
   private startTimer() {
