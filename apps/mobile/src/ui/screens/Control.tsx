@@ -16,6 +16,7 @@ import { TrunkConfirmSheet } from './TrunkConfirmSheet';
 import { REMOTE_START_SHOW_LOCK_NOW } from '../../core/remote-start-service';
 import { bannerVisible, formatMMSS } from '../../core/remote-start';
 import { vehicleImageSource } from '../../core/vehicle-image';
+import { useOpenCharger } from './ConnectChargerSheet';
 
 const CAR_GLOW = require('../../assets/car/car-glow.webp');
 const DASH = '—';
@@ -85,7 +86,6 @@ export function ControlScreen(props: {
   onUnsupported: (label: string) => void;
   onRemoteView: () => void;
   onSummon: () => void;
-  onConnectCharger: () => void;
   onOpenClimate: () => void;
   onOpenBodySecurity: (section: 'doors' | 'security') => void;
   isOwner: boolean;
@@ -111,7 +111,6 @@ export function ControlScreen(props: {
     onUnsupported,
     onRemoteView,
     onSummon,
-    onConnectCharger,
     onOpenClimate,
     onOpenBodySecurity,
     isOwner,
@@ -125,6 +124,7 @@ export function ControlScreen(props: {
 
   const palette = usePalette();
   const scheme = useScheme();
+  const openCharger = useOpenCharger();
   const bleConnected = useBleConnected();
   const runner = useCommandRunner(vehicle);
   const [temp, setTemp] = useState<number | null>(null);
@@ -607,7 +607,7 @@ export function ControlScreen(props: {
           <FeatureCell
             icon="ev_station"
             label="连接充电桩·蓝牙"
-            onPress={onConnectCharger}
+            onPress={openCharger}
           />
         </View>
         <Pressable

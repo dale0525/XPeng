@@ -5,7 +5,7 @@
  * 切换即可，省掉一整套导航容器。快捷指令配置存在原生 SharedPreferences 里。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, Linking, Share, StatusBar, Text, View } from 'react-native';
+import { AppState, Linking, Pressable, Share, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { UserProfile, Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
@@ -112,7 +112,7 @@ import { SettingsScreen } from './src/ui/screens/Settings';
 import { StatusScreen } from './src/ui/screens/Status';
 import { RemoteViewSheet } from './src/ui/screens/RemoteViewSheet';
 import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
-import { ConnectChargerSheet } from './src/ui/screens/ConnectChargerSheet';
+import { ChargerProvider, ConnectChargerSheet, useOpenCharger } from './src/ui/screens/ConnectChargerSheet';
 import { ProximityCalibrationSheet } from './src/ui/screens/ProximityCalibrationSheet';
 import { VehiclePickerSheet } from './src/ui/screens/VehiclePickerSheet';
 import { AdbPushSheet } from './src/ui/screens/AdbPushSheet';
@@ -398,9 +398,17 @@ function AppContent() {
    *  稳定挂在 Shell 之外（登录态 loading/logged_out/logged_in 之上），登录态切换不卸载/重挂载；
    *  分享消费/去重/ackShare 全部由这个稳定 Sheet 实例负责，它通过 onRequestOpen 请求打开。 */
   const [adbPushVisible, setAdbPushVisible] = useState(false);
+  /**
+   * 全局「连接充电桩」面板（Issue #55）：登录页免登录入口、车控页入口与后续冷启动失败
+   * 空态页统一通过 `useOpenCharger()` 拉起。面板稳定挂在 Shell 之外（登录态 loading /
+   * anonymous / relogin / active 之上），登录态切换不会卸载面板或断开已建立的桩链路。
+   */
+  const [chargerVisible, setChargerVisible] = useState(false);
+  const openCharger = useCallback(() => setChargerVisible(true), []);
+  const closeCharger = useCallback(() => setChargerVisible(false), []);
   const insets = useSafeAreaInsets();
   return (
-    <>
+    <ChargerProvider openCharger={openCharger}>
       <Shell onOpenAdbPush={() => setAdbPushVisible(true)} />
       <AdbPushSheet
         visible={adbPushVisible}
@@ -408,7 +416,17 @@ function AppContent() {
         onRequestOpen={() => setAdbPushVisible(true)}
         bottomInset={insets.bottom}
       />
-    </>
+      <ConnectChargerSheet
+        visible={chargerVisible}
+        onClose={closeCharger}
+        onChargingSettled={() => {
+          // 命令成功后只关弹窗。车辆数据仍由 MQTT 订阅推送驱动，不强制查询：
+          // 主动 readStatus 会让车端先推一条查询前的旧快照，再回本次查询的完整回执，
+          // 界面会先对后错地翻一次（实测「启动充电后迟迟不变为充电中，重启才正常」）。
+          closeCharger();
+        }}
+      />
+    </ChargerProvider>
   );
 }
 
@@ -420,9 +438,25 @@ export default function App() {
   );
 }
 
+/** 冷启动 loading / 有会话但车辆尚未就绪时的极简免登录私桩入口（Issue #55）。 */
+function OfflineChargerEntry({ onPress }: { onPress: () => void }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel="直连小鹏蓝牙私桩（免登录）"
+      className="min-h-[48px] px-5 py-3 rounded border border-outline bg-surface-container-low items-center justify-center active:translate-y-[1px]">
+      <Text className="text-[13px] font-label font-bold text-on-surface">
+        直连小鹏蓝牙私桩（免登录）
+      </Text>
+    </Pressable>
+  );
+}
+
 function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const insets = useSafeAreaInsets();
   const keyboardInset = useKeyboardInset();
+  const openCharger = useOpenCharger();
   const [session, setSession] = useState<SessionState>({ kind: 'loading' });
   const [tab, setTab] = useState<TabKey>('control');
   // ── AI 车控助手（Issue #37）：快照订阅 / 配置摘要 / 配置 Sheet 可见性 ──
@@ -478,7 +512,6 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const [widgetTrunkConfirmVisible, setWidgetTrunkConfirmVisible] = useState(false);
   const [remoteViewVisible, setRemoteViewVisible] = useState(false);
   const [summonVisible, setSummonVisible] = useState(false);
-  const [chargerVisible, setChargerVisible] = useState(false);
   const [unsupported, setUnsupported] = useState<string | null>(null);
   const [theme, setTheme, scheme] = useThemeMode();
   const [proximityEnabled, setProximityEnabled] = useState(false);
@@ -2181,8 +2214,9 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     : deriveChangelogPhase(updater.state);
   if (session.kind === 'loading') {
     return (
-      <View style={[themed, { flex: 1 }]} className="bg-background items-center justify-center">
+      <View style={[themed, { flex: 1 }]} className="bg-background items-center justify-center gap-4 px-6">
         <SpinnerIcon />
+        <OfflineChargerEntry onPress={openCharger} />
       </View>
     );
   }
@@ -2243,9 +2277,12 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
       <View className="flex-1">
         {!vehicle ? (
-          <View className="flex-1 items-center justify-center gap-2">
+          <View className="flex-1 items-center justify-center gap-2 px-6">
             <SpinnerIcon />
             <Text className="text-[14px] text-on-surface-variant">正在读取车辆信息…</Text>
+            <View className="mt-2">
+              <OfflineChargerEntry onPress={openCharger} />
+            </View>
           </View>
         ) : tab === 'control' ? (
           <ControlScreen
@@ -2273,7 +2310,6 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
               summonOpenRef.current = true;
               setSummonVisible(true);
             }}
-            onConnectCharger={() => setChargerVisible(true)}
             onOpenClimate={() => setClimateVisible(true)}
             onOpenBodySecurity={(section) => {
               setBodySection(section);
@@ -2471,16 +2507,6 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
           setSummonVisible(false);
         }}
         bluetoothConnected={bluetoothConnected}
-      />
-      <ConnectChargerSheet
-        visible={chargerVisible}
-        onClose={() => setChargerVisible(false)}
-        onChargingSettled={() => {
-          // 命令成功后只关弹窗。车辆数据仍由 MQTT 订阅推送驱动，不强制查询：
-          // 主动 readStatus 会让车端先推一条查询前的旧快照，再回本次查询的完整回执，
-          // 界面会先对后错地翻一次（实测「启动充电后迟迟不变为充电中，重启才正常」）。
-          setChargerVisible(false);
-        }}
       />
       <ProximityCalibrationSheet
         visible={calibrationVisible || suppressionVisible}

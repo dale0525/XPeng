@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
 import { ScrollView, Text, View } from 'react-native';
 import { Keycap, SheetShell, SpinnerIcon } from '../components';
@@ -30,6 +30,30 @@ function explain(error: unknown): string {
     return '充电桩拒绝了启动充电（回执 payload=01：当前条件不满足，桩不细分原因；车已在充电时重复下发也会被拒）。';
   }
   return raw;
+}
+
+/**
+ * 统一拉起充电桩面板的轻量上下文。
+ *
+ * 面板本身挂在 `AppContent`（登录态之外），登录页、车控页与后续冷启动失败空态页
+ * 只需调用 `useOpenCharger()`，不依赖账号态或车辆数据。
+ */
+const OpenChargerContext = createContext<(() => void) | null>(null);
+
+export function ChargerProvider({
+  openCharger,
+  children,
+}: {
+  openCharger: () => void;
+  children: React.ReactNode;
+}): React.JSX.Element {
+  return <OpenChargerContext.Provider value={openCharger}>{children}</OpenChargerContext.Provider>;
+}
+
+export function useOpenCharger(): () => void {
+  const open = useContext(OpenChargerContext);
+  if (!open) throw new Error('useOpenCharger 必须在 ChargerProvider 内使用');
+  return open;
 }
 
 export function ConnectChargerSheet(props: {
