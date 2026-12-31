@@ -24,6 +24,7 @@ import { Keycap } from '../components';
 import { Icon } from '../icons';
 import { CaptchaModal } from '../SliderCaptcha';
 import { useKeyboardInputReveal, useKeyboardInset } from '../use-keyboard-inset';
+import { useOpenCharger } from './ConnectChargerSheet';
 
 /**
  * 仅 `__DEV__` 条件引入演示模块：release 打包时 `__DEV__` 内联为 false，此三元
@@ -41,6 +42,7 @@ export function LoginScreen(): React.JSX.Element {
   const keyboardInset = useKeyboardInset();
   const palette = usePalette();
   const scheme = useScheme();
+  const openCharger = useOpenCharger();
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
   const [stage, setStage] = useState<Stage>('phone');
@@ -275,6 +277,21 @@ export function LoginScreen(): React.JSX.Element {
             accessibilityLabel="登录"
             className="w-full min-h-[52px] py-4 rounded bg-primary items-center justify-center">
             <Text className="text-[15px] font-label text-on-primary text-center">登录</Text>
+          </Keycap>
+          <Keycap
+            onPress={openCharger}
+            accessibilityLabel="直连小鹏蓝牙私桩（免登录）"
+            className="w-full min-h-[56px] py-3 px-4 rounded bg-surface-container-low items-center justify-center flex-row gap-3">
+            <Text className="text-[20px] font-icon text-on-surface">{Icon.ev_station}</Text>
+            <View className="flex-1 min-w-0">
+              <Text className="text-[13px] font-label font-bold text-on-surface">
+                直连小鹏蓝牙私桩（免登录）
+              </Text>
+              <Text className="text-[11px] font-body text-on-surface-variant mt-0.5">
+                蓝牙直连 XPAC 充电桩 · 无需登录与联网
+              </Text>
+            </View>
+            <Text className="text-[16px] font-icon text-on-surface-variant">{Icon.chevron_right}</Text>
           </Keycap>
           <Text className="text-[10px] font-label text-on-surface-variant text-center">
             凭据仅存于本机 · 不经第三方服务器
