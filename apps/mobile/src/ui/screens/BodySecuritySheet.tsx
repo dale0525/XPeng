@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
 import { Pressable, ScrollView, Text, View, type ScrollViewInstance } from 'react-native';
 import type { Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
-import { bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
+import { bleFindCarViaBle, bleTrunkSupported } from '@xpeng/protocol/src/vehicle-capability';
 import { resolveCloudCapabilities, type CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { FeedbackBar, Keycap, SheetShell, SpinnerIcon } from '../components';
 import { TrunkConfirmSheet } from './TrunkConfirmSheet';
@@ -44,6 +44,8 @@ export function BodySecuritySheet({
   onRemoteStartPress,
   remoteFeedback = null,
   onDismissRemoteFeedback,
+  cloudOffline = false,
+  onOfflineBlocked,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -68,6 +70,10 @@ export function BodySecuritySheet({
   remoteFeedback?: { kind: 'success' | 'failed' | 'unconfirmed' | 'idle'; text: string } | null;
   /** 手动关掉远程启动反馈条（仅当 footer 正在显示远程启动反馈时生效）。 */
   onDismissRemoteFeedback?: () => void;
+  /** 离线降级态：当前无法连接小鹏云（仅已就绪本地蓝牙能力与私桩可用）。 */
+  cloudOffline?: boolean;
+  /** 纯云端能力离线点击时的提示出口（App 负责展示 notice）。 */
+  onOfflineBlocked?: (feature: string) => void;
 }): React.JSX.Element {
   const runner = useCommandRunner(vehicle);
   const bleConnected = useBleConnected();
@@ -75,6 +81,7 @@ export function BodySecuritySheet({
   const scrollRef = useRef<ScrollViewInstance>(null);
   const [securityY, setSecurityY] = useState(0);
   const [trunkConfirmVisible, setTrunkConfirmVisible] = useState(false);
+  const [offlineFeedback, setOfflineFeedback] = useState<string | null>(null);
 
   const d = status?.instant?.door;
   const w = status?.instant?.window;
@@ -107,8 +114,17 @@ export function BodySecuritySheet({
   const trunkSupported = trunkBleCapable || caps.mqttTrunk;
   // 不再直读模块全局，改由 App 传入（避免拨开关瞬间 React 先重渲染读到旧值）。
   const trunkBleEnabled = bleKeyEnabled !== false;
+  const offline = cloudOffline === true;
+  const offlineBlocked = (feature: string): void => {
+    // Sheet 是 Modal，App 顶部 notice 被遮挡；同步写一份页内反馈条保证用户看得见。
+    setOfflineFeedback(`${feature}：当前无法连接小鹏云，仅近车蓝牙与私桩可用`);
+    onOfflineBlocked?.(feature);
+  };
+  // 本地蓝牙链路可用（已连上或数字钥匙材料/V2 上下文已就绪）；离线态仅放行真正可走本地的动作。
+  const bleLinkReady = bleConnected || bleContextReady;
+  const localBleAvailable = bleKeyEnabled !== false && bleLinkReady;
   // 理论车型不常驻建连，但材料就绪时尾门可单次按需建连。
-  const trunkLinkReady = bleConnected || bleContextReady;
+  const trunkLinkReady = bleLinkReady;
   // 仅无云端通道时才需要蓝牙门禁（云端兜底车型蓝牙关/未就绪仍可点击，由路由兜底云端）。
   const trunkBlocked =
     !trunkSupported || (!caps.mqttTrunk && trunkBleCapable && (!trunkBleEnabled || !trunkLinkReady));
@@ -132,7 +148,74 @@ export function BodySecuritySheet({
     return undefined;
   }, [visible, initialSection, securityY]);
 
+  useEffect(() => {
+    if (!offlineFeedback) return undefined;
+    const timer = setTimeout(() => setOfflineFeedback(null), 3200);
+    return () => clearTimeout(timer);
+  }, [offlineFeedback]);
+
   const stateOf = (id: string) => runner.stateOf(id);
+
+  const runDoorLock = (): void => {
+    if (offline && !localBleAvailable) {
+      offlineBlocked(locked ? '解锁' : '中控锁');
+      return;
+    }
+    void runner.runId(locked ? 'door.unlock' : 'door.lock');
+  };
+
+  const runTrunkConfirm = (): void => {
+    if (offline && !(trunkBleEnabled && trunkBleCapable && trunkLinkReady)) {
+      offlineBlocked('电动尾门');
+      return;
+    }
+    setTrunkConfirmVisible(true);
+  };
+
+  const runTempPark = (): void => {
+    if (offline) {
+      offlineBlocked('开启临停');
+      return;
+    }
+    void runner.run(TEMP_PARK_COMMAND);
+  };
+
+  const runWindowCommand = (commandId: 'window.down' | 'window.up', feature: string): void => {
+    if (offline && !localBleAvailable) {
+      offlineBlocked(feature);
+      return;
+    }
+    void runner.runId(commandId);
+  };
+
+  const runShadeCommand = (commandId: 'shade.open' | 'shade.close', feature: string): void => {
+    if (offline) {
+      offlineBlocked(feature);
+      return;
+    }
+    void runner.runId(commandId);
+  };
+
+  const runSecurityCommand = (
+    commandId: 'light.flash' | 'light.horn' | 'sentinel.on' | 'sentinel.off',
+    feature: string,
+  ): void => {
+    const localFlash =
+      commandId === 'light.flash' && bleFindCarViaBle(judgeCode) && localBleAvailable;
+    if (offline && !localFlash) {
+      offlineBlocked(feature);
+      return;
+    }
+    void runner.runId(commandId);
+  };
+
+  const handleRemoteStartPress = (): void => {
+    if (offline) {
+      offlineBlocked('远程启动');
+      return;
+    }
+    onRemoteStartPress?.();
+  };
 
   const localFeedback = runner.feedback
     ? { kind: runner.feedback.kind, text: `指令反馈：${runner.feedback.text}` }
@@ -141,13 +224,19 @@ export function BodySecuritySheet({
         text: `指令反馈：${locked ? '车辆已锁止' : unlocked ? '车辆已解锁' : '车辆锁状态未知'}`,
       };
   const remoteShown = Boolean(remoteFeedback && remoteFeedback.text.length > 0);
-  const feedback = remoteShown ? remoteFeedback! : localFeedback;
-  // footer 的失败提示也要能点掉：显示远程启动反馈时关远程那条，否则关车控 runner 的当前条。
-  const dismissFeedback = remoteShown
-    ? onDismissRemoteFeedback
-    : runner.feedback
-      ? () => runner.dismissFeedback(runner.feedback?.id)
-      : undefined;
+  const feedback = offlineFeedback
+    ? { kind: 'failed' as const, text: offlineFeedback }
+    : remoteShown
+      ? remoteFeedback!
+      : localFeedback;
+  // footer 的失败提示也要能点掉：优先关页内离线提示，其次远程启动反馈，最后车控 runner 当前条。
+  const dismissFeedback = offlineFeedback
+    ? () => setOfflineFeedback(null)
+    : remoteShown
+      ? onDismissRemoteFeedback
+      : runner.feedback
+        ? () => runner.dismissFeedback(runner.feedback?.id)
+        : undefined;
 
   return (
     <>
@@ -195,7 +284,7 @@ export function BodySecuritySheet({
               }
               risk={unlocked}
               pending={stateOf(locked ? 'door.unlock' : 'door.lock') === 'pending'}
-              onPress={() => void runner.runId(locked ? 'door.unlock' : 'door.lock')}
+              onPress={runDoorLock}
             />
             {trunkBlocked ? (
               <View className="basis-[48%] flex-grow min-h-[72px] bg-surface-dim border border-dashed border-tertiary-fixed rounded px-3 py-3 justify-between items-start">
@@ -224,7 +313,7 @@ export function BodySecuritySheet({
                 title="电动尾门"
                 note={tailgateOpen ? '已开启 · 点按关闭' : '已关闭 · 点按开启'}
                 pending={stateOf(tailgateOpen ? 'trunk.close' : 'trunk.open') === 'pending'}
-                onPress={() => setTrunkConfirmVisible(true)}
+                onPress={runTrunkConfirm}
               />
             )}
             <DoorKeycap
@@ -232,13 +321,13 @@ export function BodySecuritySheet({
               title="开启临停"
               note="临时停靠"
               pending={stateOf(TEMP_PARK_COMMAND.id) === 'pending'}
-              onPress={() => void runner.run(TEMP_PARK_COMMAND)}
+              onPress={runTempPark}
             />
             <RemoteStartKeycap
               state={remoteStart}
-              available={remoteStartAvailable}
-              reason={remoteStartReason}
-              onPress={() => onRemoteStartPress?.()}
+              available={remoteStartAvailable && !offline}
+              reason={offline ? '当前无法连接小鹏云，远程启动暂不可用' : remoteStartReason}
+              onPress={handleRemoteStartPress}
             />
           </View>
         </View>
@@ -258,25 +347,25 @@ export function BodySecuritySheet({
               icon="air"
               label="车窗通风"
               pending={stateOf('window.down') === 'pending'}
-              onPress={() => void runner.runId('window.down')}
+              onPress={() => runWindowCommand('window.down', '车窗通风')}
             />
             <WindowKeycap
               icon="window"
               label="关闭车窗"
               pending={stateOf('window.up') === 'pending'}
-              onPress={() => void runner.runId('window.up')}
+              onPress={() => runWindowCommand('window.up', '关闭车窗')}
             />
             <WindowKeycap
               icon="wb_sunny"
               label="打开遮阳帘"
               pending={stateOf('shade.open') === 'pending'}
-              onPress={() => void runner.runId('shade.open')}
+              onPress={() => runShadeCommand('shade.open', '打开遮阳帘')}
             />
             <WindowKeycap
               icon="blinds_closed"
               label="关闭遮阳帘"
               pending={stateOf('shade.close') === 'pending'}
-              onPress={() => void runner.runId('shade.close')}
+              onPress={() => runShadeCommand('shade.close', '关闭遮阳帘')}
             />
           </View>
         </View>
@@ -304,19 +393,24 @@ export function BodySecuritySheet({
               icon="highlight"
               label="闪灯"
               pending={stateOf('light.flash') === 'pending'}
-              onPress={() => void runner.runId('light.flash')}
+              onPress={() => runSecurityCommand('light.flash', '闪灯')}
             />
             <SecurityKeycap
               icon="volume_up"
               label="鸣笛"
               pending={stateOf('light.horn') === 'pending'}
-              onPress={() => void runner.runId('light.horn')}
+              onPress={() => runSecurityCommand('light.horn', '鸣笛')}
             />
             <SecurityKeycap
               icon="shield"
               label={sentinelOn ? '关闭哨兵模式' : '开启哨兵模式'}
               pending={stateOf(sentinelOn ? 'sentinel.off' : 'sentinel.on') === 'pending'}
-              onPress={() => void runner.runId(sentinelOn ? 'sentinel.off' : 'sentinel.on')}
+              onPress={() =>
+                runSecurityCommand(
+                  sentinelOn ? 'sentinel.off' : 'sentinel.on',
+                  sentinelOn ? '关闭哨兵模式' : '开启哨兵模式',
+                )
+              }
             />
           </View>
         </View>

@@ -371,6 +371,7 @@ export function StatusScreen({
   vehicle,
   capabilityTypeCodeOverride = null,
   caps: capsProp = null,
+  cloudOffline = false,
 }: {
   status: VehicleStatus | null;
   bottomInset: number;
@@ -380,6 +381,8 @@ export function StatusScreen({
   capabilityTypeCodeOverride?: string | null;
   /** 仅调试接缝：App 按覆盖车型 + function 预设算好的能力表透传；未传时组件自行解析。 */
   caps?: CloudCapabilities | null;
+  /** 离线降级态：当前无法连接小鹏云，读数为缓存/非实时。 */
+  cloudOffline?: boolean;
 }) {
   const palette = usePalette();
   // 能力表优先用 App 透传的（Debug function 预设）；未传时按覆盖车型代号自行解析。
@@ -480,6 +483,19 @@ export function StatusScreen({
 
   return (
     <ScreenScroll bottomInset={bottomInset}>
+      {cloudOffline ? (
+        <View
+          testID="status-offline-banner"
+          className="mb-4 rounded-box border border-outline-variant bg-surface-container-highest px-4 py-3"
+          accessibilityRole="text">
+          <Text className="text-[13px] font-body font-bold text-on-surface">
+            当前离线：无法连接小鹏云
+          </Text>
+          <Text className="mt-1 text-[12px] font-body text-on-surface-variant leading-relaxed">
+            车辆状态可能不是实时数据，仅近车蓝牙与私桩可用。
+          </Text>
+        </View>
+      ) : null}
       <View className="mb-5">
         <SectionLabel
           right={<Text className="text-[11px] font-label text-on-surface-variant">只读遥测</Text>}>

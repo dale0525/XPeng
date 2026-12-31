@@ -73,6 +73,8 @@ export function parseRemoteCapabilitiesResponse(payload: unknown): string[] | nu
 
 /** 按 vin 的能力键缓存；只缓存成功结果，失败不缓存（导出时可重试）。 */
 const cache = new Map<string, string[]>();
+/** 缓存代次：清缓存时递增，在途旧请求完成时据此丢弃写回。 */
+let cacheGen = 0;
 
 /** 读某 vin 的缓存能力键；未缓存返回 `null`（成功但为空数组时返回 `[]`）。 */
 export function getCachedRemoteCapabilities(vin: string): string[] | null {
@@ -80,8 +82,9 @@ export function getCachedRemoteCapabilities(vin: string): string[] | null {
   return hit ? [...hit] : null;
 }
 
-/** 清空全部能力键缓存（切号 / 测试复位用）。 */
+/** 清空全部能力键缓存（切号 / 测试复位用）；同时递增代次，作废失效前发出的在途探测。 */
 export function clearRemoteCapabilitiesCache(): void {
+  cacheGen += 1;
   cache.clear();
 }
 
@@ -116,6 +119,7 @@ export async function probeRemoteCapabilities(
   vin: string,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<RemoteCapabilitiesResult> {
+  const gen = cacheGen;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => {
@@ -130,7 +134,8 @@ export async function probeRemoteCapabilities(
         shape: fieldShapes(payload as Record<string, unknown> | null | undefined),
       };
     }
-    cache.set(vin, keys);
+    // 探测期间可能已登出/切号清缓存：旧代次结果不得写回新代次缓存。
+    if (gen === cacheGen) cache.set(vin, keys);
     return { vin, result: 'ok', keys };
   } catch (error) {
     const rawCode = (error as { code?: unknown } | null | undefined)?.code;

@@ -13,6 +13,7 @@ import { SHIFT_STATE_PARK } from '@xpeng/protocol/src/proximity';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import { carLink, type LinkState } from './src/core/car';
 import {
+  clearWidgetSnapshot,
   invalidateVehicleCache,
   publishConnectionState,
   publishVehicleSwitch,
@@ -61,6 +62,12 @@ import {
   DEBUG_DIRTY_SAMPLE_LINES,
 } from './src/core/debug-seams';
 import { expRangingKey, expV3Key, parseExpEnabled } from './src/core/storage-keys';
+import {
+  clearVehicleCache,
+  readVehicleCache,
+  writeVehicleCache,
+  type VehicleCacheStorage,
+} from './src/core/vehicle-cache';
 import { resetV3Materials, runV3ReadOnlyCollection } from './src/core/ble-v3-runtime';
 import {
   loadProximityPrefs,
@@ -110,6 +117,7 @@ import { CustomCommandSheet } from './src/ui/screens/CustomCommandSheet';
 import { LoginScreen } from './src/ui/screens/Login';
 import { SettingsScreen } from './src/ui/screens/Settings';
 import { StatusScreen } from './src/ui/screens/Status';
+import { VehicleLoadFailureView } from './src/ui/screens/VehicleLoadFailureView';
 import { RemoteViewSheet } from './src/ui/screens/RemoteViewSheet';
 import { StraightSummonSheet } from './src/ui/screens/StraightSummonSheet';
 import { ChargerProvider, ConnectChargerSheet, useOpenCharger } from './src/ui/screens/ConnectChargerSheet';
@@ -159,6 +167,163 @@ const REMOTE_START_FACTS = [
   { icon: 'lock_clock', label: '2 分钟有效窗口' },
   { icon: 'directions_car', label: '上车踩刹车挂挡' },
 ] as const;
+
+/**
+ * 冷启动拉取车辆列表（以及随行 userinfoMask）的短超时（ms）。
+ *
+ * 只通过局部 Promise.race 约束冷启动这一段，**不缩短** transport.ts 的全局 25s
+ * 业务请求超时；断网/5xx 时用户最多等 5s 就落到离线缓存或失败空态页。
+ */
+const VEHICLE_LOAD_TIMEOUT_MS = 5000;
+
+/** 车辆档案缓存存储适配器：箭头函数包一层，避免原生桥方法丢失上下文。 */
+const VEHICLE_CACHE_STORAGE: VehicleCacheStorage = {
+  get: (key) => native.storageGet(key),
+  set: (key, value) => native.storageSet(key, value),
+  remove: (key) => native.storageRemove(key),
+};
+
+/** 给任意 Promise 套一个局部超时；计时器在落定后清理。 */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）`);
+      error.name = 'TimeoutError';
+      reject(error);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/** 日志只记录安全错误类别/错误码，绝不打印可能含服务端 desc 的 err.message。 */
+const SAFE_ERROR_TAG_PATTERN = /^[A-Za-z0-9_.-]{1,32}$/;
+const SENSITIVE_ERROR_TAG_PATTERN =
+  /token|secret|password|passwd|credential|cookie|auth|key|mobile|phone|uid|vin/i;
+
+function safeErrorToken(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  if (!SAFE_ERROR_TAG_PATTERN.test(value)) return null;
+  if (SENSITIVE_ERROR_TAG_PATTERN.test(value)) return null;
+  return value;
+}
+
+function errorLogTag(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'number' && Number.isFinite(code)) return `code=${code}`;
+    if (typeof code === 'string') {
+      const safeCode = safeErrorToken(code);
+      if (safeCode) return `code=${safeCode}`;
+    }
+    const name = (error as { name?: unknown }).name;
+    if (name === 'TimeoutError') return 'timeout';
+    if (name === 'TypeError') return 'network';
+    const safeName = safeErrorToken(name);
+    if (safeName && safeName !== 'Error') return safeName;
+  }
+  return 'error';
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * 严格校验账号资料：必须是非 null 普通对象；若含 uid 则必须与当前登录 uid 一致。
+ * 仅看 truthy 会把数组/字符串或迟到换号前的资料当成当前账号资料提交。
+ */
+function isProfileForUid(value: unknown, uid: number | string): value is UserProfile {
+  if (!isPlainObject(value)) return false;
+  const rawUid = value.uid;
+  if (rawUid === undefined || rawUid === null) return true;
+  const expected = String(uid).trim();
+  if (typeof rawUid === 'number') {
+    return Number.isFinite(rawUid) && String(rawUid) === expected;
+  }
+  if (typeof rawUid === 'string') return rawUid.trim() === expected;
+  return false;
+}
+
+/** 同一 uid 的车辆档案缓存写/清串行队列：防止旧写入晚于登出清理或新写入落地。 */
+const vehicleCacheQueue = new Map<string, Promise<void>>();
+
+function enqueueVehicleCacheOp<T>(uid: number | string, task: () => Promise<T>): Promise<T> {
+  const key = String(uid).trim();
+  const previous = vehicleCacheQueue.get(key) ?? Promise.resolve();
+  const result = previous.catch(() => {}).then(task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  vehicleCacheQueue.set(key, tail);
+  void tail.then(() => {
+    if (vehicleCacheQueue.get(key) === tail) vehicleCacheQueue.delete(key);
+  });
+  return result;
+}
+
+function settlePromise<T>(
+  promise: Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; reason: unknown }> {
+  return promise.then(
+    (value) => ({ ok: true as const, value }),
+    (reason: unknown) => ({ ok: false as const, reason }),
+  );
+}
+
+interface VehicleCloudFetchResult {
+  vehiclesOk: boolean;
+  vehicles: Vehicle[];
+  vehiclesError: string | null;
+  profileOk: boolean;
+  profile: UserProfile | null;
+  userError: string | null;
+}
+
+/**
+ * 冷启动与离线恢复共用的云端档案拉取：并行请求 myVehicles 与 userinfoMask，
+ * 共享同一个 5s 截止时间（各自取剩余预算 Math.max(0, deadline - Date.now())），
+ * 不触碰 transport 的全局 25s 业务请求超时。
+ */
+async function fetchVehicleCloud(
+  uid: number | string,
+  onUnderlying?: (underlying: Promise<unknown>) => void,
+): Promise<VehicleCloudFetchResult> {
+  const deadline = Date.now() + VEHICLE_LOAD_TIMEOUT_MS;
+  const remainingBudget = (): number => Math.max(0, deadline - Date.now());
+  const vehiclesCall = sessionStore.call<{ vehicles: Vehicle[] }>('/biz/v5/vehicle/v2/myVehicles', {});
+  const profileCall = sessionStore.call<UserProfile>('/resource/app/v3/userinfoMask', {});
+  // 局部 5s 超时只释放前台等待：底层调用仍可能排在 serial-call-queue 的慢请求之后。
+  // 把真实底层 Promise 交给调用方跟踪，结算后才允许消费待恢复意图。
+  const underlying = Promise.allSettled([vehiclesCall, profileCall]);
+  onUnderlying?.(underlying);
+  const [vehiclesRes, profileRes] = await Promise.all([
+    settlePromise(withTimeout(vehiclesCall, remainingBudget())),
+    settlePromise(withTimeout(profileCall, remainingBudget())),
+  ]);
+  const vehiclesOk = vehiclesRes.ok;
+  const rawVehicles = vehiclesRes.ok ? vehiclesRes.value : null;
+  const rawProfile = profileRes.ok ? profileRes.value : null;
+  const profileOk = profileRes.ok && isProfileForUid(rawProfile, uid);
+  const profile = profileOk ? rawProfile : null;
+  return {
+    vehiclesOk,
+    vehicles: vehiclesOk && Array.isArray(rawVehicles?.vehicles) ? rawVehicles.vehicles : [],
+    vehiclesError: vehiclesRes.ok ? null : errorLogTag(vehiclesRes.reason),
+    profileOk,
+    profile,
+    userError: profileRes.ok
+      ? profileOk
+        ? null
+        : 'invalid-profile'
+      : errorLogTag(profileRes.reason),
+  };
+}
 
 /** 车型体检报告的四态提示文案（Spec §4.13）；空态文案必须与 Spec 原文一致。 */
 const HEALTH_HINT_TEXT: Record<HealthHintState, string> = {
@@ -477,6 +642,18 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [vehiclePickerVisible, setVehiclePickerVisible] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  /** 离线降级态：当前无法连接小鹏云（冷启动命中本地缓存或刷新失败时置位）。 */
+  const [cloudOffline, setCloudOffline] = useState(false);
+  const cloudOfflineRef = useRef(false);
+  const setCloudOfflineFlag = useCallback((value: boolean) => {
+    cloudOfflineRef.current = value;
+    setCloudOffline(value);
+  }, []);
+  /** 无缓存且断网/云端不可达时的失败空态原因；null 表示不处于失败态。 */
+  const [vehicleLoadFailure, setVehicleLoadFailure] = useState<'offline' | 'cloud' | null>(null);
+  /** 「重试联网」在途态（防连点）。 */
+  const [retryingCloud, setRetryingCloud] = useState(false);
+  const retryingCloudRef = useRef(false);
   const [status, setStatus] = useState<VehicleStatus | null>(null);
   const [link, setLink] = useState<LinkState>('idle');
   const [latency, setLatency] = useState<number | null>(null);
@@ -970,8 +1147,62 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   }, [remoteFeedback]);
 
   const vehicleRef = useRef<Vehicle | null>(null);
+  const profileRef = useRef<UserProfile | null>(null);
   const vehicleOwnerUid = useRef<number | null>(null);
-  const vehicleLoadUid = useRef<number | null>(null);
+  /** 在途车辆加载锁：按会话代次隔离，旧代次锁不得阻断新会话或复用旧请求。 */
+  const vehicleLoadInFlightRef = useRef<{ gen: number; uid: number } | null>(null);
+  /** 在途静默恢复请求锁：按会话代次隔离并合并，不重复排队在 session.ts 串行队列后。 */
+  const refreshInFlightRef = useRef<{ gen: number; uid: number; manual: boolean; token: number } | null>(null);
+  /** 待补偿恢复意图：网络恢复/手动重试撞上初载锁或恢复锁时暂存，锁释放后若仍离线则消费一次。 */
+  const pendingRecoveryRef = useRef<{ gen: number; uid: number; manual: boolean } | null>(null);
+  /** 最近一次 fetchVehicleCloud 的真实底层 Promise（含串行队列等待）；前台 5s 超时不代表它已结算。 */
+  const lastUnderlyingCloudPromiseRef = useRef<{ gen: number; uid: number; promise: Promise<unknown> } | null>(null);
+  /** 恢复请求单调令牌：只有当前在途请求的 finally 才允许复位 retrying 状态。 */
+  const refreshTokenRef = useRef(0);
+  /** 消费 pendingRecoveryRef 的入口（在 refreshVehicleFromCloud 定义后绑定，避免声明顺序环）。 */
+  const consumePendingRecoveryRef = useRef<(gen: number, uid: number) => void>(() => {});
+  /** 当前 active 会话的 uid：登出/relogin 清理要在会话被清掉前固定目标账号。 */
+  const activeUidRef = useRef<number | null>(null);
+  /**
+   * 会话代次：登出 / relogin / 换号时立即递增，作废在途 loadVehicleAndConnect /
+   * refreshVehicleFromCloud / switchToVehicle 与旧锁（即使同一 uid 快速重登也不复用旧请求）。
+   */
+  const sessionGenRef = useRef(0);
+  /** onSessionInvalidated 已处理本次失效的账号：供状态 effect 兜底去重，避免重复递增代次/误用新账号 uid。 */
+  const invalidationHandledRef = useRef<{ uid: string | null } | null>(null);
+  /**
+   * 切车代次（epoch）。
+   *
+   * 切车流程横跨多个 await（写存储、重连 MQTT、断蓝牙、装配置、备物料）。用户快速连续
+   * 切 A→B→A 时，早期流程的后半段会追上来，把界面刷成中间态。每段 await 后都比一次
+   * epoch，不是最新一次就整个放弃——界面状态只能由最后一次选择决定。
+   */
+  const epochRef = useRef(0);
+  /** 立即可作废当前会话代次的所有在途车辆加载/刷新/切车与旧锁。 */
+  const bumpSessionGeneration = useCallback((): void => {
+    sessionGenRef.current += 1;
+    epochRef.current += 1;
+    vehicleLoadInFlightRef.current = null;
+    refreshInFlightRef.current = null;
+    pendingRecoveryRef.current = null;
+    lastUnderlyingCloudPromiseRef.current = null;
+  }, []);
+  /** 暂存待补偿恢复意图：合并已有 manual 意图，锁释放后由消费端执行一次。 */
+  const markPendingRecovery = useCallback((gen: number, uid: number, manual: boolean): void => {
+    const existing = pendingRecoveryRef.current;
+    const existingManual =
+      existing && existing.gen === gen && existing.uid === uid ? existing.manual : false;
+    pendingRecoveryRef.current = { gen, uid, manual: existingManual || manual };
+  }, []);
+  /** 跟踪底层云端请求 Promise：结算后清引用，并在仍为当前代次时消费暂存的恢复意图。 */
+  const trackUnderlyingCloud = useCallback((gen: number, uid: number, promise: Promise<unknown>): void => {
+    lastUnderlyingCloudPromiseRef.current = { gen, uid, promise };
+    void promise.finally(() => {
+      const tracked = lastUnderlyingCloudPromiseRef.current;
+      if (tracked && tracked.promise === promise) lastUnderlyingCloudPromiseRef.current = null;
+      if (gen === sessionGenRef.current) consumePendingRecoveryRef.current(gen, uid);
+    });
+  }, []);
   /** 账号下全部车辆的最新值（切车与诊断头需要在回调里读到，不能靠 state 闭包）。 */
   const vehiclesRef = useRef<Vehicle[]>([]);
   /** 每个 vin 已写过 vehiclefunctions 体检行的去重集合（每 vin 每代次（`snapshotEpoch`）一次）。 */
@@ -1015,13 +1246,42 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   /** 上一次写入桌面组件的四项快捷池序列化值：内容没变就不重复写/重画（P3-10）。 */
   const lastWidgetPoolRef = useRef<string | null>(null);
   /**
-   * 切车代次（epoch）。
-   *
-   * 切车流程横跨多个 await（写存储、重连 MQTT、断蓝牙、装配置、备物料）。用户快速连续
-   * 切 A→B→A 时，早期流程的后半段会追上来，把界面刷成中间态。每段 await 后都比一次
-   * epoch，不是最新一次就整个放弃——界面状态只能由最后一次选择决定。
+   * 清理账号相关缓存（登出 / relogin / 直接切号共用同一套）：
+   * 按 uid 的车辆档案缓存、组件侧车辆缓存与快照、快捷池去重标记、远程能力缓存。
    */
-  const epochRef = useRef(0);
+  const purgeAccountCaches = useCallback((targetUid: number | string | null): void => {
+    if (targetUid !== null) {
+      void enqueueVehicleCacheOp(targetUid, () => clearVehicleCache(VEHICLE_CACHE_STORAGE, targetUid));
+    }
+    invalidateVehicleCache();
+    clearRemoteCapabilitiesCache();
+    void clearWidgetSnapshot(() => {
+      lastWidgetPoolRef.current = null;
+    }).catch(() => {});
+  }, []);
+
+  // 会话源头失效（过期/拒收/显式登出）立即作废在途请求并清理当前账号缓存，
+  // 不等到下一帧 session 状态渲染，也不依赖车辆是否已装载。
+  useEffect(() => {
+    const unsub = sessionStore.onSessionInvalidated((invalidatedUid) => {
+      const currentActiveUid = activeUidRef.current;
+      // 优先使用事件参数 invalidatedUid：A 的迟到失效事件不能误删已登录 B 的档案。
+      const staleForActiveAccount =
+        invalidatedUid !== null &&
+        currentActiveUid !== null &&
+        String(currentActiveUid) !== String(invalidatedUid);
+      if (staleForActiveAccount) {
+        purgeAccountCaches(invalidatedUid);
+        return;
+      }
+      const targetUid =
+        invalidatedUid ?? currentActiveUid ?? vehicleOwnerUid.current ?? sessionStore.lastInvalidatedUid;
+      bumpSessionGeneration();
+      if (targetUid !== null) purgeAccountCaches(targetUid);
+      invalidationHandledRef.current = { uid: targetUid === null ? null : String(targetUid) };
+    });
+    return unsub;
+  }, [bumpSessionGeneration, purgeAccountCaches]);
   /** 直线召唤/远程查看是否正在使用：切车时只停真正开着的会话（避免白发退出帧）。 */
   const summonOpenRef = useRef(false);
   const remoteViewOpenRef = useRef(false);
@@ -1046,6 +1306,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
    * 已 catch），绝不阻断任何业务流程。
    */
   const probeAndLogRemoteCapabilities = useCallback(async (vin: string) => {
+    // 离线态早退：仅近车蓝牙/私桩可用，避免静默失败或占用请求队列。
+    if (cloudOfflineRef.current) return { vin, result: 'error' as const };
     const result = await probeRemoteCapabilities((path, body) => sessionStore.call(path, body), vin);
     if (shouldLogRemoteCapabilities(remoteCapLoggedVins.current, vin, result.result)) {
       remoteCapLoggedVins.current.set(vin, result.result);
@@ -1092,7 +1354,9 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     uid: number,
     source: SwitchSource,
     list?: Vehicle[],
+    opts?: { offline?: boolean },
   ): Promise<void> => {
+    const offlineSwitch = opts?.offline === true || cloudOfflineRef.current;
     const previousVin = vehicleRef.current?.vin ?? null;
     if (source !== 'init' && previousVin === next.vin) {
       setVehiclePickerVisible(false);
@@ -1124,8 +1388,18 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       setLatency(42);
       return;
     }
+    const sessionGen = sessionGenRef.current;
     const epoch = epochRef.current + 1;
     epochRef.current = epoch;
+    const stillCurrent = (): boolean => {
+      const current = sessionStore.current;
+      return (
+        sessionGen === sessionGenRef.current &&
+        epoch === epochRef.current &&
+        current.kind === 'active' &&
+        current.session.uid === uid
+      );
+    };
     diagLog(switchVehicleLogLine(redactor, previousVin, next.vin, source));
 
     // 旧车的单车会话（直线召唤 / 远程查看）必须立即停：它们拿的是旧车的 vin 与 MAC，
@@ -1161,7 +1435,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     // unsupported 车型异步补一次云端钥匙元数据概况（只读白名单、节流、静默不阻断）。
     setActiveVehicle(next.vin);
     if (previousVin && previousVin !== next.vin) resetV3Materials('vehicle_change');
-    if (bleTier(next.vehicleTypeCode) === 'unsupported') {
+    if (stillCurrent() && !offlineSwitch && bleTier(next.vehicleTypeCode) === 'unsupported') {
       void probeUnsupportedKeyMeta(next.vin, next.vehicleTypeCode, (p, b) => sessionStore.call(p, b)).catch(
         () => {},
       );
@@ -1182,34 +1456,40 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     setVehiclePickerVisible(false);
 
     await persistSelectedVin(uid, next.vin);
-    if (epoch !== epochRef.current) return;
+    if (!stillCurrent()) return;
 
     // 组件快照必须先作废旧车（清缓存 + 归零读数），再让 `carLink.switchVehicle` 把新车
     // 真实状态拉回来。顺序反过来的话，切车后到达的新车读数会被随后的「清空快照」抹掉，
     // 桌面组件就停在「—」直到下一次状态推送（可能是几分钟后）。
     invalidateVehicleCache();
     await publishVehicleSwitch(next).catch(() => {});
-    if (epoch !== epochRef.current) return;
+    if (!stillCurrent()) return;
 
-    try {
-      await carLink.switchVehicle(next.vin, uid);
-    } catch (e) {
-      console.warn('[shell] 切换车辆失败:', e instanceof Error ? e.message : String(e));
+    if (!offlineSwitch) {
+      try {
+        await carLink.switchVehicle(next.vin, uid);
+      } catch (e) {
+        console.warn('[shell] 切换车辆失败:', errorLogTag(e));
+      }
+      if (!stillCurrent()) return;
+    } else {
+      // 离线切车跳过云端建连：主动断开旧车链路并清空 lastStatus，避免继续保留/推送旧车状态。
+      await carLink.disconnect().catch(() => {});
+      if (!stillCurrent()) return;
     }
-    if (epoch !== epochRef.current) return;
 
     try {
       await bleLink.switchVehicle(next);
     } catch (e) {
-      console.warn('[shell] 切换蓝牙状态失败:', e instanceof Error ? e.message : String(e));
+      console.warn('[shell] 切换蓝牙状态失败:', errorLogTag(e));
     }
-    if (epoch !== epochRef.current) return;
+    if (!stillCurrent()) return;
     // 切车即刷新「本车蓝牙数字钥匙」总开关的生效值（与路由同一个 effectiveBleEnabled 门）。
     setBleKeyEnabledState(effectiveBleEnabled(next));
 
     // per-vin 配置：首次读取会把旧全局键的值迁到本车桶并删除旧键（老用户零感知）。
     const prefs = await loadProximityPrefs(next.vin);
-    if (epoch !== epochRef.current) return;
+    if (!stillCurrent()) return;
     bleLink.applyCalibration(prefs.calibration);
     bleLink.setSuppression(prefs.suppression);
     setThresholds(bleLink.currentThresholds());
@@ -1219,7 +1499,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     const allowProximity = proximityAutoUnlockSupported(next.vehicleTypeCode) && effectiveBleEnabled(next);
     setProximityEnabled(allowProximity && prefs.autoUnlock);
     const proximityResult = await bleLink.setProximityEnabled(allowProximity && prefs.autoUnlock).catch(() => undefined);
-    if (epoch !== epochRef.current) return;
+    if (!stillCurrent()) return;
     if (proximityResult && proximityResult.permissionDenied) {
       setProximityEnabled(false);
       void saveProximityPref(next.vin, 'autoUnlock', false);
@@ -1227,52 +1507,366 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     }
 
     // 不支持 BLE V2 的车在这里就是空操作，`switchVehicle` 已把蓝牙停干净，只走云控。
-    try {
-      await bleLink.autoPrepareV2(next);
-    } catch (error) {
-      console.warn('[shell] BLE V2 准备失败:', error instanceof Error ? error.message : String(error));
+    // 离线态跳过云端物料准备（prepareV2 会走 HTTP），避免冷启动被 25s 全局超时拖住。
+    if (!offlineSwitch) {
+      try {
+        await bleLink.autoPrepareV2(next);
+      } catch (error) {
+        console.warn('[shell] BLE V2 准备失败:', errorLogTag(error));
+      }
     }
 
     // 旁路只读采集官方远程能力键（不碰 MQTT/不作门禁），成功/失败都只写一行体检日志。
-    if (epoch === epochRef.current) void probeAndLogRemoteCapabilities(next.vin);
+    if (stillCurrent() && !offlineSwitch && !cloudOfflineRef.current) {
+      void probeAndLogRemoteCapabilities(next.vin);
+    }
   }, [persistSelectedVin, probeAndLogRemoteCapabilities]);
 
-  const loadVehicleAndConnect = useCallback(async (uid: number): Promise<void> => {
+  const loadVehicleAndConnect = useCallback(async (
+    uid: number,
+    trigger: 'initial' | 'recovery' = 'initial',
+  ): Promise<void> => {
     if (demo?.isDemoActive()) return;
     if (vehicleRef.current && vehicleOwnerUid.current === uid) return;
-    // 同一账号已有拉取在途：网络/前台/token 多个触发源同时到达时不重复请求。
-    if (vehicleLoadUid.current === uid) return;
     const before = sessionStore.current;
     if (before.kind !== 'active' || before.session.uid !== uid) return;
-    vehicleLoadUid.current = uid;
-    try {
-      const data = await sessionStore.call<{ vehicles: Vehicle[] }>(
-        '/biz/v5/vehicle/v2/myVehicles',
-        {},
-      );
-      const list = data?.vehicles ?? [];
-      // 请求期间可能已登出或切号：旧请求不得覆盖新账号的状态。
+    const sessionGen = sessionGenRef.current;
+    const epoch = epochRef.current;
+    // 同会话代次已有拉取在途：跳过重复请求；旧代次锁不得阻塞同一 uid 快速重登。
+    const lock = vehicleLoadInFlightRef.current;
+    if (lock && lock.gen === sessionGen && lock.uid === uid) {
+      // 重复 initial 触发不是恢复事件；只有真实恢复触发撞上在途初载时才暂存补偿意图。
+      if (trigger === 'recovery') markPendingRecovery(sessionGen, uid, false);
+      return;
+    }
+    const trackedUnderlying = lastUnderlyingCloudPromiseRef.current;
+    if (trackedUnderlying && trackedUnderlying.gen === sessionGen && trackedUnderlying.uid === uid) {
+      // 前台 5s 超时后锁已释放，但底层慢请求仍占着串行队列：别发起注定超时的重试。
+      if (trigger === 'recovery') markPendingRecovery(sessionGen, uid, false);
+      return;
+    }
+    vehicleLoadInFlightRef.current = { gen: sessionGen, uid };
+    const stillActive = (): boolean => {
       const current = sessionStore.current;
-      if (current.kind !== 'active' || current.session.uid !== uid) return;
-      if (list.length === 0) return;
+      return (
+        sessionGen === sessionGenRef.current &&
+        epoch === epochRef.current &&
+        current.kind === 'active' &&
+        current.session.uid === uid
+      );
+    };
+    /** 命中本地车辆档案缓存：恢复 profile、置离线标记并直进车控主页（跳过云端建连）。 */
+    const fallbackToCache = async (): Promise<boolean> => {
+      const cached = await readVehicleCache(VEHICLE_CACHE_STORAGE, uid);
+      if (!stillActive()) return true;
+      if (!cached || cached.vehicles.length === 0) return false;
+      const preferred = await readSelectedVin(uid);
+      if (!stillActive()) return true;
+      const selected = selectVehicle(cached.vehicles, preferred);
+      if (!selected) return false;
+      setCloudOfflineFlag(true);
+      setVehicleLoadFailure(null);
+      if (cached.profile) {
+        profileRef.current = cached.profile;
+        setProfile(cached.profile);
+      }
+      diagLog(vehicleListLogLine(redactor, cached.vehicles.map(vehicleDiagnosticInput)));
+      await migrateLegacyProximityPrefs(selected.vin);
+      if (!stillActive()) return true;
+      await switchToVehicle(selected, uid, 'init', cached.vehicles, { offline: true });
+      return true;
+    };
+    let failureReason: 'offline' | 'cloud' = 'cloud';
+    const failWithoutCache = (reason: 'offline' | 'cloud'): void => {
+      if (!stillActive()) return;
+      setCloudOfflineFlag(true);
+      setVehicleLoadFailure(reason);
+    };
+    try {
+      setVehicleLoadFailure(null);
+      // 先做一次原生网络可用性探测：完全离线时不发起注定 25s 的请求，直接读缓存。
+      let online = true;
+      try {
+        online = await aiConfigStore.isNetworkAvailable();
+      } catch {
+        online = true;
+      }
+      if (!stillActive()) return;
+      if (!online) {
+        failureReason = 'offline';
+        const restored = await fallbackToCache();
+        if (!stillActive()) return;
+        if (!restored) failWithoutCache('offline');
+        return;
+      }
+      // 并行拉取 myVehicles 与 userinfoMask，共享同一个 5s 截止时间。
+      const fetched = await fetchVehicleCloud(uid, (underlying) =>
+        trackUnderlyingCloud(sessionGen, uid, underlying),
+      );
+      if (fetched.vehiclesError) console.warn('[shell] 读取车辆失败:', fetched.vehiclesError);
+      if (fetched.userError) console.warn('[shell] 读取账号资料失败:', fetched.userError);
+      if (!stillActive()) return;
+      const list = fetched.vehicles;
+      if (!fetched.vehiclesOk || list.length === 0) {
+        const restored = await fallbackToCache();
+        if (!stillActive()) return;
+        if (!restored) failWithoutCache('cloud');
+        return;
+      }
+      // 在线成功（非空车辆）：userinfoMask 失败/超时时保留内存或同 uid 既有缓存 profile，
+      // 绝不用 null 覆盖已有同账号资料（保住离线/在线 isOwner）。
+      let nextProfile: UserProfile | null =
+        fetched.profileOk && isProfileForUid(fetched.profile, uid)
+          ? fetched.profile
+          : isProfileForUid(profileRef.current, uid)
+            ? profileRef.current
+            : null;
+      if (!fetched.profileOk && !nextProfile) {
+        const existing = await readVehicleCache(VEHICLE_CACHE_STORAGE, uid);
+        if (!stillActive()) return;
+        nextProfile = existing?.profile ?? null;
+      }
+      if (!stillActive()) return;
+      // 队内执行时核验会话代次：已失效则跳过写入，但绝不在旧写入完成后追加整桶清除。
+      const cacheWritten = await enqueueVehicleCacheOp(uid, () =>
+        sessionGen === sessionGenRef.current
+          ? writeVehicleCache(VEHICLE_CACHE_STORAGE, uid, list, nextProfile)
+          : Promise.resolve(false),
+      );
+      if (!stillActive()) return;
+      // 写盘失败（非法车辆/profile、uid 不匹配或存储异常）绝不提交未校验对象或消条。
+      if (!cacheWritten) {
+        failWithoutCache('cloud');
+        return;
+      }
       // 选车与桌面组件同源：先看按账号持久化的 vin，未命中才回退列表第一辆。
       const preferred = await readSelectedVin(uid);
-      const after = sessionStore.current;
-      if (after.kind !== 'active' || after.session.uid !== uid) return;
+      if (!stillActive()) return;
       const selected = selectVehicle(list, preferred);
-      if (!selected) return;
+      if (!selected) {
+        failWithoutCache('cloud');
+        return;
+      }
       diagLog(vehicleListLogLine(redactor, list.map(vehicleDiagnosticInput)));
       // 首次选车时先把旧全局键一次性迁进本车桶（写成功才删旧键），再把选择交给切车流程。
       // 迁移必须抢在 `carLink.switchVehicle` 之前：网络 IO 一开跑，用户就可能先切到
       // B 车，旧键届时会被 B 车继承。
       await migrateLegacyProximityPrefs(selected.vin);
+      if (!stillActive()) return;
+      // 数据/profile 已严格校验、偏好读取与写盘成功后才统一提交 React 状态并消条。
+      profileRef.current = nextProfile;
+      if (nextProfile) setProfile(nextProfile);
+      setCloudOfflineFlag(false);
+      setVehicleLoadFailure(null);
       await switchToVehicle(selected, uid, 'init', list);
-    } catch (e) {
-      console.warn('[shell] 读取车辆失败:', e instanceof Error ? e.message : String(e));
+    } catch (error) {
+      // 任一未预期异常都要安全退出 loading，绝不永久卡在「正在读取车辆信息…」。
+      console.warn('[shell] 车辆加载异常:', errorLogTag(error));
+      if (stillActive() && !(vehicleRef.current && vehicleOwnerUid.current === uid)) {
+        failWithoutCache(failureReason);
+      }
     } finally {
-      if (vehicleLoadUid.current === uid) vehicleLoadUid.current = null;
+      const currentLock = vehicleLoadInFlightRef.current;
+      if (currentLock && currentLock.gen === sessionGen && currentLock.uid === uid) {
+        vehicleLoadInFlightRef.current = null;
+      }
+      consumePendingRecoveryRef.current(sessionGen, uid);
     }
-  }, [switchToVehicle]);
+  }, [markPendingRecovery, setCloudOfflineFlag, switchToVehicle, trackUnderlyingCloud]);
+
+  /**
+   * 离线态恢复联网/手动「重试联网」时的后台静默重拉。
+   *
+   * 两项云端请求都成功且 vehicles 非空时才原子更新缓存与内存状态、重连云端并消隐离线提示条；
+   * 任一失败或空列表绝不覆盖已有有效缓存/资料，继续保留离线态。manual=true 时给轻量提示。
+   */
+  const refreshVehicleFromCloud = useCallback(async (manual = false): Promise<boolean> => {
+    if (demo?.isDemoActive()) return false;
+    const current = sessionStore.current;
+    if (current.kind !== 'active') return false;
+    const uid = current.session.uid;
+    if (vehicleOwnerUid.current != null && vehicleOwnerUid.current !== uid) return false;
+    const sessionGen = sessionGenRef.current;
+    const epoch = epochRef.current;
+    // 初载在途：不丢恢复/重试事件，暂存待初载结束后补偿；手动点击立即给在途反馈。
+    const loadLock = vehicleLoadInFlightRef.current;
+    if (loadLock && loadLock.gen === sessionGen && loadLock.uid === uid) {
+      markPendingRecovery(sessionGen, uid, manual);
+      if (manual) {
+        retryingCloudRef.current = true;
+        setRetryingCloud(true);
+      }
+      return false;
+    }
+    // 合并同代次在途恢复请求：跳过重复请求，不排队堆在 session.ts 串行队列后；
+    // 但把恢复/手动意图暂存，当前请求结束且仍离线时补偿执行一次。
+    const lock = refreshInFlightRef.current;
+    if (lock && lock.gen === sessionGen && lock.uid === uid) {
+      if (manual) lock.manual = true;
+      markPendingRecovery(sessionGen, uid, manual);
+      if (manual) {
+        retryingCloudRef.current = true;
+        setRetryingCloud(true);
+      }
+      return false;
+    }
+    const trackedUnderlying = lastUnderlyingCloudPromiseRef.current;
+    if (trackedUnderlying && trackedUnderlying.gen === sessionGen && trackedUnderlying.uid === uid) {
+      // 前台 5s 超时只释放等待，底层慢请求仍在串行队列中：恢复意图留到其结算后再消费。
+      markPendingRecovery(sessionGen, uid, manual);
+      if (manual) {
+        retryingCloudRef.current = true;
+        setRetryingCloud(true);
+      }
+      return false;
+    }
+    const token = refreshTokenRef.current + 1;
+    refreshTokenRef.current = token;
+    refreshInFlightRef.current = { gen: sessionGen, uid, manual, token };
+    if (manual) {
+      retryingCloudRef.current = true;
+      setRetryingCloud(true);
+    }
+    const stillActive = (): boolean => {
+      const next = sessionStore.current;
+      return (
+        sessionGen === sessionGenRef.current &&
+        epoch === epochRef.current &&
+        next.kind === 'active' &&
+        next.session.uid === uid
+      );
+    };
+    try {
+      if (manual) {
+        const online = await aiConfigStore.isNetworkAvailable().catch(() => true);
+        if (!stillActive()) return false;
+        if (!online) {
+          setNotice('当前无网络连接，请检查网络后重试');
+          return false;
+        }
+      }
+      // 并行拉取 myVehicles 与 userinfoMask，共享同一个 5s 截止时间。
+      const fetched = await fetchVehicleCloud(uid, (underlying) =>
+        trackUnderlyingCloud(sessionGen, uid, underlying),
+      );
+      if (fetched.vehiclesError) console.warn('[shell] 刷新车辆失败:', fetched.vehiclesError);
+      if (fetched.userError) console.warn('[shell] 刷新账号资料失败:', fetched.userError);
+      if (!stillActive()) return false;
+      const list = fetched.vehicles;
+      if (!fetched.vehiclesOk) {
+        if (manual) setNotice('重试联网失败，请稍后再试');
+        return false;
+      }
+      if (list.length === 0) {
+        if (manual) setNotice('未能获取车辆信息，请稍后再试');
+        return false;
+      }
+      // 静默恢复/手动重试必须两项都成功才允许覆写缓存与内存并消隐离线提示条。
+      if (!fetched.profileOk || !fetched.profile) {
+        if (manual) setNotice('重试联网失败，请稍后再试');
+        return false;
+      }
+      const nextProfile: UserProfile = fetched.profile;
+      // 队内执行时核验会话代次：已失效则跳过写入，但绝不在旧写入完成后追加整桶清除。
+      const cacheWritten = await enqueueVehicleCacheOp(uid, () =>
+        sessionGen === sessionGenRef.current
+          ? writeVehicleCache(VEHICLE_CACHE_STORAGE, uid, list, nextProfile)
+          : Promise.resolve(false),
+      );
+      if (!stillActive()) return false;
+      if (!cacheWritten) {
+        if (manual) setNotice('重试联网失败，请稍后再试');
+        return false;
+      }
+      const previous = vehicleRef.current;
+      let selected: Vehicle | null = null;
+      if (previous) {
+        selected = list.find((item) => item.vin === previous.vin) ?? null;
+      }
+      if (!selected) {
+        const preferred = await readSelectedVin(uid);
+        if (!stillActive()) return false;
+        selected = selectVehicle(list, preferred);
+      }
+      if (!selected) {
+        if (manual) setNotice('重试联网失败，请稍后再试');
+        return false;
+      }
+      // 校验/偏好读取/写盘都成功后统一提交 React 状态并消条。
+      profileRef.current = nextProfile;
+      setProfile(nextProfile);
+      vehiclesRef.current = list;
+      setVehicles(list);
+      aiRuntimeContext.vehicles = list;
+      setCloudOfflineFlag(false);
+      setVehicleLoadFailure(null);
+      if (!previous || previous.vin !== selected.vin) {
+        // 无车（失败空态）或原选中车已不在云端列表：走完整切车流程建立云端/BLE。
+        await switchToVehicle(selected, uid, 'init', list);
+        return true;
+      }
+      // 尽量保持用户当前选中车辆不被打断：只刷新车辆对象与资料，并重连云端/MQTT。
+      vehicleRef.current = selected;
+      setVehicle(selected);
+      aiRuntimeContext.vehicle = selected;
+      void carLink.switchVehicle(selected.vin, uid).catch((error) => {
+        console.warn('[shell] 恢复云端连接失败:', errorLogTag(error));
+      });
+      void bleLink.autoPrepareV2(selected).catch(() => {});
+      return true;
+    } catch (error) {
+      console.warn('[shell] 刷新车辆异常:', errorLogTag(error));
+      if (manual && stillActive()) setNotice('重试联网失败，请稍后再试');
+      return false;
+    } finally {
+      const currentLock = refreshInFlightRef.current;
+      // 旧请求（含旧 manual）的 finally 不得清除新代次的锁或 retrying 状态。
+      if (currentLock && currentLock.token === token) {
+        refreshInFlightRef.current = null;
+        retryingCloudRef.current = false;
+        setRetryingCloud(false);
+      }
+      consumePendingRecoveryRef.current(sessionGen, uid);
+    }
+  }, [markPendingRecovery, setCloudOfflineFlag, switchToVehicle, trackUnderlyingCloud]);
+
+  /** 离线提示条「重试联网」：manual 刷新并带在途态防重复点击。 */
+  const retryCloudConnection = useCallback(() => {
+    if (retryingCloudRef.current) return;
+    void refreshVehicleFromCloud(true);
+  }, [refreshVehicleFromCloud]);
+
+  // 初载/恢复任务结束且仍处于离线态时，自动消费暂存的待恢复意图执行一次补偿重试。
+  consumePendingRecoveryRef.current = (gen: number, uid: number): void => {
+    const pending = pendingRecoveryRef.current;
+    if (!pending || pending.gen !== gen || pending.uid !== uid) return;
+    if (gen !== sessionGenRef.current) {
+      pendingRecoveryRef.current = null;
+      return;
+    }
+    const current = sessionStore.current;
+    if (current.kind !== 'active' || current.session.uid !== pending.uid) {
+      pendingRecoveryRef.current = null;
+      return;
+    }
+    const loadLock = vehicleLoadInFlightRef.current;
+    if (loadLock && loadLock.gen === gen && loadLock.uid === pending.uid) return;
+    const refreshLock = refreshInFlightRef.current;
+    if (refreshLock && refreshLock.gen === gen && refreshLock.uid === pending.uid) return;
+    // 底层真实请求尚未结算（5s 超时只释放了前台等待）：保留待恢复意图，等其 finally 再消费。
+    const trackedUnderlying = lastUnderlyingCloudPromiseRef.current;
+    if (trackedUnderlying && trackedUnderlying.gen === gen && trackedUnderlying.uid === pending.uid) return;
+    pendingRecoveryRef.current = null;
+    if (!cloudOfflineRef.current) {
+      if (!refreshLock) {
+        retryingCloudRef.current = false;
+        setRetryingCloud(false);
+      }
+      return;
+    }
+    void refreshVehicleFromCloud(pending.manual);
+  };
+
 
   /** 弹层是从哪打开的：只影响日志里的来源字段，不影响切车流程。 */
   const pickerSourceRef = useRef<SwitchSource>('topbar');
@@ -1294,12 +1888,17 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
    * 地库/断网冷启动时首次 myVehicles 可能失败（vehicle 仍为 null）。在 token
    * 变化、切回前台、网络恢复时补拉一次；已加载车辆直接返回，不碰已在线 MQTT。
    */
-  const retryVehicleLoad = useCallback(() => {
+  const retryVehicleLoad = useCallback((recovery = false) => {
     const current = sessionStore.current;
     if (current.kind !== 'active') return;
-    if (vehicleRef.current && vehicleOwnerUid.current === current.session.uid) return;
-    void loadVehicleAndConnect(current.session.uid);
-  }, [loadVehicleAndConnect]);
+    if (vehicleRef.current && vehicleOwnerUid.current === current.session.uid) {
+      // 已用缓存进主页但处于离线态：只有真实联网恢复/手动重试才静默重拉，
+      // 首次进入 active 的重复 initial effect 不得在无网时多发一次云端请求。
+      if (recovery && cloudOfflineRef.current) void refreshVehicleFromCloud();
+      return;
+    }
+    void loadVehicleAndConnect(current.session.uid, recovery ? 'recovery' : 'initial');
+  }, [loadVehicleAndConnect, refreshVehicleFromCloud]);
 
   useEffect(() => {
     const prevSessionKind = prevSessionKindRef.current;
@@ -1310,6 +1909,26 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       // cap typeCode= 空 → bluetooth disabled → 2s 后 tier=verified 恢复，方案 1b）。
       // 真正的登出（anonymous）或登录失效（relogin）仍在下面正常清理。
       if (session.kind === 'loading') return;
+      // onSessionInvalidated 已处理本次失效时不再重复递增代次，目标 uid 也沿用事件捕获
+      // 的账号，绝不误用已切换的新账号 uid；未收到事件时才在此兜底递增。
+      const handledInvalidation = invalidationHandledRef.current;
+      invalidationHandledRef.current = null;
+      if (!handledInvalidation) {
+        // 登出/relogin：立即递增会话代次与切车代次，作废在途加载/刷新/切车与旧锁。
+        bumpSessionGeneration();
+      }
+      // 清除 session 前先固定目标 uid：按 uid 清车辆档案缓存，避免换号串数据。
+      // 冷启动过期/首次续期拒收时 activeUidRef 与 vehicleOwnerUid 可能都为空，
+      // 兜底取 sessionStore.lastInvalidatedUid（session.ts 在转 relogin 前已捕获）。
+      const targetUid = handledInvalidation
+        ? handledInvalidation.uid
+        : (activeUidRef.current ?? vehicleOwnerUid.current ?? sessionStore.lastInvalidatedUid);
+      activeUidRef.current = null;
+      profileRef.current = null;
+      setCloudOfflineFlag(false);
+      setVehicleLoadFailure(null);
+      retryingCloudRef.current = false;
+      setRetryingCloud(false);
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
       vehiclesRef.current = [];
@@ -1344,9 +1963,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         setLastReportPreview(null);
         void clearHealthSnapshots().catch(() => {});
       }
+      // 登出 / relogin 回登录页统一清理账号留存缓存（车辆档案/组件缓存与快照/快捷池/远程能力）。
+      if (!handledInvalidation) purgeAccountCaches(targetUid);
       return;
     }
     const uid = session.session.uid;
+    const previousActiveUid = activeUidRef.current;
+    activeUidRef.current = uid;
     // 演示模式（仅 __DEV__）：离线注入车辆/资料/状态，跳过 carLink 订阅、MQTT 与 BLE。
     // 非 demo 路径（demo 为 null 或未激活）完全不变。
     if (demo?.isDemoActive()) {
@@ -1368,6 +1991,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.isOwner = demoProfile.type === 1;
       // Demo 首次注入车辆：同步隔离 AI 会话（与真实切车同口径）。
       aiController.onVehicleChanged(selected?.vin ?? null);
+      profileRef.current = demoProfile;
       setProfile(demoProfile);
       setStatus(demoStatus);
       setLink('online');
@@ -1376,7 +2000,23 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       return;
     }
     // 切号时清掉上一账号的车辆，避免旧数据污染与“已加载”误判。
-    if (vehicleOwnerUid.current !== null && vehicleOwnerUid.current !== uid) {
+    // 必须用前一 activeUid 判定（旧车未安装/未加载时 vehicleOwnerUid 可能为空）。
+    const switchedFromUid =
+      previousActiveUid !== null && previousActiveUid !== uid
+        ? previousActiveUid
+        : vehicleOwnerUid.current !== null && vehicleOwnerUid.current !== uid
+          ? vehicleOwnerUid.current
+          : null;
+    if (switchedFromUid !== null) {
+      const previousUid = switchedFromUid;
+      bumpSessionGeneration();
+      // 直接换号 A→B：像登出/relogin 一样先断开并重置旧 carLink runtime（disconnect 同步
+      // resetForDisconnect 清空 lastStatus/vin/代次），再让 B 订阅，防 A 残留状态回放/推送。
+      void carLink.disconnect();
+      retryingCloudRef.current = false;
+      setRetryingCloud(false);
+      setLink('idle');
+      setLatency(null);
       vehicleOwnerUid.current = null;
       vehicleRef.current = null;
       vehiclesRef.current = [];
@@ -1390,23 +2030,32 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.uid = null;
       aiRuntimeContext.isOwner = false;
       aiController.reset();
+      profileRef.current = null;
+      setCloudOfflineFlag(false);
+      setVehicleLoadFailure(null);
+      purgeAccountCaches(previousUid);
     }
-    let alive = true;
-    (async () => {
-      await loadVehicleAndConnect(uid);
-      // 当前登录账号本人资料（myVehicles 的 ownerInfo 是车主，不是登录人）。
-      try {
-        const p = await sessionStore.call<UserProfile>('/resource/app/v3/userinfoMask', {});
-        if (alive) setProfile(p);
-      } catch (e) {
-        console.warn('[shell] 读取账号资料失败:', e instanceof Error ? e.message : String(e));
-      }
-    })();
+    // 车辆与登录人资料（userinfoMask）在 loadVehicleAndConnect 内一并加载并落盘缓存。
+    void loadVehicleAndConnect(uid);
     const unsubLink = carLink.subscribe((s) => {
       setLink(s);
       void publishConnectionState().catch(() => {});
     });
     const unsubStatus = carLink.subscribeStatus((s) => {
+      // 订阅回放/迟到推送必须归属当前登录账号与当前车辆：切号瞬间或离线切车后
+      // 绝不能让上一账号/上一辆车的状态进入界面或 widget.snapshot。
+      const currentVehicle = vehicleRef.current;
+      const ownerUid = vehicleOwnerUid.current;
+      const currentSessionState = sessionStore.current;
+      if (
+        !currentVehicle ||
+        ownerUid === null ||
+        currentSessionState.kind !== 'active' ||
+        currentSessionState.session.uid !== ownerUid ||
+        carLink.vin !== currentVehicle.vin
+      ) {
+        return;
+      }
       setStatus(s);
       setLatency(carLink.latencyMs);
       // 体检快照（Spec §1.6）：statusschema 仅在字段目录变化时重写（受明细闸门影响的是
@@ -1467,7 +2116,6 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       void publishWidgetSnapshot(s).catch(() => {});
     });
     return () => {
-      alive = false;
       unsubLink();
       unsubStatus();
     };
@@ -1488,7 +2136,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
   // 网络恢复是地库/断网冷启动最主要的恢复时机；已加载车辆时 retry 会直接返回。
   useEffect(() => onNetworkChange((e) => {
-    if (e.available) retryVehicleLoad();
+    if (e.available) retryVehicleLoad(true);
   }), [retryVehicleLoad]);
 
   const refresh = useMemo(
@@ -1524,7 +2172,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         void carLink.resume();
         // 回到前台可能跨过了窗口到期：tick 一次清陈旧窗口并给出「已结束」反馈。
         applyRemoteStartEffect(remoteStartStore.tick());
-        retryVehicleLoad();
+        retryVehicleLoad(true);
         // 回到前台补一次组件重画：后台期间组件上的「执行中…」可能已经过期。
         void native.refreshWidgets().catch(() => 0);
       }
@@ -1622,7 +2270,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       // 按车分桶：A 车关、B 车开必须各存各的，否则切回 A 车会静默变成开。
       void saveProximityPref(vin, 'autoUnlock', false);
       void bleLink.setProximityEnabled(false).catch((error) => {
-        console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
+        console.warn('[shell] 靠近自动解闭锁切换失败:', errorLogTag(error));
       });
       return;
     }
@@ -1632,7 +2280,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       await bleLink.requestBleScanPermission().catch(() => undefined);
       if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
       const result = await bleLink.setProximityEnabled(true).catch((error) => {
-        console.warn('[shell] 靠近自动解闭锁切换失败:', error instanceof Error ? error.message : String(error));
+        console.warn('[shell] 靠近自动解闭锁切换失败:', errorLogTag(error));
         return undefined;
       });
       if (vehicleRef.current?.vin !== vin || proximityToggleSeqRef.current !== toggleSeq) return;
@@ -1681,7 +2329,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         }
         await bleLink.autoPrepareV2(vehicle).catch(() => {});
       } catch (error) {
-        console.warn('[shell] 本车蓝牙数字钥匙切换失败:', error instanceof Error ? error.message : String(error));
+        console.warn('[shell] 本车蓝牙数字钥匙切换失败:', errorLogTag(error));
       }
     })();
   };
@@ -1841,6 +2489,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     if (getCachedRemoteCapabilities(vin)) return;
     if (demo?.isDemoActive()) return;
     if (session.kind !== 'active') return;
+    // 离线态跳过云端能力探测，避免静默失败与请求队列占用。
+    if (cloudOfflineRef.current) return;
     await probeAndLogRemoteCapabilities(vin).catch(() => {});
   }, [probeAndLogRemoteCapabilities, session.kind]);
 
@@ -2255,7 +2905,15 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         onPressVehicle={switchable ? () => openVehiclePicker('topbar') : null}
       />
 
-      {link === 'offline' && vehicle ? (
+      {cloudOffline && vehicle ? (
+        <OfflineBanner
+          message="当前无法连接小鹏云 · 仅近车蓝牙与私桩可用"
+          retryLabel="重试联网"
+          retryAccessibilityLabel="重试联网"
+          retrying={retryingCloud}
+          onRetry={retryCloudConnection}
+        />
+      ) : link === 'offline' && vehicle ? (
         <OfflineBanner
           onRetry={() => {
             void carLink.connect(vehicle.vin, session.session.uid);
@@ -2277,13 +2935,17 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
 
       <View className="flex-1">
         {!vehicle ? (
-          <View className="flex-1 items-center justify-center gap-2 px-6">
-            <SpinnerIcon />
-            <Text className="text-[14px] text-on-surface-variant">正在读取车辆信息…</Text>
-            <View className="mt-2">
-              <OfflineChargerEntry onPress={openCharger} />
+          vehicleLoadFailure ? (
+            <VehicleLoadFailureView reason={vehicleLoadFailure} onRetry={() => retryVehicleLoad(true)} />
+          ) : (
+            <View className="flex-1 items-center justify-center gap-2 px-6">
+              <SpinnerIcon />
+              <Text className="text-[14px] text-on-surface-variant">正在读取车辆信息…</Text>
+              <View className="mt-2">
+                <OfflineChargerEntry onPress={openCharger} />
+              </View>
             </View>
-          </View>
+          )
         ) : tab === 'control' ? (
           <ControlScreen
             vehicle={vehicle}
@@ -2325,6 +2987,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             onRemoteStartPress={onRemoteStartPress}
             remoteFeedback={remoteFeedback}
             onDismissRemoteFeedback={() => setRemoteFeedback(null)}
+            cloudOffline={cloudOffline}
+            onOfflineBlocked={(feature) =>
+              setNotice(`${feature}：当前无法连接小鹏云，仅近车蓝牙与私桩可用`)
+            }
           />
         ) : tab === 'status' ? (
           <StatusScreen
@@ -2333,6 +2999,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             caps={caps}
             status={status}
             bottomInset={52 + insets.bottom + 12}
+            cloudOffline={cloudOffline}
           />
         ) : tab === 'assistant' ? (
           <AssistantScreen
@@ -2343,9 +3010,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             state={aiState}
             caps={caps}
             trunkSupported={trunkSupported}
-            networkAvailable={networkAvailable}
+            networkAvailable={networkAvailable && !cloudOffline}
             legacyUnsupported={isLegacyMonaUnsupported(capabilityVehicle?.vehicleTypeCode)}
             onSend={(text) => {
+              if (cloudOfflineRef.current || !networkAvailable) {
+                setNotice('当前无法连接小鹏云，AI 车控助手需联网使用');
+                return;
+              }
               void aiController.sendMessage(text);
             }}
             onStop={() => aiController.stop()}
@@ -2378,6 +3049,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
                 void demo.deactivateDemo();
                 return;
               }
+              // 清除 session 之前先记录目标 uid，与 relogin/被踢回登录页共用同一套清理。
+              const current = sessionStore.current;
+              const targetUid = current.kind === 'active' ? current.session.uid : activeUidRef.current;
+              activeUidRef.current = targetUid;
+              // 登出立即作废在途加载/刷新/切车与旧锁。
+              bumpSessionGeneration();
+              purgeAccountCaches(targetUid);
               void sessionStore.logout();
             }}
             versionName={updater.version?.versionName ?? '—'}
@@ -2491,6 +3169,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             onRemoteStartPress={onRemoteStartPress}
             remoteFeedback={remoteFeedback}
             onDismissRemoteFeedback={() => setRemoteFeedback(null)}
+            cloudOffline={cloudOffline}
+            onOfflineBlocked={(feature) =>
+              setNotice(`${feature}：当前无法连接小鹏云，仅近车蓝牙与私桩可用`)
+            }
           />
           <TrunkConfirmSheet
             visible={widgetTrunkConfirmVisible}

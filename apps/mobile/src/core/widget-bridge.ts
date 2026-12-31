@@ -25,6 +25,8 @@ import { bleLink } from './ble';
 import { CUSTOM_COMMAND_IDS, isAppOnlyCommand, type CustomCommandId } from './quick-commands';
 import { selectVehicle } from '@xpeng/protocol/src/vehicle-selection';
 import { lockDirection, triState } from './widget-lock';
+import { clearVehicleCache, readVehicleCache, type VehicleCacheStorage } from './vehicle-cache';
+import { clearRemoteCapabilitiesCache } from './remote-capabilities';
 
 /** 组件上能触发的动作：主 App 的 14 项快捷指令 + 手动刷新。 */
 export type WidgetCommandId = CustomCommandId | 'refresh';
@@ -76,35 +78,56 @@ export async function runWidgetCommand(
   options?: WidgetCommandOptions,
 ): Promise<WidgetCommandOutcome> {
   const id = commandId as WidgetCommandId;
+  const entrySnapshotGen = snapshotGen;
   try {
-    return await executeWidgetCommand(id, options);
+    return await executeWidgetCommand(id, options, entrySnapshotGen);
   } catch (e) {
     xpLog('widget', `command=${id} crashed: ${errText(e)}`, 'e');
-    await finish(id, 'error', `失败：${shortError(errText(e))}`).catch(() => {});
+    await finish(id, 'error', `失败：${shortError(errText(e))}`, undefined, entrySnapshotGen).catch(() => {});
     return { ok: false, reason: 'failed', detail: errText(e) };
   }
 }
 
+/** 一次组件命令的执行代次：入口固定，任一异步边界后据此核验是否仍属当前会话/车辆/快照代次。 */
+interface CommandEntry {
+  uid: number;
+  vehicleGen: number;
+  snapshotGen: number;
+}
+
+/** 命令入口之后的车辆/会话代次是否仍有效（同 uid 切车或重登也会递增 vehicleGen）。 */
+function isEntryActive(entry: CommandEntry): boolean {
+  return isActiveUid(entry.uid) && entry.vehicleGen === vehicleGen;
+}
+
+/** 过期命令的中止结果：不再下发指令、不再触碰新链路与快照。 */
+function abortedEntryOutcome(entry: CommandEntry): WidgetCommandOutcome {
+  return isActiveUid(entry.uid)
+    ? { ok: false, reason: 'failed', detail: '车辆或会话已变更' }
+    : { ok: false, reason: 'anonymous', detail: '未登录' };
+}
+
 async function executeWidgetCommand(
   id: WidgetCommandId,
-  options?: WidgetCommandOptions,
+  options: WidgetCommandOptions | undefined,
+  entrySnapshotGen: number,
 ): Promise<WidgetCommandOutcome> {
   if (id !== 'refresh' && !CUSTOM_COMMAND_IDS.includes(id as CustomCommandId)) {
     // 原生点击时已经写过「正在执行…」；这里必须把它改成失败，否则那一格要挂 35 秒
     // 才自然过期。
-    await finish(id, 'error', '失败：不支持的指令');
+    await finish(id, 'error', '失败：不支持的指令', undefined, entrySnapshotGen);
     return { ok: false, reason: 'unsupported', detail: id };
   }
   if (id !== 'refresh' && isAppOnlyCommand(id)) {
     // 3A 隔离第二道防线：App-only 指令即使被误传进无界面任务，也绝不触发 BLE/MQTT。
-    await finish(id, 'error', '失败：不支持的指令');
+    await finish(id, 'error', '失败：不支持的指令', undefined, entrySnapshotGen);
     return { ok: false, reason: 'unsupported', detail: id };
   }
 
   // 尾门属于高风险动作，且官方要求 App 内二次确认：组件上不直接执行，
   // 由原生`WidgetActionReceiver`写待确认标记并拉起 App，走到 W5 的尾门确认抽屉。
   if (id === 'tailgateOpen') {
-    await finish(id, 'error', '请在 App 中确认');
+    await finish(id, 'error', '请在 App 中确认', undefined, entrySnapshotGen);
     return { ok: false, reason: 'unsupported', detail: 'needs-confirm' };
   }
 
@@ -112,16 +135,29 @@ async function executeWidgetCommand(
   // 那次 sessionStore.init() 还没跑，状态停在 loading。不主动初始化的话，下面
   // 的「未登录」判断会把每一次点击都拒掉——这是组件「点了没反应」的根因。
   if (sessionStore.current.kind === 'loading') {
+    // 等待 init 期间可能发生会话失效/换号：先固定入口前的车辆与快照代次，
+    // init 返回后若已变化，旧命令立即中止，绝不绑定新账号 B 的 uid/gen 继续执行。
+    const preInitVehicleGen = vehicleGen;
+    const preInitSnapshotGen = snapshotGen;
     await sessionStore.init().catch((e) => xpLog('widget', `session init failed: ${errText(e)}`, 'w'));
+    if (vehicleGen !== preInitVehicleGen || snapshotGen !== preInitSnapshotGen) {
+      xpLog('widget', `command=${id} aborted: session/vehicle changed during init`, 'w');
+      return { ok: false, reason: 'failed', detail: '车辆或会话已变更' };
+    }
   }
-  if (sessionStore.current.kind !== 'active') {
-    await finish(id, 'error', '失败：未登录');
+  const active = sessionStore.current;
+  if (active.kind !== 'active') {
+    await finish(id, 'error', '失败：未登录', undefined, entrySnapshotGen);
     return { ok: false, reason: 'anonymous', detail: '未登录' };
   }
+  const uid = active.session.uid;
+  const entry: CommandEntry = { uid, vehicleGen, snapshotGen };
 
   const vehicle = await ensureVehicle();
+  // ensureVehicle 期间可能已登出/切号/切车：旧车不得继续用于后续同步与连接。
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
   if (!vehicle) {
-    await finish(id, 'error', '失败：没有可用车辆');
+    await finish(id, 'error', '失败：没有可用车辆', undefined, entrySnapshotGen);
     return { ok: false, reason: 'no-vehicle', detail: '没有可用车辆' };
   }
 
@@ -131,30 +167,36 @@ async function executeWidgetCommand(
     xpLog('widget', `sync ble flag failed: ${errText(e)}`, 'w');
   });
 
+  // 同步蓝牙开关是异步存储 IO：期间可能登出/换号/切车，发起连接前必须重新核验代次。
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
+
   // 无界面任务里没有界面去驱动连接：先确保在线，否则 carLink.send 会直接返回「连接未就绪」。
   if (carLink.linkState !== 'online') {
-    const uid = (sessionStore.current as { session: { uid: number } }).session.uid;
     try {
       await carLink.connect(vehicle.vin, uid);
     } catch (e) {
-      await finish(id, 'error', '失败：连接失败');
+      if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
+      await finish(id, 'error', '失败：连接失败', undefined, entrySnapshotGen);
       return { ok: false, reason: 'failed', detail: `连接失败：${errText(e)}` };
     }
+    if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
     // `carLink.connect` 会吞掉内部异常、并且在状态已是 connecting 时直接 return，
     // 所以「await 返回」不等于「连上了」。必须等状态真的落定，否则后面会带着
     // 一条没建好的链路去下发，用户看到的是「指令发出去了但车没反应」。
     const settled = await waitForLinkSettled(CONNECT_SETTLE_TIMEOUT_MS);
+    if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
     if (settled !== 'online') {
-      await finish(id, 'error', '失败：连接失败');
+      await finish(id, 'error', '失败：连接失败', undefined, entrySnapshotGen);
       return { ok: false, reason: 'failed', detail: `连接未就绪（${settled}）` };
     }
   }
 
-  if (id === 'refresh') return refreshSnapshot();
+  if (id === 'refresh') return refreshSnapshot(entry);
 
   const resolved = await resolveCommand(id, options);
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
   if ('error' in resolved) {
-    await finish(id, 'error', resolved.error);
+    await finish(id, 'error', resolved.error, undefined, entrySnapshotGen);
     return { ok: false, reason: resolved.reason, detail: resolved.detail };
   }
 
@@ -166,32 +208,43 @@ async function executeWidgetCommand(
   } catch (e) {
     xpLog('widget', `ble prepare failed: ${errText(e)}`, 'w');
   }
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
 
   const result = await sendVehicleCommand(vehicle, resolved.def, {
-    send: (d) => carLink.send(d),
-    executePreparedV2: (vin, code) => bleLink.executePreparedV2(vin, code),
+    send: (d) => {
+      if (!isEntryActive(entry)) return Promise.resolve({ ok: false, msgId: '', error: '车辆或会话已变更' });
+      return carLink.send(d);
+    },
+    executePreparedV2: (vin, code) => {
+      if (!isEntryActive(entry)) return Promise.resolve({ code: -1 });
+      return bleLink.executePreparedV2(vin, code);
+    },
   });
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
   xpLog('widget', `command=${id} def=${resolved.def.id} ok=${result.ok} err=${result.error ?? '-'}`);
   if (!result.ok) {
-    await finish(id, 'error', `失败：${shortError(result.error)}`);
+    await finish(id, 'error', `失败：${shortError(result.error)}`, undefined, entrySnapshotGen);
     return { ok: false, reason: 'failed', detail: result.error ?? '下发失败' };
   }
 
   // 下发后必须**等**一次真实回读再落盘：旧实现 fire-and-forget，任务在回执到达前就
   // resolve，组件上永远看不到新状态与新反馈（用户看到的就是「点了没反应」）。
   const fresh = await readStatusQuietly();
-  await finish(id, 'ok', successText(id, fresh), fresh ? snapshotFields(fresh) : undefined);
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
+  await finish(id, 'ok', successText(id, fresh), fresh ? snapshotFields(fresh) : undefined, entrySnapshotGen);
   return { ok: true };
 }
 
 /** 手动刷新：建连 + 读一次完整状态，把读数与「已刷新」一起写回。 */
-async function refreshSnapshot(): Promise<WidgetCommandOutcome> {
+async function refreshSnapshot(entry: CommandEntry): Promise<WidgetCommandOutcome> {
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
   const status = await readStatusQuietly();
+  if (!isEntryActive(entry)) return abortedEntryOutcome(entry);
   if (!status) {
-    await finish('refresh', 'error', '失败：未收到车辆状态');
+    await finish('refresh', 'error', '失败：未收到车辆状态', undefined, entry.snapshotGen);
     return { ok: false, reason: 'failed', detail: '未收到车辆状态' };
   }
-  await finish('refresh', 'ok', '已刷新', snapshotFields(status));
+  await finish('refresh', 'ok', '已刷新', snapshotFields(status), entry.snapshotGen);
   return { ok: true };
 }
 
@@ -372,29 +425,73 @@ async function readStatusQuietly(): Promise<VehicleStatus | null> {
  */
 let cachedVehicle: Vehicle | null = null;
 let cachedVehicleUid: number | null = null;
+/** 车辆缓存代次：invalidateVehicleCache 时递增，在途异步结果据此丢弃写回。 */
+let vehicleGen = 0;
+
+/** 当前会话是否仍为 active 且账号仍是 uid。 */
+function isActiveUid(uid: number): boolean {
+  const current = sessionStore.current;
+  return current.kind === 'active' && current.session.uid === uid;
+}
+
+/** 离线车辆档案缓存适配器：包一层箭头函数，避免原生桥方法丢失上下文。 */
+const vehicleCacheStorage: VehicleCacheStorage = {
+  get: (k) => native.storageGet(k),
+  set: (k, v) => native.storageSet(k, v),
+  remove: (k) => native.storageRemove(k),
+};
+
 async function ensureVehicle(): Promise<Vehicle | null> {
   const current = sessionStore.current;
   if (current.kind !== 'active') return null;
   const uid = current.session.uid;
   if (cachedVehicle && cachedVehicleUid === uid) return cachedVehicle;
+  const gen = vehicleGen;
   try {
     const data = await sessionStore.call<{ vehicles: Vehicle[] }>('/biz/v5/vehicle/v2/myVehicles', {});
-    const after = sessionStore.current;
-    // 请求期间可能已登出或切号：旧请求不得写进新账号的缓存。
-    if (after.kind !== 'active' || after.session.uid !== uid) return null;
-    const preferred = await readSelectedVin(uid);
-    if (sessionStore.current.kind !== 'active') return null;
-    cachedVehicle = selectVehicle(data?.vehicles, preferred);
-    cachedVehicleUid = uid;
-    return cachedVehicle;
+    // 请求期间可能已登出/切号/失效：旧请求不得写进新账号的缓存。
+    if (!isActiveUid(uid) || gen !== vehicleGen) return null;
+    if (Array.isArray(data?.vehicles) && data.vehicles.length > 0) {
+      const preferred = await readSelectedVin(uid);
+      // 读 vin 同样跨 await：必须连 uid 与代次一起核验，不能只看 active。
+      if (!isActiveUid(uid) || gen !== vehicleGen) return null;
+      const selected = selectVehicle(data?.vehicles, preferred);
+      if (!selected) return null;
+      cachedVehicle = selected;
+      cachedVehicleUid = uid;
+      return selected;
+    }
+    // 云端成功但列表为空：不覆盖本地有效缓存，继续尝试离线缓存回退。
   } catch (e) {
     xpLog('widget', `load vehicles failed: ${errText(e)}`, 'w');
-    return null;
   }
+  if (!isActiveUid(uid) || gen !== vehicleGen) return null;
+  return ensureVehicleFromCache(uid, gen);
 }
 
-/** 切车/切号后清掉组件侧的车辆缓存，下一次组件点击会重新拉列表并按持久化 vin 选车。 */
+/**
+ * 云端拉取失败（或返回空列表）时的离线回退：按 uid 读本地车辆档案缓存。
+ *
+ * 选车规则与在线路径同源（`readSelectedVin` 优先，否则列表第一辆）。
+ * **只作为本次结果返回，绝不写入进程内热缓存**：否则联网恢复后同 VIN、换默认车
+ * 或解绑旧车都会继续命中旧列表，永远不会重新拉云端。不伪造在线态，纯云端指令
+ * 仍会在后续建连阶段如实失败。
+ */
+async function ensureVehicleFromCache(uid: number, gen: number): Promise<Vehicle | null> {
+  const cache = await readVehicleCache(vehicleCacheStorage, uid);
+  if (!cache || cache.vehicles.length === 0) return null;
+  if (!isActiveUid(uid) || gen !== vehicleGen) return null;
+  const preferred = await readSelectedVin(uid);
+  if (!isActiveUid(uid) || gen !== vehicleGen) return null;
+  const vehicle = selectVehicle(cache.vehicles, preferred);
+  if (!vehicle) return null;
+  xpLog('widget', `vehicles loaded from offline cache count=${cache.vehicles.length}`);
+  return vehicle;
+}
+
+/** 切车/切号后清掉组件侧的车辆缓存并递增代次，在途旧请求结果不得再写回缓存。 */
 export function invalidateVehicleCache(): void {
+  vehicleGen += 1;
   cachedVehicle = null;
   cachedVehicleUid = null;
 }
@@ -561,6 +658,7 @@ async function finish(
   tone: FeedbackTone,
   text: string,
   fields?: Record<string, unknown>,
+  entrySnapshotGen?: number,
 ): Promise<void> {
   await mutateSnapshot((current) => {
     // 只清自己那一格的在途态：同一时刻可能有两格先后被点（比如先锁车再开空调），
@@ -583,7 +681,7 @@ async function finish(
       feedbackText: text,
       feedbackUpdatedAt: Date.now(),
     };
-  });
+  }, entrySnapshotGen);
   xpLog('widget', `feedback action=${action} tone=${tone} text=${text}`);
 }
 
@@ -607,10 +705,20 @@ async function readSnapshotRaw(): Promise<Record<string, unknown>> {
  * 链上的失败不影响后续写入，失败本身仍然抛给调用方。
  */
 let snapshotChain: Promise<void> = Promise.resolve();
+/** 快照代次：clearWidgetSnapshot 同步递增，旧代次的在途写入一律丢弃。 */
+let snapshotGen = 0;
 
-function mutateSnapshot(mutate: (current: Record<string, unknown>) => Record<string, unknown>): Promise<void> {
+function mutateSnapshot(
+  mutate: (current: Record<string, unknown>) => Record<string, unknown>,
+  expectedGen?: number,
+): Promise<void> {
+  const gen = expectedGen ?? snapshotGen;
   const run = snapshotChain.then(async () => {
-    const next = mutate(await readSnapshotRaw());
+    if (gen !== snapshotGen) return;
+    const current = await readSnapshotRaw();
+    if (gen !== snapshotGen) return;
+    const next = mutate(current);
+    if (gen !== snapshotGen) return;
     await native.storageSet(StorageKey.widgetSnapshot, JSON.stringify(next));
     // 落盘后立刻让桌面重画：不调这一步，组件要等下一次 launcher 主动 onUpdate
     // 才会变，而 updatePeriodMillis 是 30 分钟，实际等于永远不变。
@@ -623,6 +731,27 @@ function mutateSnapshot(mutate: (current: Record<string, unknown>) => Record<str
 /** 合并补丁后落盘，并让桌面组件重画。 */
 function writeSnapshot(patch: Record<string, unknown>): Promise<void> {
   return mutateSnapshot((current) => ({ ...current, ...patch }));
+}
+
+/**
+ * 清空组件快照（登出/切号/会话失效）。
+ *
+ * 与所有快照写入共用 `snapshotChain` 串行链，并同步递增 `snapshotGen` 作废旧代次：
+ * 清除后不会出现「在途读旧值 → 删除 → 旧值合并写回」的复活竞态。
+ * `resetPool` 为可选回调（如界面侧快捷池去重标记复位），在清除任务内执行。
+ */
+export function clearWidgetSnapshot(resetPool?: () => void): Promise<void> {
+  snapshotGen += 1;
+  lastConnection = null;
+  const run = snapshotChain.then(async () => {
+    try {
+      resetPool?.();
+    } catch {}
+    await native.storageRemove(StorageKey.widgetSnapshot).catch(() => {});
+    await native.refreshWidgets().catch(() => 0);
+  });
+  snapshotChain = run.catch(() => {});
+  return run;
 }
 
 /**
@@ -687,3 +816,17 @@ function shortError(error: string | undefined): string {
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/**
+ * Headless 入口（widget-task / watch-gateway）不跑 App.tsx 的 React effect，
+ * 在模块初始化时直接订阅会话失效事件，确保 relogin / 显式 logout 时即使没有界面
+ * 也能清除车辆档案缓存、组件内存缓存、组件快照与远程能力缓存。
+ */
+function handleSessionInvalidated(uid: number | string | null): void {
+  invalidateVehicleCache();
+  if (uid !== null) void clearVehicleCache(vehicleCacheStorage, uid).catch(() => {});
+  clearRemoteCapabilitiesCache();
+  void clearWidgetSnapshot().catch(() => {});
+}
+
+sessionStore.onSessionInvalidated(handleSessionInvalidated);
