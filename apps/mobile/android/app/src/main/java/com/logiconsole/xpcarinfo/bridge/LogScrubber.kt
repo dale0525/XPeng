@@ -103,6 +103,8 @@ object LogScrubber {
         "signature", "ticket", "camera_live_url",
         "nickName", "nickname", "userName", "username",
         "clientId", "deviceId", "mac", "authDataList",
+        // BLE 登录材料保险库（Issue #57）：摘要集合、材料 JSON 与保险库字段。
+        "consumedDigests", "payloadJson", "bleVault",
         // 位置 / Wi-Fi 隐私：Wi-Fi SSID 与常用地点名称（Issue #48）。
         "ssid", "wifiSsid", "wifi_ssid", "wifiName", "wifi_name",
         "placeName", "place_name", "locationName", "location_name",
@@ -486,6 +488,9 @@ object LogScrubber {
         """(?<![\w-])vin["']?\s*[:=]\s*(?!$SHAPE_VALUE(?:[,;\s)]|$))["']?([^"'\s,;&}]+)["']?""",
         IGNORE_CASE,
     )
+    // BLE 材料保险库文件名（新格式 `<16hex>_<64hex>.bin` / 旧格式 `<64hex>.bin`）：
+    // 路径本身也脱敏，不留哈希文件名。
+    private val BLE_VAULT_PATH = Regex("""(/?)\bble_materials/[0-9a-fA-F_-]+\.bin""")
 
     /** 单行脱敏。顺序有意义：先擦材料段（XPBKTH / KI-ED-SN），再擦整段（Cookie / Bearer /
      *  JWT / 键值），最后擦标识形状（帧 / VIN / MAC / 手机号 / 车牌 / 坐标）。 */
@@ -502,6 +507,7 @@ object LogScrubber {
         out = BEARER.replace(out, "Bearer ***")
         out = JWT.replace(out, "jwt:***")
         out = SK_KEY.replace(out, "sk:***")
+        out = BLE_VAULT_PATH.replace(out) { "${it.groupValues[1]}ble_materials/<redacted>.bin" }
         out = redactMatchedPlaceObjectNames(out)
         out = redactSensitiveKeyValues(out, includeName = false)
         out = VIN_KEY.replace(out) { match ->

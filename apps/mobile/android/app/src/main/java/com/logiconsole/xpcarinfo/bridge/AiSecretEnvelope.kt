@@ -1,8 +1,12 @@
 package com.logiconsole.xpcarinfo.bridge
 
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
+import javax.crypto.IllegalBlockSizeException
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
@@ -59,25 +63,61 @@ object AiSecretEnvelope {
         return PREFIX + Base64.getEncoder().encodeToString(combined)
     }
 
+    /** 解密结果分类：区分「密文确实损坏」与「Provider/密钥临时故障」，后者调用方不得删除文件。 */
+    sealed interface OpenResult {
+        data class Ok(val plaintext: String) : OpenResult
+        data object Corrupt : OpenResult
+        data object TransientError : OpenResult
+    }
+
     /** 解密；任何异常/格式问题返回 `null`（降级「未配置」语义，绝不抛给上层）。 */
     fun open(envelope: String?, key: SecretKey): String? {
-        if (envelope == null || !envelope.startsWith(PREFIX)) return null
+        if (envelope == null) return null
+        return (openResult(envelope, key) as? OpenResult.Ok)?.plaintext
+    }
+
+    /**
+     * 解密并给出分类结果：
+     * - 缺前缀 / Base64 非法 / 长度不足 / tag 校验失败 / 块长非法 → [OpenResult.Corrupt]；
+     * - 密钥非法、算法不可用、Provider 临时异常等 → [OpenResult.TransientError]。
+     */
+    fun openResult(envelope: String, key: SecretKey): OpenResult {
+        if (!envelope.startsWith(PREFIX)) return OpenResult.Corrupt
         val body = envelope.substring(PREFIX.length)
-        if (body.isEmpty()) return null
+        if (body.isEmpty()) return OpenResult.Corrupt
         val combined = try {
             Base64.getDecoder().decode(body)
-        } catch (error: IllegalArgumentException) {
-            return null
+        } catch (_: IllegalArgumentException) {
+            return OpenResult.Corrupt
         }
-        if (combined.size <= IV_BYTES) return null
+        if (combined.size <= IV_BYTES) return OpenResult.Corrupt
         val iv = combined.copyOfRange(0, IV_BYTES)
         val ciphertext = combined.copyOfRange(IV_BYTES, combined.size)
-        return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        } catch (error: Exception) {
-            null
+        val cipher = try {
+            Cipher.getInstance(TRANSFORMATION)
+        } catch (_: GeneralSecurityException) {
+            return OpenResult.TransientError
+        } catch (_: ProviderException) {
+            return OpenResult.TransientError
         }
+        try {
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+        } catch (_: GeneralSecurityException) {
+            return OpenResult.TransientError
+        } catch (_: ProviderException) {
+            return OpenResult.TransientError
+        }
+        val plain = try {
+            cipher.doFinal(ciphertext)
+        } catch (_: AEADBadTagException) {
+            return OpenResult.Corrupt
+        } catch (_: IllegalBlockSizeException) {
+            return OpenResult.Corrupt
+        } catch (_: GeneralSecurityException) {
+            return OpenResult.TransientError
+        } catch (_: ProviderException) {
+            return OpenResult.TransientError
+        }
+        return OpenResult.Ok(String(plain, Charsets.UTF_8))
     }
 }

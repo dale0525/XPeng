@@ -73,8 +73,8 @@ test('executeV2 入口第一行采集守卫且在 materials.take 之前', () => 
     'executeV2 函数入口第一行缺少采集守卫',
   );
   const guardAt = body.indexOf('if (rangingCollectorOnly)');
-  const takeAt = body.indexOf('materials.take(');
-  assert.ok(guardAt >= 0 && takeAt > guardAt, '采集守卫必须在 materials.take 之前（不消耗材料）');
+  const takeAt = body.indexOf('vaultCoordinator.prepareWrite(');
+  assert.ok(guardAt >= 0 && takeAt > guardAt, '采集守卫必须在材料扣减之前（不消耗材料）');
 });
 
 test('runProximityAction 入口含纵深采集守卫', () => {

@@ -20,7 +20,7 @@ import {
   publishWidgetSnapshot,
   consumeWidgetPendingConfirm,
 } from './src/core/widget-bridge';
-import { bleLink, effectiveBleEnabled, setBleKeyEnabled, setRangingCollectorEnabled, type BleV2UiState } from './src/core/ble';
+import { bleLink, effectiveBleEnabled, setBleKeyEnabled, setRangingCollectorEnabled, type BleV2UiState, type BleV2VaultUiState } from './src/core/ble';
 import { sessionStore, type SessionState } from './src/core/session';
 import { themeVars, useThemeMode } from './src/core/theme';
 import { useUpdater, REPO, type UpdateState } from './src/core/update';
@@ -633,6 +633,13 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const [aiConfigSheetVisible, setAiConfigSheetVisible] = useState(false);
   /** 当前是否有可用网络（AI 助手离线降级提示用，复用原生 onNetworkChange）。 */
   const [networkAvailable, setNetworkAvailable] = useState(true);
+  /** 冷启动/联网/回前台只触发原生待清理 tag 重试；绝不从 JS 重放旧 uid，避免误伤已重登的新会话。 */
+  const retryPendingVaultClears = useCallback((): void => {
+    void bleLink.retryPendingVaultClears().catch(() => {});
+  }, []);
+  useEffect(() => {
+    retryPendingVaultClears();
+  }, [retryPendingVaultClears]);
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
   /**
    * 账号下全部车辆。多车切车入口、设置页「共 N 辆」与诊断日志的车辆数都读它。
@@ -680,6 +687,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
    * 连接」这种最常见的情形误判成不可标定。
    */
   const [materialsReady, setMaterialsReady] = useState(false);
+  const [bleVaultState, setBleVaultState] = useState<BleV2VaultUiState>(() => bleLink.vaultState);
   const [quickCommands, setQuickCommands] = useState<readonly CustomCommandId[]>(DEFAULT_CUSTOM_COMMAND_IDS);
   const [sheetVisible, setSheetVisible] = useState(false);
   const [climateVisible, setClimateVisible] = useState(false);
@@ -929,19 +937,23 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     const unsub = onNetworkChange((e) => {
       eventReceived = true;
       setNetworkAvailable(e.available);
+      bleLink.setNetworkAvailable(e.available);
+      if (e.available) retryPendingVaultClears();
     });
     void aiConfigStore
       .isNetworkAvailable()
       .then((available) => {
         if (cancelled || eventReceived) return;
         setNetworkAvailable(available);
+        bleLink.setNetworkAvailable(available);
+        if (available) retryPendingVaultClears();
       })
       .catch(() => {});
     return () => {
       cancelled = true;
       unsub();
     };
-  }, []);
+  }, [retryPendingVaultClears]);
 
   // 03.6 多车型适配实验室：切车或切换 debug 活跃 VIN 时按新 vin 读回两个开关桶值（默认关）。
   useEffect(() => {
@@ -1057,7 +1069,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     native.storageGet(DEBUG_ACTIVE_VIN_KEY)
       .then((saved) => setDebugActiveVin(saved ?? ''))
       .catch(() => {});
-    return bleLink.subscribe((state) => {
+    const unsubBle = bleLink.subscribe((state) => {
       setBluetoothPhase(state.phase);
       // `connected` 才是 GATT 链路真实状态（ble.ts 的 uiState 只在
       // authenticating/authenticated/command 三个活跃阶段置 true）。
@@ -1066,7 +1078,19 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       // 连接态也要进组件快照：组件要区分「离线」与「状态未知」，两者显示与可点性不同。
       void publishConnectionState().catch(() => {});
     });
+    const unsubVault = bleLink.subscribeVault(setBleVaultState);
+    return () => {
+      unsubBle();
+      unsubVault();
+    };
   }, []);
+
+  const lastBleVaultHintRef = useRef<string | null>(null);
+  useEffect(() => {
+    const hint = bleVaultState.hint;
+    if (hint && hint !== lastBleVaultHintRef.current) setNotice(hint);
+    lastBleVaultHintRef.current = hint;
+  }, [bleVaultState.hint]);
 
   useEffect(() => {
     if (!notice) return;
@@ -1246,11 +1270,36 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   /** 上一次写入桌面组件的四项快捷池序列化值：内容没变就不重复写/重画（P3-10）。 */
   const lastWidgetPoolRef = useRef<string | null>(null);
   /**
+   * 最近一次已触发 BLE Vault 账号清理的活跃会话对象。
+   *
+   * 显式退出先 purgeAccountCaches，随后 sessionStore.logout() 同步发失效事件又会
+   * purgeAccountCaches；按会话对象去重保证一次退出只调用一次 clearAccountVault，
+   * 同 uid 重登会创建新会话对象，不会误跳过新会话的清理。
+   */
+  const lastVaultPurgedSessionRef = useRef<{
+    uid: string;
+    session: Extract<SessionState, { kind: 'active' }>['session'];
+  } | null>(null);
+  /**
    * 清理账号相关缓存（登出 / relogin / 直接切号共用同一套）：
    * 按 uid 的车辆档案缓存、组件侧车辆缓存与快照、快捷池去重标记、远程能力缓存。
    */
   const purgeAccountCaches = useCallback((targetUid: number | string | null): void => {
     if (targetUid !== null) {
+      const uidKey = String(targetUid);
+      const current = sessionStore.current;
+      const activeSession = current.kind === 'active' && String(current.session.uid) === uidKey
+        ? current.session
+        : null;
+      const alreadyClearedVault = activeSession !== null
+        && lastVaultPurgedSessionRef.current?.uid === uidKey
+        && lastVaultPurgedSessionRef.current.session === activeSession;
+      if (!alreadyClearedVault) {
+        if (activeSession !== null) {
+          lastVaultPurgedSessionRef.current = { uid: uidKey, session: activeSession };
+        }
+        void bleLink.clearAccountVault(targetUid).catch(() => {});
+      }
       void enqueueVehicleCacheOp(targetUid, () => clearVehicleCache(VEHICLE_CACHE_STORAGE, targetUid));
     }
     invalidateVehicleCache();
@@ -1484,6 +1533,11 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       console.warn('[shell] 切换蓝牙状态失败:', errorLogTag(e));
     }
     if (!stillCurrent()) return;
+    // 离线冷启动/离线切车：非阻塞装载本车加密 Vault（含 bleInfo/verifyCode/authDataList），
+    // 不等待、不占用 25s 车辆列表超时或主页进入；近场启用统一交给去重激活入口。
+    if (offlineSwitch) {
+      void bleLink.hydrateFromVault(uid, next.vin).catch(() => {});
+    }
     // 切车即刷新「本车蓝牙数字钥匙」总开关的生效值（与路由同一个 effectiveBleEnabled 门）。
     setBleKeyEnabledState(effectiveBleEnabled(next));
 
@@ -1514,6 +1568,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       } catch (error) {
         console.warn('[shell] BLE V2 准备失败:', errorLogTag(error));
       }
+      if (stillCurrent()) void bleLink.maybeRefreshVault('cold_start').catch(() => {});
     }
 
     // 旁路只读采集官方远程能力键（不碰 MQTT/不作门禁），成功/失败都只写一行体检日志。
@@ -2169,6 +2224,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       // "software caused connection abort"）。后台期间没有重连时机，回到前台
       // 必须补一次，否则用户看到的是「连接断开」而所有云端车控都发不出去。
       if (next === 'active') {
+        retryPendingVaultClears();
         void carLink.resume();
         // 回到前台可能跨过了窗口到期：tick 一次清陈旧窗口并给出「已结束」反馈。
         applyRemoteStartEffect(remoteStartStore.tick());
@@ -2178,7 +2234,7 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       }
     });
     return () => sub.remove();
-  }, [retryVehicleLoad, applyRemoteStartEffect]);
+  }, [retryVehicleLoad, applyRemoteStartEffect, retryPendingVaultClears]);
 
   /**
    * 启动/切车/保存快捷指令时，把「按本车能力过滤并补齐为 4 项」的结果写入桌面组件读的
@@ -3067,6 +3123,17 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             onProximityChange={toggleProximity}
             bleKeyEnabled={bleKeyEnabled}
             onBleKeyChange={changeBleKey}
+            bleVault={bleVaultState}
+            onRefreshBleVault={() => {
+              void bleLink.maybeRefreshVault('manual').then((outcome) => {
+                if (outcome.ok) setNotice('本地蓝牙凭证已刷新');
+                else if (outcome.attempted) setNotice('刷新本地蓝牙凭证失败，请稍后重试');
+              }).catch(() => setNotice('刷新本地蓝牙凭证失败，请稍后重试'));
+            }}
+            onClearBleVault={async () => {
+              const ok = await bleLink.clearCurrentVehicleVault().catch(() => false);
+              setNotice(ok ? '已清除当前车辆的本地离线蓝牙凭证' : '清除本地离线蓝牙凭证失败，请稍后重试');
+            }}
             expRangingEnabled={expRangingEnabled}
             onExpRangingChange={changeExpRanging}
             expV3Enabled={expV3Enabled}

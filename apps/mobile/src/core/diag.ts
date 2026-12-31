@@ -103,6 +103,8 @@ function scrubMaterials(text: string): string {
   // 预签帧三字节段：KI/ED/SN 的 hex 值（32 hex = 16B）。支持 JSON 引号形态
   // （`{"ki":"0011…"}`、`ed='aabb…'`）。`\b` 前缀保证 `0000ed28…` 这类 UUID 的 `ed` 不被误伤。
   out = out.replace(/\b(ki|ed|sn)["']?\s*[:=]\s*["']?[0-9A-Fa-f]+["']?/gi, '$1=***');
+  // BLE 材料保险库文件名（uid:vin 的 SHA-256）：路径本身也脱敏，不留哈希文件名（与 LogScrubber 口径一致）。
+  out = out.replace(/(\/?)\bble_materials\/[0-9a-fA-F_-]+\.bin/g, (_m, slash: string) => `${slash}ble_materials/<redacted>.bin`);
   return out;
 }
 

@@ -25,8 +25,8 @@
  * 「一次操作一次连接」这条已有契约失去保护。
  */
 import {
-  BleSession, type BleCommandAck, type BleCommandOptions, type BleStage, type BleTransport,
-  type BleTransportConnectOptions,
+  BleSession, isBleAuthenticationRejectedError, type BleCommandAck, type BleCommandOptions,
+  type BleStage, type BleTransport, type BleTransportConnectOptions,
 } from './ble-session.ts';
 import type { TimeoutScheduler } from './timers.ts';
 
@@ -95,6 +95,8 @@ export interface BleLinkOptions {
   isPermanentError?(error: unknown): boolean;
   /** 脱敏链路诊断（代次/阶段/耗时/帧类型与长度/接受或忽略原因/释放结果）。 */
   onDiagnostic?(line: string): void;
+  /** 车端明确拒绝鉴权（不限普通断连/超时）；单次命令的拒收由 execute 抛错给调用方。 */
+  onAuthRejected?(context: 'hold' | 'reauth'): void;
 }
 
 const DEFAULT_BASE_DELAY_MS = 1000;
@@ -176,6 +178,7 @@ export class BleLink {
   private readonly onStage?: (stage: BleStage) => void;
   private readonly isPermanentError?: (error: unknown) => boolean;
   private readonly onDiagnostic?: (line: string) => void;
+  private readonly onAuthRejected?: (context: 'hold' | 'reauth') => void;
   private readonly session: BleSession;
   private mac = '';
   private held = false;
@@ -220,6 +223,7 @@ export class BleLink {
     this.onStage = options.onStage;
     this.isPermanentError = options.isPermanentError;
     this.onDiagnostic = options.onDiagnostic;
+    this.onAuthRejected = options.onAuthRejected;
     // 会话层拿到的永远是这层代理：hold 期间它把 connect 变成幂等、把 disconnect
     // 变成空操作，于是 `BleSession` 不用知道自己是在常驻模式下工作。
     this.session = new BleSession({
@@ -502,11 +506,11 @@ export class BleLink {
     this.linkDiag(gen, 'authenticating', 'event=transport_connected');
     this.setState({ kind: 'authenticating', mac: this.mac });
     // 连上即认证：不发握手车端约 5 s 就断开。认证失败按退避重来。
-    await this.authenticateNow(gen);
+    await this.authenticateNow(gen, 'hold');
   }
 
   /** 用一条新材料做一次三段握手；失败时按连接掉线处理（重连会重新认证）。 */
-  private async authenticateNow(gen: number): Promise<void> {
+  private async authenticateNow(gen: number, context: 'hold' | 'reauth'): Promise<void> {
     if (!this.held || gen !== this.epoch || !this.transportOpen) return;
     this.authGen = gen;
     this.authenticated = false;
@@ -552,6 +556,9 @@ export class BleLink {
     }
     if (!ok) {
       this.linkDiag(gen, this.phase, `event=auth_failed reason=${diagnosticToken(failure)}`);
+      if (isBleAuthenticationRejectedError(failure)) {
+        try { this.onAuthRejected?.(context); } catch { /* 拒收通知失败不影响链路收尾 */ }
+      }
       await this.failConnection(gen, 'authentication_failed');
       return;
     }
@@ -576,7 +583,7 @@ export class BleLink {
     this.authenticated = false;
     this.linkDiag(gen, 'authenticating', 'event=reauth_start');
     this.setState({ kind: 'authenticating', mac: this.mac });
-    await this.authenticateNow(gen);
+    await this.authenticateNow(gen, 'reauth');
   }
 
   private abortAuth(reason: string): void {

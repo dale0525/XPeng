@@ -116,6 +116,10 @@ class LogScrubberTest {
             "refreshToken" to "rt_9f86d081884c7d65",
             "sData" to "c2VjcmV0LXNkYXRh",
             "authData" to "AUTH-0001020304",
+            "authDataList" to "AUTH-LIST-01020304",
+            "consumedDigests" to "digest-0102030405",
+            "payloadJson" to "payload-json-0102030405",
+            "bleVault" to "ble-vault-secret-010203",
             "verifyCode" to "a1b2c3d4",
             "cardNo" to "6222020200112345678",
             "privateKey" to "MIIEvQIBADANBg",
@@ -150,6 +154,36 @@ class LogScrubberTest {
         assertFalse(LogScrubber.scrubLine("plateNo=$plate").contains("B12345"))
         assertFalse(LogScrubber.scrubLine("uid=1234567890").contains("1234567890"))
         assertTrue(LogScrubber.scrubLine("uid=1234567890").contains("uid=***"))
+    }
+
+    @Test
+    fun bleVaultMaterialPathsAreRedacted() {
+        val hash = "0123456789abcdef".repeat(4)
+        val absolute = LogScrubber.scrubLine(
+            "vault file=/data/user/0/com.logiconsole.xpcarinfo/files/ble_materials/$hash.bin ok=1",
+        )
+        assertFalse("保险库文件名哈希仍原文：$absolute", absolute.contains(hash))
+        assertTrue(absolute, absolute.contains("/ble_materials/<redacted>.bin"))
+        assertTrue("尾部字段不该被连带擦掉：$absolute", absolute.contains("ok=1"))
+
+        val relative = LogScrubber.scrubLine("open ble_materials/$hash.bin done")
+        assertFalse("保险库文件名哈希仍原文：$relative", relative.contains(hash))
+        assertTrue(relative, relative.contains("ble_materials/<redacted>.bin"))
+        assertTrue(relative, relative.contains("done"))
+
+        // 新格式 `<16hex>_<64hex>.bin`（账号短标签 + 车哈希）同样整段脱敏。
+        val tag = "0123456789abcdef"
+        val newName = "${tag}_$hash.bin"
+        val newAbsolute = LogScrubber.scrubLine(
+            "vault file=/data/user/0/com.logiconsole.xpcarinfo/files/ble_materials/$newName ok=1",
+        )
+        assertFalse("新格式文件名标签或哈希仍原文：$newAbsolute", newAbsolute.contains(tag))
+        assertFalse("新格式文件名哈希仍原文：$newAbsolute", newAbsolute.contains(hash))
+        assertTrue(newAbsolute, newAbsolute.contains("/ble_materials/<redacted>.bin"))
+        assertTrue("尾部字段不该被连带擦掉：$newAbsolute", newAbsolute.contains("ok=1"))
+
+        val newRelative = LogScrubber.scrubLine("open ble_materials/$newName done")
+        assertEquals("open ble_materials/<redacted>.bin done", newRelative)
     }
 
     @Test
