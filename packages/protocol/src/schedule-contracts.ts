@@ -190,7 +190,7 @@ export type ScheduleRunStatus = 'success' | 'skipped' | 'needs_confirmation' | '
 /** 待人工确认动作的最终处置结果（防重放标记）。 */
 export type SchedulePendingOutcome = 'confirmed' | 'dismissed' | 'expired';
 
-const PENDING_SENSITIVE_KEY_RE = /token|password|passwd|passcode|secret|authorization|cookie|api[-_]?key|access[-_]?key|private[-_]?key|credential|otp|sms/i;
+const PENDING_SENSITIVE_KEY_RE = /token|password|passwd|passcode|secret|authorization|cookie|api[-_]?key|access[-_]?key|private[-_]?key|credential|otp|sms|ble[-_ ]?key|link[-_ ]?key|session[-_ ]?key|hmac[-_ ]?key|ssid/i;
 
 function sanitizePendingValue(value: unknown, depth: number): unknown {
   if (value === null || value === undefined) return null;
@@ -198,8 +198,12 @@ function sanitizePendingValue(value: unknown, depth: number): unknown {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') {
     const redacted = value
-      .replace(/(token|password|passwd|passcode|secret|authorization|api[-_]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+      .replace(
+        /(token|password|passwd|passcode|secret|authorization|api[-_]?key|ble[-_ ]?key|link[-_ ]?key|session[-_ ]?key|hmac[-_ ]?key|ssid)\s*[:=]\s*\S+/gi,
+        '$1=[redacted]',
+      )
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+      .replace(/XPBKTH\S*/gi, '[redacted]')
       .replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted]');
     return redacted.slice(0, 200);
   }

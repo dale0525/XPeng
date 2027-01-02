@@ -1472,6 +1472,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
       aiController.onVehicleChanged(next.vin);
       if (previousVin && previousVin !== next.vin) {
+        setPendingScheduleLink(null);
+        setPendingScheduleError(null);
+        setPendingScheduleBusy(false);
+        deepLinkSeqRef.current += 1;
         resetV3Materials('vehicle_change');
         void bumpScheduleEpoch('vehicle_switch')
           .then(() => syncScheduleAlarms())
@@ -1528,6 +1532,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     // 切车即隔离 AI 会话：清空上一辆车的对话/步骤/挂起确认（同 VIN 早退分支已在上面 return）。
     aiController.onVehicleChanged(next.vin);
     if (previousVin && previousVin !== next.vin) {
+      setPendingScheduleLink(null);
+      setPendingScheduleError(null);
+      setPendingScheduleBusy(false);
+      deepLinkSeqRef.current += 1;
       // 切车撤销全部定时任务在途授权，并刷新原生闹钟。
       void bumpScheduleEpoch('vehicle_switch')
         .then(() => syncScheduleAlarms())
@@ -2011,6 +2019,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   useEffect(() => {
     const prevSessionKind = prevSessionKindRef.current;
     prevSessionKindRef.current = session.kind;
+    if (session.kind === 'active') {
+      // 会话就绪后全量同步当前账号的定时任务闹钟（loading 阶段不得触发清空）。
+      void syncScheduleAlarms().catch(() => {});
+    }
     if (session.kind !== 'active') {
       // 冷启动/会话恢复中的瞬态（loading）不拆 BLE：此时会话还没确定，拆了会与随后
       // 恢复出的真实车辆切车形成「关蓝牙→开蓝牙」抖动（2026-12-20 12:32:36 实测
@@ -2412,7 +2424,6 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     });
     setScheduleStatusProvider(() => aiRuntimeContext.status);
     ensureScheduleRuntime();
-    void syncScheduleAlarms().catch(() => {});
     return () => {
       setScheduleVehicleProvider(null);
       setScheduleStatusProvider(null);

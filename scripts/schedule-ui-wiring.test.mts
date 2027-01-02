@@ -122,6 +122,7 @@ test('ScheduleEditorSheet 双模式、一句话草稿、动作能力裁剪、桩
   // 蓝牙私桩未绑定时引导；已绑定显示近车提示（两者均有分支）
   assert.match(editor, /pile && !boundPileMac/);
   assert.match(editor, /pile && boundPileMac/);
+  assert.match(editor, /testID="schedule-dry-run-error"/);
 });
 
 test('步间等待仅 5/10/15/30s，累计不超过 30s（纯逻辑 + 编辑器接线）', () => {
@@ -536,8 +537,27 @@ test('无死代码与账号隔离：无 registerScheduleCsprng/aiBoundPileMac，
   assert.doesNotMatch(store, /productionRandomBytes/);
   assert.doesNotMatch(app, /aiBoundPileMac/);
   assert.match(task, /installNativeScheduleCsprng\(\);/);
-  assert.match(task, /if \(session\.kind !== 'active'\)[\s\S]{0,220}syncNativeAlarms\(\[\]\)/);
+  const loadingAt = task.indexOf("if (session.kind === 'loading')");
+  const inactiveAt = task.indexOf("if (session.kind !== 'active')");
+  const clearAt = task.indexOf('return await syncNativeAlarms([]);');
+  assert.ok(loadingAt > 0 && inactiveAt > loadingAt && clearAt > inactiveAt, 'loading 分支必须在清空分支之前');
+  assert.match(
+    task.slice(loadingAt, inactiveAt),
+    /return null;/,
+    'loading 态必须直接返回，绝不可误清空原生闹钟',
+  );
   assert.match(task, /String\(task\.uid\) === currentUid/);
+  assert.match(task, /if \(sessionStore\.current\.kind === 'loading'\) await sessionStore\.init\(\);/);
+  assert.match(app, /if \(session\.kind === 'active'\)[\s\S]{0,160}syncScheduleAlarms\(\)/);
+  assert.doesNotMatch(app, /ensureScheduleRuntime\(\);\s*void syncScheduleAlarms\(\)/);
+  assert.match(
+    app,
+    /setPendingScheduleLink\(null\);\s*setPendingScheduleError\(null\);\s*setPendingScheduleBusy\(false\);\s*deepLinkSeqRef\.current \+= 1;\s*resetV3Materials\('vehicle_change'\);/,
+  );
+  assert.match(
+    app,
+    /setPendingScheduleLink\(null\);\s*setPendingScheduleError\(null\);\s*setPendingScheduleBusy\(false\);\s*deepLinkSeqRef\.current \+= 1;\s*\/\/ 切车撤销/,
+  );
   assert.match(app, /bumpScheduleEpoch\('logout'\)[\s\S]{0,120}syncScheduleAlarms\(\)/);
   assert.match(charger, /normalizePileMac\(named\.mac\) === boundMac|normalizedBoundMac === namedMac/);
   assert.match(charger, /!namedMac \|\| normalizedBoundMac !== namedMac/);

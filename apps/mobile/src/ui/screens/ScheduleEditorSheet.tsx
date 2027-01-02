@@ -1480,6 +1480,20 @@ export function ScheduleEditorSheet({
                   {dryRun.summary}
                 </Text>
               </ScrollView>
+              {errorText ? (
+                <View
+                  testID="schedule-dry-run-error"
+                  className="px-4 py-2"
+                  style={{ backgroundColor: theme.errorBg, borderTopWidth: 1, borderTopColor: theme.errorText }}>
+                  <Text
+                    className="text-[11px] font-label"
+                    style={{ color: theme.errorText }}
+                    numberOfLines={2}
+                    ellipsizeMode="tail">
+                    {errorText}
+                  </Text>
+                </View>
+              ) : null}
               <View
                 className="flex-row gap-2.5 px-4 py-3"
                 style={{ borderTopWidth: 1, borderTopColor: theme.hairline }}>

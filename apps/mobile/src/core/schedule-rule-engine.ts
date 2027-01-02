@@ -124,6 +124,7 @@ export interface ScheduleEngineStore {
   listLogs(): Promise<ScheduleRunLog[]>;
   updateLog?(id: string, patch: {
     status?: ScheduleRunStatus;
+    steps?: ScheduleRunStep[];
     skippedReason?: string;
     errorCode?: string;
     redactedSummary?: string;
@@ -1878,21 +1879,6 @@ export async function executeConfirmedPendingAction(
       : {};
   const now = input.now;
   const store = resolveScheduleEngineStore(deps.store);
-  let epoch = 0;
-  try {
-    const loaded = await store.getEpoch();
-    if (typeof loaded === 'number' && Number.isFinite(loaded) && loaded >= 0) {
-      epoch = Math.floor(loaded);
-    }
-  } catch {
-    epoch = 0;
-  }
-  let boundPileMac: string | null = null;
-  try {
-    boundPileMac = normalizePileMac((await store.getBoundPileMac()) ?? deps.boundPileMac ?? null);
-  } catch {
-    boundPileMac = normalizePileMac(deps.boundPileMac ?? null);
-  }
   const policy: SchedulePolicy = 'all';
   const fail = (errorCode: string, message: string): ConfirmedPendingActionOutcome => ({
     ok: false,
@@ -1902,6 +1888,22 @@ export async function executeConfirmedPendingAction(
     commandId,
     step: { commandId, status: 'failed', detail: message },
   });
+  let epoch: number;
+  try {
+    const loaded = await store.getEpoch();
+    if (typeof loaded !== 'number' || !Number.isFinite(loaded) || loaded < 0) {
+      return fail('E_EPOCH', '读取车辆代次失败，已拒绝确认执行');
+    }
+    epoch = Math.floor(loaded);
+  } catch {
+    return fail('E_EPOCH', '读取车辆代次失败，已拒绝确认执行');
+  }
+  let boundPileMac: string | null = null;
+  try {
+    boundPileMac = normalizePileMac((await store.getBoundPileMac()) ?? deps.boundPileMac ?? null);
+  } catch {
+    boundPileMac = normalizePileMac(deps.boundPileMac ?? null);
+  }
   const succeed = (message: string): ConfirmedPendingActionOutcome => ({
     ok: true,
     status: 'success',

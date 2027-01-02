@@ -395,6 +395,10 @@ export async function readBoundPileMac(): Promise<string | null> {
 export async function syncScheduleAlarms(now: number = Date.now()): Promise<ScheduleAlarmSyncResult | null> {
   try {
     const session = sessionStore.current;
+    if (session.kind === 'loading') {
+      // 冷启动会话恢复中：此时尚未确定账号，绝不能误清空原生闹钟。
+      return null;
+    }
     if (session.kind !== 'active') {
       // 登出/换号/会话失效：清空全部原生闹钟，绝不把上一账号的任务闹钟留在系统里。
       return await syncNativeAlarms([]);
@@ -411,6 +415,7 @@ export async function syncScheduleAlarms(now: number = Date.now()): Promise<Sche
 }
 
 async function prepareHeadlessVehicleForTask(task: ScheduleTask): Promise<void> {
+  if (sessionStore.current.kind === 'loading') await sessionStore.init();
   const session = sessionStore.current;
   if (session.kind !== 'active') return;
   if (String(session.session.uid) !== String(task.uid)) return;

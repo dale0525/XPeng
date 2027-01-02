@@ -211,7 +211,7 @@ function makeFakeStore(task: ScheduleTask | null, opts: {
     },
     async updateLog(
       id: string,
-      patch: Partial<Pick<ScheduleRunLog, 'status' | 'skippedReason' | 'errorCode' | 'redactedSummary' | 'pendingOutcome' | 'pendingResolvedAt'>>,
+      patch: Partial<Pick<ScheduleRunLog, 'status' | 'steps' | 'skippedReason' | 'errorCode' | 'redactedSummary' | 'pendingOutcome' | 'pendingResolvedAt'>>,
     ) {
       const index = logs.findIndex((item) => item.id === id);
       if (index < 0) return null;
@@ -1350,6 +1350,7 @@ function makeConfirmRuntime(
     sendCommand?: (def: { id: string }, timeoutMs: number, auth: unknown) => Promise<unknown>;
     pileRunner?: (request: unknown) => Promise<unknown>;
     boundPileMac?: string | null;
+    getEpoch?: () => Promise<number>;
   } = {},
 ) {
   const fake = makeFakeStore(task, {
@@ -1357,9 +1358,10 @@ function makeConfirmRuntime(
     logs: [log],
     ...(opts.boundPileMac !== undefined ? { boundPileMac: opts.boundPileMac } : {}),
   });
+  const store = opts.getEpoch ? { ...fake.store, getEpoch: opts.getEpoch } : fake.store;
   const sent: Array<{ id: string; auth: Record<string, unknown> }> = [];
   const runtime = createScheduleRuntime({
-    store: fake.store,
+    store,
     autoRegister: false,
     now: () => NOW + 1000,
     sessionStore: {
@@ -1414,10 +1416,10 @@ test('人工确认执行：approve=true 只执行唯一待确认动作，不改�
   const original = fake.logs.find((item) => item.id === log.id);
   assert.equal(original?.pendingOutcome, 'confirmed');
   assert.equal(original?.status, 'success');
-  const resultLogs = fake.logs.filter((item) => item.id !== log.id);
-  assert.equal(resultLogs.length, 1);
-  assert.equal(resultLogs[0]?.triggerSource, 'manual');
-  assert.equal(resultLogs[0]?.status, 'success');
+  assert.equal(original?.steps[0]?.status, 'success');
+  assert.equal(result.logId, log.id);
+  assert.equal(fake.logs.length, 1, '只回写原日志，不追加第二条同状态日志，避免重复卡片与配额双计');
+  assert.equal(fake.logs.filter((item) => item.id !== log.id).length, 0);
   // 防重放：同一 logId 第二次必须明确报错且不再下发。
   const replay = await runtime.confirmPendingAction({
     taskId: task.id,
@@ -1485,6 +1487,29 @@ test('人工确认执行：approve=false 取消不发任何指令，标记 dismi
   assert.equal(replay.ok, false);
   assert.equal(replay.errorCode, 'E_PENDING_ALREADY_RESOLVED');
   assert.equal(sent.length, 0);
+  runtime.dispose();
+});
+
+test('人工确认执行：getEpoch 抛错时 fail-closed 拒绝执行且不下发', async () => {
+  resetControlGate();
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id });
+  const { fake, runtime, sent } = makeConfirmRuntime(task, log, {
+    getEpoch: async () => {
+      throw new Error('storage down');
+    },
+  });
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'E_EPOCH');
+  assert.equal(sent.length, 0);
+  assert.equal(fake.logs.length, 1);
+  assert.equal(fake.logs[0]?.status, 'failed');
   runtime.dispose();
 });
 

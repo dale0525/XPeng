@@ -667,6 +667,7 @@ export async function appendScheduleLog(input: ScheduleRunLog): Promise<Schedule
 
 export interface ScheduleLogUpdate {
   status?: ScheduleRunStatus;
+  steps?: ScheduleRunStep[];
   skippedReason?: string;
   errorCode?: string;
   redactedSummary?: string;
@@ -688,6 +689,7 @@ export async function updateScheduleLog(
       {
         ...current,
         ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.steps !== undefined ? { steps: patch.steps } : {}),
         ...(patch.skippedReason !== undefined ? { skippedReason: patch.skippedReason } : {}),
         ...(patch.errorCode !== undefined ? { errorCode: patch.errorCode } : {}),
         ...(patch.redactedSummary !== undefined ? { redactedSummary: patch.redactedSummary } : {}),

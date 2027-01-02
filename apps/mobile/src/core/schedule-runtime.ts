@@ -13,7 +13,6 @@ import type { ToolEngineDeps, AiRuntimeConfigInput } from './ai/tool-engine.ts';
 import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
 import {
-  buildScheduleRunLog,
   createScheduleRuleEngine,
   executeConfirmedPendingAction,
   resolveScheduleEngineStore,
@@ -40,6 +39,7 @@ import {
   type ScheduleHeadlessPayload,
   type SchedulePendingOutcome,
   type ScheduleRunStatus,
+  type ScheduleRunStep,
   type ScheduleTask,
   type ScheduleTaskRunResult,
   type ScheduleTriggerSource,
@@ -300,6 +300,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     id: string,
     patch: {
       status?: ScheduleRunStatus;
+      steps?: ScheduleRunStep[];
       skippedReason?: string;
       errorCode?: string;
       redactedSummary?: string;
@@ -616,29 +617,22 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         deps: ruleDeps,
         now,
       });
-      let resultLogId: string | undefined;
-      try {
-        const resultLog = await store.appendLog(
-          buildScheduleRunLog({
-            task,
-            triggerSource: 'manual',
-            slot: `confirm:${fresh.id}`,
-            status: outcome.status,
-            steps: [outcome.step],
-            durationMs: Math.max(0, clock() - now),
-            summary: outcome.ok
-              ? `人工确认执行成功：${outcome.message}`
-              : `人工确认执行失败：${outcome.message}`,
-            createdAt: now,
-            ...(outcome.ok ? {} : { errorCode: outcome.errorCode ?? 'E_CONFIRM_FAILED' }),
-          }),
-        );
-        resultLogId = resultLog.id;
-      } catch {
-        // 结果日志写入失败不影响已执行的唯一动作；原日志已带消费标记。
+      const existingSteps = Array.isArray(fresh.steps) ? fresh.steps : [];
+      let pendingStepIndex = -1;
+      for (let index = existingSteps.length - 1; index >= 0; index -= 1) {
+        if (existingSteps[index]?.status === 'pending') {
+          pendingStepIndex = index;
+          break;
+        }
       }
+      const updatedSteps =
+        pendingStepIndex >= 0
+          ? existingSteps.map((step, index) => (index === pendingStepIndex ? outcome.step : step))
+          : [...existingSteps, outcome.step];
+      // 只回写原待确认日志为最终结果，不追加第二条同状态日志，避免重复卡片与日配额双计。
       await updateStoredLog(fresh.id, {
         status: outcome.status,
+        steps: updatedSteps,
         ...(outcome.ok ? {} : { errorCode: outcome.errorCode ?? 'E_CONFIRM_FAILED' }),
         redactedSummary: outcome.ok
           ? `人工确认执行：${outcome.message}`
@@ -651,7 +645,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         status: outcome.status,
         ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
         message: outcome.message,
-        ...(resultLogId ? { logId: resultLogId } : {}),
+        logId: fresh.id,
         originalLogId: fresh.id,
         pendingOutcome: 'confirmed',
       };
