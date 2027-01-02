@@ -12,13 +12,8 @@
 
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import { fromHex, toHex } from '@xpeng/protocol/src/bytes';
-import {
-  assertControlAllowed,
-  beginBleOperation,
-  writeBleOperationFrame,
-} from '@xpeng/protocol/src/ai-control-gate';
-import type { BleOperationGrant } from '@xpeng/protocol/src/ai-control-gate';
-import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
+import { beginBleOperation, writeBleOperationFrame } from '@xpeng/protocol/src/ai-control-gate';
+import type { BleOperationGrant, ControlAuthContext } from '@xpeng/protocol/src/ai-control-gate';
 import type { PileHandshakeMaterial, PileTransport } from '@xpeng/protocol/src/pile-session';
 import { PileSession, generateHandshakeMaterial } from '@xpeng/protocol/src/pile-session';
 import type { ScheduleControlAuth } from '@xpeng/protocol/src/schedule-contracts';
@@ -63,17 +58,30 @@ class PileNativeTransport implements PileTransport {
   private grant?: BleOperationGrant;
   private readonly nativeBridge: PileNative;
   private readonly emitter: PileEventEmitter;
+  private readonly scheduler: TimeoutScheduler;
   private queue: Uint8Array[] = [];
-
-  constructor(options: { bridge?: PileNative; emitter?: PileEventEmitter } = {}) {
-    this.nativeBridge = options.bridge ?? bridge;
-    this.emitter = options.emitter ?? new NativeEventEmitter(NativeModules.XpengBle);
-  }
-  private waiters: Array<{ resolve: (value: Uint8Array) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
+  private waiters: Array<{
+    resolve: (value: Uint8Array) => void;
+    reject: (error: Error) => void;
+    cancel: () => void;
+  }> = [];
   private subscription: { remove(): void } | null = null;
   private dropSubscription: { remove(): void } | null = null;
+  private readonly dropListeners = new Set<(reason: string) => void>();
+  private closed = false;
+
+  constructor(options: {
+    bridge?: PileNative;
+    emitter?: PileEventEmitter;
+    scheduler?: TimeoutScheduler;
+  } = {}) {
+    this.nativeBridge = options.bridge ?? bridge;
+    this.emitter = options.emitter ?? new NativeEventEmitter(NativeModules.XpengBle);
+    this.scheduler = resolveTimeoutScheduler(options.scheduler);
+  }
 
   async connect(mac: string, timeoutMs = 15000): Promise<void> {
+    if (this.closed) throw new Error('pile transport closed');
     this.mac = mac.toUpperCase();
     this.subscription = this.emitter.addListener('xpeng-ble-data', (value) => {
       const event = value as unknown as { mac: string; hex: string };
@@ -89,10 +97,17 @@ class PileNativeTransport implements PileTransport {
       for (const listener of this.dropListeners) listener(event.reason);
     });
     await this.nativeBridge.connectProfile(mac, PILE_SERVICE_UUID, null, null, PILE_WRITE_HANDLE, PILE_NOTIFY_HANDLE, false, timeoutMs);
+    if (this.closed) {
+      // 超时/取消后才落地的迟到连接：立即清理订阅并断开，严禁继续建会话。
+      this.subscription?.remove();
+      this.subscription = null;
+      this.dropSubscription?.remove();
+      this.dropSubscription = null;
+      this.dropListeners.clear();
+      await this.nativeBridge.disconnect(this.mac);
+      throw new Error('pile transport closed');
+    }
   }
-
-  /** Link-loss listeners; fired when the GATT link drops outside our control. */
-  private readonly dropListeners = new Set<(reason: string) => void>();
 
   onDrop(listener: (reason: string) => void): () => void {
     this.dropListeners.add(listener);
@@ -103,27 +118,33 @@ class PileNativeTransport implements PileTransport {
   setGrant(grant: BleOperationGrant | undefined) { this.grant = grant; }
 
   write(frame: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('pile transport closed'));
     const bridge = this.nativeBridge;
     const grant = this.grant;
+    if (!grant) return Promise.reject(new Error('pile transport 缺少操作授权，拒绝写帧'));
     if (grant) return writeBleOperationFrame(bridge, this.mac, toHex(frame), grant);
     return bridge.write(this.mac, toHex(frame));
   }
 
   nextNotification(timeoutMs = 5000): Promise<Uint8Array> {
+    if (this.closed) return Promise.reject(new Error('pile transport closed'));
     const queued = this.queue.shift();
     if (queued) return Promise.resolve(queued);
     return new Promise<Uint8Array>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((w) => w.timer !== timer);
+      const waiter = { resolve, reject, cancel: () => {} };
+      this.waiters.push(waiter);
+      waiter.cancel = this.scheduler.schedule(timeoutMs, () => {
+        this.waiters = this.waiters.filter((w) => w !== waiter);
         reject(new Error(`pile notification timeout after ${timeoutMs} ms`));
-      }, timeoutMs);
-      this.waiters.push({ resolve, reject, timer });
+      });
     });
   }
 
   async disconnect(): Promise<void> {
+    this.closed = true;
     this.grant?.finish();
     this.grant = undefined;
+    this.queue = [];
     this.failWaiters(new Error('pile transport closed'));
     this.subscription?.remove();
     this.subscription = null;
@@ -139,13 +160,15 @@ class PileNativeTransport implements PileTransport {
       this.queue.push(frame);
       return;
     }
-    clearTimeout(waiter.timer);
+    waiter.cancel();
     waiter.resolve(frame);
   }
 
   private failWaiters(error: Error) {
-    for (const waiter of this.waiters) clearTimeout(waiter.timer);
-    for (const waiter of this.waiters) waiter.reject(error);
+    for (const waiter of this.waiters) {
+      waiter.cancel();
+      waiter.reject(error);
+    }
     this.waiters = [];
   }
 }
@@ -210,6 +233,15 @@ export type PileCommandErrorCode =
   | 'E_MAC_MISMATCH'
   | 'E_TIMEOUT';
 
+/** 判定错误是否属于蓝牙权限缺失（原生权限拒绝或错误文案含权限关键字）。 */
+function isPilePermissionError(error: unknown): boolean {
+  if (!error) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string' && /permission/i.test(code)) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /permission|权限|BLUETOOTH_CONNECT/i.test(message);
+}
+
 /** 私桩无界面启停结构化错误（含稳定 code 与中文原因）。 */
 export class PileCommandError extends Error {
   readonly code: PileCommandErrorCode;
@@ -226,7 +258,7 @@ export interface RunPileCommandOptions {
   mac: string;
   action: PileCommandAction;
   /** 定时任务鉴权上下文（必须为 `origin: 'schedule'`）。 */
-  auth?: ControlAuthContext | ScheduleControlAuth | null;
+  auth?: ControlAuthContext | null;
   /** 已绑定常用私桩 MAC；缺省取 `auth.boundPileMac`。 */
   boundPileMac?: string | null;
   /** 可注入 fake BLE bridge（纯单测用）；缺省走原生 `NativeModules.XpengBle`。 */
@@ -341,28 +373,27 @@ export async function runPileCommand(options: RunPileCommandOptions): Promise<Pi
   const scheduleAuth: ScheduleControlAuth = { ...auth, boundPileMac: bound };
   const now = options.now ?? Date.now();
   const args = { mac: targetMac, action };
+  const scheduler = resolveTimeoutScheduler(options.scheduler);
   let grant: BleOperationGrant | undefined;
   let transport: PileNativeTransport | undefined;
   try {
-    assertControlAllowed(scheduleAuth, commandId, scheduleAuth.vin ?? null, now, {
-      uid: scheduleAuth.uid,
-      args,
-      boundPileMac: bound,
-      mac: targetMac,
-      epoch: scheduleAuth.epoch,
-    });
+    // 控制闸门统一校验：beginBleOperation 内部按 schedule + pile 渠道强制绑桩 MAC。
     grant = beginBleOperation({
       channel: 'pile',
       auth: scheduleAuth,
       commandId,
+      mac: targetMac,
       vin: scheduleAuth.vin ?? null,
       args,
       now,
     });
-    transport = new PileNativeTransport({ bridge: options.bridge, emitter: options.emitter });
+    transport = new PileNativeTransport({
+      bridge: options.bridge,
+      emitter: options.emitter,
+      scheduler,
+    });
     transport.setGrant(grant);
 
-    const scheduler = resolveTimeoutScheduler(options.scheduler);
     const timeoutMs = options.timeoutMs ?? 30_000;
     const connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
     const commandTimeoutMs = options.commandTimeoutMs ?? 5_000;
@@ -380,6 +411,15 @@ export async function runPileCommand(options: RunPileCommandOptions): Promise<Pi
       `定时启停私桩超时（${timeoutMs} ms）`,
     );
     return { ok: true, mac: targetMac, action, commandId };
+  } catch (error) {
+    if (error instanceof PileCommandError) throw error;
+    if (isPilePermissionError(error)) {
+      throw new PileCommandError(
+        'E_PERMISSION',
+        '缺少蓝牙权限，无法连接私桩（请授予附近设备/蓝牙权限）',
+      );
+    }
+    throw error;
   } finally {
     grant?.revoke();
     if (transport) await transport.disconnect().catch(() => {});

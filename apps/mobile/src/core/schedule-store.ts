@@ -48,6 +48,8 @@ export interface ScheduleStoreDeps {
   storageRemove(key: string): Promise<void>;
   now(): number;
   createRedactor?(salt?: string): DiagnosticRedactor;
+  /** 可注入 CSPRNG（缺省用 globalThis.crypto.getRandomValues）。 */
+  randomBytes?(byteLength: number): Uint8Array;
 }
 
 interface NativeScheduleHost {
@@ -64,6 +66,7 @@ interface ResolvedDeps {
   storageRemove(key: string): Promise<void>;
   now(): number;
   createRedactor(): DiagnosticRedactor;
+  randomBytes?(byteLength: number): Uint8Array;
 }
 
 let nativeHostCache: NativeScheduleHost | null | undefined;
@@ -86,7 +89,8 @@ let redactorInstance: DiagnosticRedactor | null = null;
 
 function runtime(): ResolvedDeps {
   const override = depsOverride;
-  const host = override ? null : loadNativeHost();
+  // 始终解析原生宿主：局部注入未提供的字段仍回落原生实现，避免误清宿主。
+  const host = loadNativeHost();
   const nativeStorage = host?.native;
   const nativeGet = nativeStorage?.storageGet ? nativeStorage.storageGet.bind(nativeStorage) : null;
   const nativeSet = nativeStorage?.storageSet ? nativeStorage.storageSet.bind(nativeStorage) : null;
@@ -102,6 +106,7 @@ function runtime(): ResolvedDeps {
       override?.storageRemove ?? (nativeRemove ? (key) => nativeRemove(key) : async () => {}),
     now: override?.now ?? (() => Date.now()),
     createRedactor: () => makeRedactor(),
+    ...(override?.randomBytes ? { randomBytes: override.randomBytes } : {}),
   };
 }
 
@@ -130,19 +135,27 @@ async function safeGet(key: string): Promise<string | null> {
   }
 }
 
-async function safeSet(key: string, value: string): Promise<void> {
+/** 严格写盘：失败抛 `E_STORAGE_WRITE`，绝不静默吞掉（调用方 fail-closed）。 */
+async function writeSet(key: string, value: string): Promise<void> {
   try {
     await runtime().storageSet(key, value);
-  } catch {
-    // 存储失败静默：读路径回落安全默认值（策略 deny / 空列表），不阻断后台执行器。
+  } catch (error) {
+    throw new ScheduleStoreError(
+      'E_STORAGE_WRITE',
+      `写入定时任务存储失败（${key}）：${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
-async function safeRemove(key: string): Promise<void> {
+/** 严格删除：失败抛 `E_STORAGE_WRITE`。 */
+async function writeRemove(key: string): Promise<void> {
   try {
     await runtime().storageRemove(key);
-  } catch {
-    // 同上。
+  } catch (error) {
+    throw new ScheduleStoreError(
+      'E_STORAGE_WRITE',
+      `删除定时任务存储失败（${key}）：${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
@@ -172,7 +185,7 @@ async function getSchedulePolicyInner(): Promise<SchedulePolicy> {
 export async function setSchedulePolicy(policy: unknown): Promise<SchedulePolicy> {
   return runExclusive(async () => {
     const normalized = normalizeSchedulePolicy(policy);
-    await safeSet(StorageKey.schedulePolicy, normalized);
+    await writeSet(StorageKey.schedulePolicy, normalized);
     return normalized;
   });
 }
@@ -186,14 +199,29 @@ export interface ScheduleExternalTriggerConfig {
   token: string;
 }
 
+/** 生成 16 字节密码学随机 token（32 位 hex）；禁用 Math.random 兜底。 */
 function generateToken(): string {
-  let out = '';
-  while (out.length < 32) {
-    out += Math.floor(Math.random() * 0x100000000)
-      .toString(16)
-      .padStart(8, '0');
+  const deps = runtime();
+  let bytes: Uint8Array;
+  if (deps.randomBytes) {
+    bytes = deps.randomBytes(16);
+  } else {
+    const cryptoObj = (
+      globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }
+    ).crypto;
+    if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+      throw new ScheduleStoreError('E_NO_CSPRNG', '缺少安全随机源，无法生成外部触发令牌');
+    }
+    const buf = new Uint8Array(16);
+    cryptoObj.getRandomValues(buf);
+    bytes = buf;
   }
-  return out.slice(0, 32);
+  if (!bytes || bytes.length < 16) {
+    throw new ScheduleStoreError('E_NO_CSPRNG', '安全随机源返回字节不足，拒绝生成弱令牌');
+  }
+  let out = '';
+  for (let i = 0; i < 16; i += 1) out += (bytes[i]! & 0xff).toString(16).padStart(2, '0');
+  return out;
 }
 
 function parseExternalTrigger(raw: string | null): ScheduleExternalTriggerConfig {
@@ -228,7 +256,7 @@ export async function setExternalTriggerConfig(patch: {
     let token = patch.token !== undefined ? String(patch.token ?? '').trim() : current.token;
     if (enabled && !token) token = generateToken();
     const next: ScheduleExternalTriggerConfig = { enabled: enabled && token.length > 0, token };
-    await safeSet(StorageKey.scheduleExternalTrigger, JSON.stringify(next));
+    await writeSet(StorageKey.scheduleExternalTrigger, JSON.stringify(next));
     return next;
   });
 }
@@ -238,7 +266,7 @@ export async function rotateExternalTriggerToken(): Promise<ScheduleExternalTrig
   return runExclusive(async () => {
     const current = await getExternalTriggerConfigInner();
     const next: ScheduleExternalTriggerConfig = { enabled: current.enabled, token: generateToken() };
-    await safeSet(StorageKey.scheduleExternalTrigger, JSON.stringify(next));
+    await writeSet(StorageKey.scheduleExternalTrigger, JSON.stringify(next));
     return next;
   });
 }
@@ -278,14 +306,14 @@ export async function setBoundPileMac(mac: string | null | undefined): Promise<s
   return runExclusive(async () => {
     const raw = typeof mac === 'string' ? mac.trim() : '';
     if (!raw) {
-      await safeRemove(StorageKey.pileMac);
+      await writeRemove(StorageKey.pileMac);
       return null;
     }
     const normalized = normalizePileMac(raw);
     if (!normalized) {
       throw new ScheduleStoreError('E_INVALID_MAC', `蓝牙 MAC 地址格式非法：${raw}`);
     }
-    await safeSet(StorageKey.pileMac, normalized);
+    await writeSet(StorageKey.pileMac, normalized);
     return normalized;
   });
 }
@@ -313,9 +341,24 @@ function validateTask(task: ScheduleTask): void {
   if (typeof task.id !== 'string' || !task.id.trim()) {
     throw new ScheduleStoreError('E_INVALID_TASK', '定时任务缺少 id');
   }
+  const rawMode = (task as { mode?: unknown }).mode;
+  if (rawMode !== 'rule' && rawMode !== 'agent') {
+    throw new ScheduleStoreError('E_INVALID_TASK', `定时任务模式非法：${String(rawMode)}`);
+  }
   if (task.mode === 'rule') {
     if (!Array.isArray(task.actions)) {
       throw new ScheduleStoreError('E_INVALID_TASK', '固定规则缺少动作列表');
+    }
+    for (const action of task.actions) {
+      if (
+        !action ||
+        typeof action !== 'object' ||
+        Array.isArray(action) ||
+        typeof action.commandId !== 'string' ||
+        !action.commandId.trim()
+      ) {
+        throw new ScheduleStoreError('E_INVALID_TASK', '固定规则动作缺少有效 commandId');
+      }
     }
     const waitCheck = validateScheduleActionWaits(task.actions);
     if (!waitCheck.ok) {
@@ -355,9 +398,13 @@ export async function saveScheduleTask(task: ScheduleTask): Promise<ScheduleTask
     if (!Number.isFinite(stored.updatedAt)) stored.updatedAt = now;
     const tasks = await listScheduleTasksInner();
     const index = tasks.findIndex((item) => item.id === stored.id);
+    const previous = index >= 0 ? tasks[index]! : null;
     if (index >= 0) tasks[index] = stored;
     else tasks.push(stored);
-    await safeSet(StorageKey.scheduleTasks, JSON.stringify(tasks));
+    await writeSet(StorageKey.scheduleTasks, JSON.stringify(tasks));
+    if (previous && taskGrantRelevantChanged(previous, stored)) {
+      revokeScheduleGrants({ taskId: stored.id });
+    }
     return stored;
   });
 }
@@ -369,7 +416,7 @@ export async function deleteScheduleTask(id: string): Promise<boolean> {
     const next = tasks.filter((task) => task.id !== id);
     const removed = next.length !== tasks.length;
     if (removed) {
-      await safeSet(StorageKey.scheduleTasks, JSON.stringify(next));
+      await writeSet(StorageKey.scheduleTasks, JSON.stringify(next));
       revokeScheduleGrants({ taskId: id });
     }
     return removed;
@@ -382,8 +429,22 @@ export async function deleteScheduleTask(id: string): Promise<boolean> {
 
 const SLOT_RETENTION_MS = SCHEDULE_LOG_RETENTION_DAYS * 24 * 3600_000;
 
+/** 无碰撞槽位键：`JSON.stringify([taskId, slot, vin])`（消除 `|` 拼接歧义）。 */
 function slotKey(taskId: string, slot: string, vin: string): string {
-  return `${taskId}|${slot}|${vin}`;
+  return JSON.stringify([taskId, slot, vin]);
+}
+
+/** 任务更新是否影响在途授权（禁用 / 模式 / 动作 / 提示词变化）。 */
+function taskGrantRelevantChanged(previous: ScheduleTask, next: ScheduleTask): boolean {
+  if (previous.mode !== next.mode) return true;
+  if (previous.enabled !== false && next.enabled === false) return true;
+  const prevActions = previous.mode === 'rule' ? previous.actions : null;
+  const nextActions = next.mode === 'rule' ? next.actions : null;
+  if (JSON.stringify(prevActions) !== JSON.stringify(nextActions)) return true;
+  const prevPrompt = previous.mode === 'agent' ? previous.prompt : '';
+  const nextPrompt = next.mode === 'agent' ? next.prompt : '';
+  if (prevPrompt !== nextPrompt) return true;
+  return false;
 }
 
 function parseSlots(raw: string | null): Record<string, number> {
@@ -416,20 +477,22 @@ export async function claimScheduleSlot(input: {
     }
     if (slots[key] !== undefined) return false;
     slots[key] = now;
-    await safeSet(StorageKey.scheduleSlots, JSON.stringify(slots));
+    await writeSet(StorageKey.scheduleSlots, JSON.stringify(slots));
     return true;
   });
 }
 
-/** 查询槽位是否已被认领（不修改存储）。 */
+/** 查询槽位是否已被认领（不修改存储；超过 7 天视为已释放）。 */
 export async function isScheduleSlotClaimed(input: {
   taskId: string;
   slot: string;
   vin: string;
 }): Promise<boolean> {
   return runExclusive(async () => {
+    const now = runtime().now();
     const slots = parseSlots(await safeGet(StorageKey.scheduleSlots));
-    return slots[slotKey(String(input.taskId), String(input.slot), String(input.vin))] !== undefined;
+    const claimedAt = slots[slotKey(String(input.taskId), String(input.slot), String(input.vin))];
+    return claimedAt !== undefined && claimedAt >= now - SLOT_RETENTION_MS;
   });
 }
 
@@ -437,22 +500,54 @@ export async function isScheduleSlotClaimed(input: {
 // 脱敏日志环（200 条 / 7 天）
 // ---------------------------------------------------------------------------
 
-/** 额外擦除：通用蓝牙密钥键名、裸 hex 密钥、`XPBKTH` base64 密钥（redactor.text 之外兜底）。 */
+/**
+ * 键值感知擦除：同时覆盖 JSON 引号键（`"bleKey":"..."`）、裸键与
+ * `key=value` / `key value`，值支持带空格的双/单引号串与未引号 token。
+ */
+function scrubKeyedValues(text: string, keyPattern: string, label: (key: string) => string): string {
+  const re = new RegExp(
+    `(?:(?:"|')(${keyPattern})(?:"|')\\s*[:=]?\\s*|\\b(${keyPattern})\\b\\s*[:=]?\\s*)` +
+      `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;}\\]]+)`,
+    'gi',
+  );
+  return text.replace(re, (_match, quotedKey: string | undefined, bareKey: string | undefined) =>
+    label(String(quotedKey ?? bareKey ?? '')),
+  );
+}
+
+/** 额外擦除：通用蓝牙密钥键名、`XPBKTH` base64 密钥、带空格引号值、空格分隔 API Key 与裸经纬度对。 */
 function scrubExtraSensitive(text: string): string {
   let out = text;
+  out = scrubKeyedValues(
+    out,
+    'ble[ _-]?key|bluetooth[ _-]?key|link[ _-]?key|pair[ _-]?key|secret[ _-]?key|private[ _-]?key|auth[ _-]?key|session[ _-]?key|hmac[ _-]?key|key[ _-]?mac',
+    () => 'blekey:***',
+  );
+  // 不依赖 `\b` 前边界：`XPBKTH` 可能紧贴其他 base64 字符/引号。
+  out = out.replace(/XPBKTH[A-Za-z0-9+/=_-]+/g, 'blekey:***');
+  // 仅擦除精确 32/64 位独立 hex 密钥（16/32 字节），不使用过宽的 `[hex]{32,}`
+  // 以免误伤正常 BLE 帧等长 hex。
   out = out.replace(
-    /\b(?:bleKey|ble_key|bluetoothKey|bluetooth_key|linkKey|link_key|pairKey|pair_key|secretKey|secret_key|privateKey|private_key)\b\s*[:=]?\s*["']?[^"'\s,;]+["']?/gi,
+    /(?<![0-9A-Za-z])(?:[0-9A-Fa-f]{64}|[0-9A-Fa-f]{32})(?![0-9A-Za-z])/g,
     'blekey:***',
   );
-  out = out.replace(/\bXPBKTH[A-Za-z0-9+/=_-]+/g, 'blekey:***');
-  out = out.replace(/\b[0-9A-Fa-f]{32,}\b/g, 'blekey:***');
-  out = out.replace(
-    /\b(?:ssid|wifiSsid|wifiName|wifi_name)\b\s*[:=]?\s*["']?[^"'\s,;]+["']?/gi,
-    'ssid:***',
+  out = scrubKeyedValues(out, 'ssid|wifi[ _-]?ssid|wifi[ _-]?name', () => 'ssid:***');
+  out = scrubKeyedValues(out, 'api[ _-]?key', () => 'apikey:***');
+  out = scrubKeyedValues(
+    out,
+    'lat|latitude|lng|lon|longitude',
+    (key) => `${key.toLowerCase()}:***`,
   );
+  // 裸经纬度对（合法范围且 ≥3 位小数，避免误伤普通版本号/金额）。
   out = out.replace(
-    /\b(lat|latitude|lng|lon|longitude)\b\s*[:=]?\s*-?\d+(?:\.\d+)?/gi,
-    '$1:***',
+    /(-?\d{1,3}\.\d{3,})\s*[,，]\s*(-?\d{1,3}\.\d{3,})/g,
+    (match, latRaw: string, lonRaw: string) => {
+      const lat = Number(latRaw);
+      const lon = Number(lonRaw);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return match;
+      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return match;
+      return 'coord:***';
+    },
   );
   return out;
 }
@@ -540,28 +635,35 @@ export async function appendScheduleLog(input: ScheduleRunLog): Promise<Schedule
   return runExclusive(async () => {
     const now = runtime().now();
     const entry = buildLogEntry(input, now);
-    const existing = parseLogs(await safeGet(StorageKey.scheduleLogs));
     const cutoff = now - SCHEDULE_LOG_RETENTION_DAYS * 24 * 3600_000;
+    if (entry.createdAt < cutoff) {
+      throw new ScheduleStoreError('E_LOG_EXPIRED', '日志已超过 7 天保留窗口，跳过落盘');
+    }
+    const existing = parseLogs(await safeGet(StorageKey.scheduleLogs));
     const merged = [...existing, entry].filter((log) => log.createdAt >= cutoff);
     const trimmed = merged.slice(-SCHEDULE_MAX_LOGS);
-    await safeSet(StorageKey.scheduleLogs, JSON.stringify(trimmed));
+    await writeSet(StorageKey.scheduleLogs, JSON.stringify(trimmed));
     return entry;
   });
 }
 
-/** 列出执行日志（按写入顺序，旧的在前）。 */
+/** 列出执行日志（按写入顺序，旧的在前；仅返回 7 天窗口内记录）。 */
 export async function listScheduleLogs(): Promise<ScheduleRunLog[]> {
   return runExclusive(() => listScheduleLogsInner());
 }
 
 async function listScheduleLogsInner(): Promise<ScheduleRunLog[]> {
-  return parseLogs(await safeGet(StorageKey.scheduleLogs));
+  const now = runtime().now();
+  const cutoff = now - SCHEDULE_LOG_RETENTION_DAYS * 24 * 3600_000;
+  return parseLogs(await safeGet(StorageKey.scheduleLogs)).filter(
+    (log) => log.createdAt >= cutoff,
+  );
 }
 
 /** 清空执行日志。 */
 export async function clearScheduleLogs(): Promise<void> {
   return runExclusive(async () => {
-    await safeRemove(StorageKey.scheduleLogs);
+    await writeRemove(StorageKey.scheduleLogs);
   });
 }
 
@@ -589,15 +691,16 @@ export async function bumpScheduleEpoch(reason: 'vehicle_switch' | 'logout' | st
   return runExclusive(async () => {
     const current = await getScheduleEpochInner();
     const next = current + 1;
-    await safeSet(StorageKey.scheduleEpoch, String(next));
+    // 先立即撤销在途授权（即便随后写盘失败也已 fail-closed）。
     revokeAllScheduleGrants();
+    await writeSet(StorageKey.scheduleEpoch, String(next));
     const raw = await safeGet(StorageKey.scheduleRevocations);
     const parsed = parseJson(raw);
     const list = Array.isArray(parsed)
       ? (parsed as Array<Record<string, unknown>>).filter((item) => item && typeof item === 'object')
       : [];
     list.push({ epoch: next, reason: String(reason), at: runtime().now() });
-    await safeSet(StorageKey.scheduleRevocations, JSON.stringify(list.slice(-20)));
+    await writeSet(StorageKey.scheduleRevocations, JSON.stringify(list.slice(-20)));
     return next;
   });
 }

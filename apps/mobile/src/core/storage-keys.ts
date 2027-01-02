@@ -83,10 +83,8 @@ export const StorageKey = {
   scheduleExternalTrigger: 'schedule.externalTrigger',
   /** 当前账号/车辆代次 epoch；切车/登出递增使旧授权立即失效。 */
   scheduleEpoch: 'schedule.epoch',
-  /** 已撤销的定时任务授权 ID 列表（持久化撤销记录）。 */
+  /** 切车/登出递增 epoch 的撤销审计记录（{epoch, reason, at}，环形保留最近 20 条）。 */
   scheduleRevocations: 'schedule.revocations',
-  /** 持久化的定时任务授权快照（跨重启审计/撤销用）。 */
-  scheduleGrants: 'schedule.grants',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */

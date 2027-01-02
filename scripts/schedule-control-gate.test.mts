@@ -885,6 +885,7 @@ test('schedule BLE 出口：拒 summon/ble-v3，绑桩 pile 与 ble-v2 低风险
     channel: 'pile',
     auth,
     commandId: 'pile.start',
+    mac: PILE_MAC,
     vin: VIN,
     args: { mac: PILE_MAC, action: 'start' },
     now: BASE_TIME,
@@ -892,7 +893,7 @@ test('schedule BLE 出口：拒 summon/ble-v3，绑桩 pile 与 ble-v2 低风险
   assert.equal(grant.origin, 'schedule');
   assert.equal(grant.channel, 'pile');
   assert.equal(grant.isAgent, false);
-  assert.equal(grant.nextFrameAllowance(), null);
+  assert.equal(grant.nextFrameAllowance(BASE_TIME + 1), null);
   assert.equal(grant.isActive(BASE_TIME + 1), true);
   await writeBleOperationFrame(bridge, PILE_MAC, '7e05', grant, BASE_TIME + 1);
   grant.finish();
@@ -929,7 +930,6 @@ test('runPileCommand：start/stop 成功直连并 finally 断开', { skip: !hasR
       bridge: env.bridge,
       emitter: env.emitter,
       scheduler: scheduler.scheduler,
-      now: BASE_TIME,
       handshakeMaterial: HANDSHAKE,
     });
     assert.deepEqual(result, {
@@ -965,7 +965,6 @@ test('runPileCommand：桩回执 7f03 01 拒绝时抛错并断开', { skip: !has
         bridge: env.bridge,
         emitter: env.emitter,
         scheduler: scheduler.scheduler,
-        now: BASE_TIME,
         handshakeMaterial: HANDSHAKE,
       }),
     /桩拒绝了命令/,
@@ -985,7 +984,6 @@ test('runPileCommand：缺权限/未绑 MAC/不匹配/非法参数均 fail-close
     bridge: env.bridge,
     emitter: env.emitter,
     scheduler: scheduler.scheduler,
-    now: BASE_TIME,
     handshakeMaterial: HANDSHAKE,
   };
 
@@ -1062,7 +1060,6 @@ test('runPileCommand：并发单实例锁报 E_BUSY', { skip: !hasRegisterHooks 
     bridge: env.bridge,
     emitter: env.emitter,
     scheduler: scheduler.scheduler,
-    now: BASE_TIME,
     handshakeMaterial: HANDSHAKE,
   };
 
@@ -1096,12 +1093,14 @@ test('runPileCommand：超时抛 E_TIMEOUT 且必 disconnect 释放链路与锁'
     bridge: env.bridge,
     emitter: env.emitter,
     scheduler: scheduler.scheduler,
-    now: BASE_TIME,
     handshakeMaterial: HANDSHAKE,
   });
   await waitFor(() => env.writeCalls.length >= 1);
-  assert.equal(scheduler.timers.length, 1);
-  assert.equal(scheduler.timers[0]?.delayMs, 30_000);
+  // P1-2：整体超时 + 通知等待均接入注入的 TimeoutScheduler（不再用 JS setTimeout）。
+  const overallTimer = scheduler.timers.find((timer) => timer.delayMs === 30_000);
+  const notifyTimer = scheduler.timers.find((timer) => timer.delayMs === 5_000);
+  assert.ok(overallTimer, '应调度整体 30s 超时定时器');
+  assert.ok(notifyTimer, '下一帧通知等待应调度 5s 定时器');
   scheduler.fire();
 
   await assert.rejects(
@@ -1124,9 +1123,347 @@ test('runPileCommand：超时抛 E_TIMEOUT 且必 disconnect 释放链路与锁'
     bridge: env2.bridge,
     emitter: env2.emitter,
     scheduler: scheduler2.scheduler,
-    now: BASE_TIME,
     handshakeMaterial: HANDSHAKE,
   });
   assert.equal(result.ok, true);
   assert.equal(result.commandId, 'pile.stop');
+});
+
+// ---------------------------------------------------------------------------
+// 盲审 P0/P1/P2 对抗性回归
+// ---------------------------------------------------------------------------
+
+test('P0-1 schedule BLE 出口：错 MAC、非启停指令、ble-v2 私桩动作均硬拒且零桥调用', async () => {
+  resetControlGate();
+  const auth = scheduleAuth({ policy: 'all', mode: 'rule' });
+  const calls: string[] = [];
+  const bridge = {
+    async write(mac: string, hex: string) {
+      calls.push(`write:${mac}:${hex}`);
+    },
+    async writeWithOrigin(mac: string, hex: string, origin: string) {
+      calls.push(`origin:${origin}:${mac}:${hex}`);
+    },
+  };
+
+  // 目标 MAC 与 boundPileMac 不一致（之前未透传 mac 导致直写）。
+  await expectAsyncGateError(
+    () =>
+      performBleWrite({
+        channel: 'pile',
+        bridge,
+        mac: OTHER_MAC,
+        hex: '7e03',
+        auth,
+        commandId: 'pile.start',
+        args: { mac: PILE_MAC, action: 'start' },
+      }),
+    'forbidden',
+  );
+
+  // pile 渠道非 pile.start/stop（未绑桩也不得放行）。
+  const deniedAuth = scheduleAuth({ policy: 'deny', mode: 'rule', boundPileMac: null });
+  await expectAsyncGateError(
+    () =>
+      authorizedBleWrite(
+        { channel: 'pile', auth: deniedAuth, commandId: 'hvac.on', mac: PILE_MAC },
+        async () => {
+          calls.push('unexpected-pile-write');
+        },
+      ),
+    'forbidden',
+  );
+  // ble-v2 渠道禁止 pile.*。
+  await expectAsyncGateError(
+    () =>
+      authorizedBleWrite(
+        { channel: 'ble-v2', auth, commandId: 'pile.start', mac: PILE_MAC },
+        async () => {
+          calls.push('unexpected-v2-pile-write');
+        },
+      ),
+    'forbidden',
+  );
+
+  // beginBleOperation：缺 mac / 错 mac / 非启停指令 / ble-v2 + pile.* 均拒。
+  expectGateError(
+    () =>
+      beginBleOperation({
+        channel: 'pile',
+        auth,
+        commandId: 'pile.start',
+        vin: VIN,
+        args: { mac: PILE_MAC, action: 'start' },
+        now: BASE_TIME,
+      }),
+    'forbidden',
+  );
+  expectGateError(
+    () =>
+      beginBleOperation({
+        channel: 'pile',
+        auth,
+        commandId: 'pile.stop',
+        mac: OTHER_MAC,
+        vin: VIN,
+        args: { mac: PILE_MAC, action: 'stop' },
+        now: BASE_TIME,
+      }),
+    'forbidden',
+  );
+  expectGateError(
+    () =>
+      beginBleOperation({
+        channel: 'pile',
+        auth,
+        commandId: 'pile.connect',
+        mac: PILE_MAC,
+        vin: VIN,
+        args: { mac: PILE_MAC, action: 'start' },
+        now: BASE_TIME,
+      }),
+    'forbidden',
+  );
+  expectGateError(
+    () =>
+      beginBleOperation({
+        channel: 'ble-v2',
+        auth,
+        commandId: 'pile.start',
+        mac: PILE_MAC,
+        vin: VIN,
+        args: { mac: PILE_MAC, action: 'start' },
+        now: BASE_TIME,
+      }),
+    'forbidden',
+  );
+  assert.equal(calls.length, 0, '硬拒时绝不触发桥写帧');
+});
+
+test('P0-1 schedule grant 写帧前先经 nextFrameAllowance：撤销/过期/超帧预算均零写出', async () => {
+  resetControlGate();
+  const auth = scheduleAuth({ policy: 'all', mode: 'rule' });
+  const calls: string[] = [];
+  const bridge = {
+    async write(mac: string, hex: string) {
+      calls.push(`write:${mac}:${hex}`);
+    },
+  };
+
+  const revoked = beginBleOperation({
+    channel: 'pile',
+    auth,
+    commandId: 'pile.start',
+    mac: PILE_MAC,
+    vin: VIN,
+    args: { mac: PILE_MAC, action: 'start' },
+    now: BASE_TIME,
+  });
+  revoked.revoke();
+  await expectAsyncGateError(
+    () => writeBleOperationFrame(bridge, PILE_MAC, '7e03', revoked, BASE_TIME + 1),
+    'cancelled',
+  );
+
+  const expired = beginBleOperation({
+    channel: 'pile',
+    auth,
+    commandId: 'pile.start',
+    mac: PILE_MAC,
+    vin: VIN,
+    args: { mac: PILE_MAC, action: 'start' },
+    now: BASE_TIME,
+  });
+  await expectAsyncGateError(
+    () => writeBleOperationFrame(bridge, PILE_MAC, '7e03', expired, BASE_TIME + 30_000),
+    'confirmation_expired',
+  );
+
+  const budget = beginBleOperation({
+    channel: 'pile',
+    auth,
+    commandId: 'pile.start',
+    mac: PILE_MAC,
+    vin: VIN,
+    args: { mac: PILE_MAC, action: 'start' },
+    now: BASE_TIME,
+    maxFrames: 1,
+  });
+  await writeBleOperationFrame(bridge, PILE_MAC, '7e03', budget, BASE_TIME + 1);
+  await expectAsyncGateError(
+    () => writeBleOperationFrame(bridge, PILE_MAC, '7e04', budget, BASE_TIME + 2),
+    'blocked',
+  );
+  assert.deepEqual(calls, [`write:${PILE_MAC}:7e03`]);
+});
+
+test('P1-3 normalizeArgs：循环引用抛结构化错误，__proto__ 不与 {} 同哈希', () => {
+  resetControlGate();
+  const circular: Record<string, unknown> = { a: 1 };
+  circular.self = circular;
+  expectGateError(() => grantFor({ args: circular }), 'blocked', /循环引用/);
+
+  // JSON.parse 生成的 __proto__ 自有属性不得污染归一化结果。
+  const protoArgs = JSON.parse('{"__proto__":{"evil":1}}') as Record<string, unknown>;
+  const grant = grantFor({ commandId: 'door.unlock', args: {}, now: 0 });
+  expectGateError(
+    () =>
+      assertControlAllowed(scheduleAuth({ grant }), 'door.unlock', VIN, 1000, {
+        uid: UID,
+        args: protoArgs,
+      }),
+    'confirmation_required',
+    /参数不匹配/,
+  );
+});
+
+test('P2-1 issueScheduleGrant 拒绝空 uid/vin/commandId 与非法 epoch；verify 校验 epoch/taskId 一致性', () => {
+  resetControlGate();
+  for (const bad of [{ uid: '  ' }, { vin: '' }, { commandId: '   ' }]) {
+    expectGateError(() => grantFor(bad), 'blocked', /签发定时任务授权失败/);
+  }
+  for (const badEpoch of [NaN, Infinity, -1, Number.NEGATIVE_INFINITY]) {
+    expectGateError(() => grantFor({ epoch: badEpoch }), 'blocked', /epoch/);
+  }
+
+  // auth.epoch 与 context.epoch 不一致（即使 grant.epoch 与 context 一致）。
+  const epochGrant = grantFor({ epoch: 1, now: 0 });
+  expectGateError(
+    () =>
+      assertControlAllowed(scheduleAuth({ epoch: 0, grant: epochGrant }), 'door.unlock', VIN, 1000, {
+        uid: UID,
+        args: {},
+        epoch: 1,
+      }),
+    'confirmation_required',
+    /发起者 epoch/,
+  );
+
+  // auth.taskId 与 grant.taskId 不一致。
+  const taskGrant = grantFor({ taskId: 'task-a', now: 0 });
+  expectGateError(
+    () =>
+      assertControlAllowed(
+        scheduleAuth({ grant: taskGrant, taskId: 'task-b' }),
+        'door.unlock',
+        VIN,
+        1000,
+        { uid: UID, args: {} },
+      ),
+    'confirmation_required',
+    /任务不匹配/,
+  );
+});
+
+test('runPileCommand：connectProfile 权限拒绝映射 E_PERMISSION、必断链并释放锁', { skip: !hasRegisterHooks }, async () => {
+  resetControlGate();
+  assert.ok(pileModule);
+  const env = createFakePileEnv();
+  env.bridge.connectProfile = async (mac: string) => {
+    env.connectCalls.push(mac);
+    const error = new Error('BLUETOOTH_CONNECT permission denied: 缺少蓝牙权限');
+    (error as { code?: string }).code = 'E_PERMISSION';
+    throw error;
+  };
+  const scheduler = createFakeScheduler();
+  await assert.rejects(
+    () =>
+      pileModule.runPileCommand({
+        mac: PILE_MAC,
+        action: 'start',
+        auth: scheduleAuth(),
+        bridge: env.bridge,
+        emitter: env.emitter,
+        scheduler: scheduler.scheduler,
+        handshakeMaterial: HANDSHAKE,
+      }),
+    (error: unknown) =>
+      error instanceof pileModule.PileCommandError &&
+      error.code === 'E_PERMISSION' &&
+      /权限/.test(error.message),
+  );
+  assert.deepEqual(env.disconnectCalls, [PILE_MAC]);
+  assert.equal(env.listenerCount(), 0);
+  assert.equal(scheduler.timers.every((timer) => timer.cancelled), true);
+
+  // 锁已释放：下一次正常操作可成功。
+  const env2 = createFakePileEnv();
+  const scheduler2 = createFakeScheduler();
+  const result = await pileModule.runPileCommand({
+    mac: PILE_MAC,
+    action: 'start',
+    auth: scheduleAuth(),
+    bridge: env2.bridge,
+    emitter: env2.emitter,
+    scheduler: scheduler2.scheduler,
+    handshakeMaterial: HANDSHAKE,
+  });
+  assert.equal(result.ok, true);
+});
+
+test('P1-2 runPileCommand：单步通知等待走注入 scheduler（5s）并可超时断链', { skip: !hasRegisterHooks }, async () => {
+  resetControlGate();
+  assert.ok(pileModule);
+  const env = createFakePileEnv();
+  env.mode = 'hang';
+  const scheduler = createFakeScheduler();
+  const pending = pileModule.runPileCommand({
+    mac: PILE_MAC,
+    action: 'start',
+    auth: scheduleAuth(),
+    bridge: env.bridge,
+    emitter: env.emitter,
+    scheduler: scheduler.scheduler,
+    handshakeMaterial: HANDSHAKE,
+  });
+  await waitFor(() => env.writeCalls.length >= 1);
+  const notifyTimer = scheduler.timers.find((timer) => timer.delayMs === 5_000);
+  assert.ok(notifyTimer, '通知等待必须走注入的 TimeoutScheduler');
+  notifyTimer.run();
+  await assert.rejects(() => pending, /pile notification timeout after 5000 ms/);
+  assert.deepEqual(env.disconnectCalls, [PILE_MAC]);
+  assert.equal(env.listenerCount(), 0);
+  const overall = scheduler.timers.find((timer) => timer.delayMs === 30_000);
+  assert.equal(overall?.cancelled, true);
+});
+
+test('P1-2 runPileCommand：超时后迟到的 connectProfile 落地不得写出僵尸帧', { skip: !hasRegisterHooks }, async () => {
+  resetControlGate();
+  assert.ok(pileModule);
+  const env = createFakePileEnv();
+  let resolveConnect: (() => void) | null = null;
+  env.bridge.connectProfile = async (mac: string) => {
+    env.connectCalls.push(mac);
+    await new Promise<void>((resolve) => {
+      resolveConnect = resolve;
+    });
+  };
+  const scheduler = createFakeScheduler();
+  const pending = pileModule.runPileCommand({
+    mac: PILE_MAC,
+    action: 'start',
+    auth: scheduleAuth(),
+    bridge: env.bridge,
+    emitter: env.emitter,
+    scheduler: scheduler.scheduler,
+    handshakeMaterial: HANDSHAKE,
+  });
+  await waitFor(() => env.connectCalls.length >= 1);
+  const overall = scheduler.timers.find((timer) => timer.delayMs === 30_000);
+  assert.ok(overall);
+  overall.run();
+  await assert.rejects(
+    () => pending,
+    (error: unknown) =>
+      error instanceof pileModule.PileCommandError && error.code === 'E_TIMEOUT',
+  );
+  assert.equal(env.writeCalls.length, 0);
+  assert.equal(env.listenerCount(), 0);
+
+  // 迟到连接落地：transport 已 closed，必须立即清理并拒绝，严禁继续写帧。
+  assert.ok(resolveConnect);
+  resolveConnect();
+  await waitFor(() => env.disconnectCalls.length >= 2);
+  assert.equal(env.writeCalls.length, 0, '迟到连接不得写出僵尸帧');
+  assert.equal(env.listenerCount(), 0);
 });

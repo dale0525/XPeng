@@ -238,6 +238,14 @@ test('短等待：仅允许 5/10/15/30 秒且单规则累计 ≤ 30s', () => {
   assert.match(badStep.reason ?? '', /5\/10\/15\/30/);
   const nonArray = validateScheduleActionWaits(null as unknown as []);
   assert.equal(nonArray.ok, false);
+
+  // P2-3：拒绝非对象元素与缺少有效 commandId 的动作项
+  const nullElem = validateScheduleActionWaits([null] as unknown as []);
+  assert.equal(nullElem.ok, false);
+  const missingCommand = validateScheduleActionWaits([{ waitSeconds: 5 }] as unknown as []);
+  assert.equal(missingCommand.ok, false);
+  assert.match(missingCommand.reason ?? '', /commandId/);
+  assert.equal(normalizePileMac(':::aa--bb::ccddeeff---'), null);
 });
 
 test('StorageKey 与协议导出接缝齐备', () => {
@@ -249,7 +257,7 @@ test('StorageKey 与协议导出接缝齐备', () => {
   assert.equal(StorageKey.scheduleExternalTrigger, 'schedule.externalTrigger');
   assert.equal(StorageKey.scheduleEpoch, 'schedule.epoch');
   assert.equal(StorageKey.scheduleRevocations, 'schedule.revocations');
-  assert.equal(StorageKey.scheduleGrants, 'schedule.grants');
+  assert.equal((StorageKey as Record<string, unknown>).scheduleGrants, undefined);
   const indexSrc = readFileSync(join(ROOT, 'packages/protocol/src/index.ts'), 'utf8');
   assert.match(indexSrc, /export \* from '\.\/schedule-contracts\.ts'/);
 });
@@ -454,6 +462,24 @@ test('规则 CRUD：保存校验短等待、更新不重复、删除撤销在途
     () => saveScheduleTask(makeRuleTask({ id: '' })),
     (error: unknown) => error instanceof ScheduleStoreError && error.code === 'E_INVALID_TASK',
   );
+  await assert.rejects(
+    () =>
+      saveScheduleTask({
+        ...makeRuleTask({ id: 'bad-mode' }),
+        mode: 'bogus',
+      } as unknown as RuleScheduleTask),
+    (error: unknown) =>
+      error instanceof ScheduleStoreError &&
+      error.code === 'E_INVALID_TASK' &&
+      /模式非法/.test(error.message),
+  );
+  await assert.rejects(
+    () =>
+      saveScheduleTask(
+        makeRuleTask({ id: 'bad-command', actions: [{ commandId: '   ' }] }),
+      ),
+    (error: unknown) => error instanceof ScheduleStoreError && error.code === 'E_INVALID_TASK',
+  );
 
   // AI 任务
   const agentTask = makeAgentTask();
@@ -513,8 +539,13 @@ test('槽位幂等：同 taskId+slot+vin 重复认领被拒、并发仅一个成
   ]);
   assert.equal(results.filter(Boolean).length, 1);
 
-  // 超过 7 天后旧槽位释放，可重新认领
+  // P2-2：`|` 拼接碰撞不再互相影响
+  assert.equal(await claimScheduleSlot({ taskId: 'a|b', slot: 'c', vin: VIN }), true);
+  assert.equal(await claimScheduleSlot({ taskId: 'a', slot: 'b|c', vin: VIN }), true);
+
+  // 超过 7 天后旧槽位释放，可重新认领（读路径同步视为释放）
   advance(8 * 24 * 3600_000);
+  assert.equal(await isScheduleSlotClaimed(input), false);
   assert.equal(await claimScheduleSlot(input), true);
 });
 
@@ -524,13 +555,13 @@ test('脱敏日志：白名单字段落盘、额外字段丢弃、明文敏感�
     ...makeLog({
       taskTitle: '解锁 LDC61A2A1NG123456 粤B12345 13800138000',
       redactedSummary:
-        'VIN LDC61A2A1NG123456 车牌 粤B12345 手机 13800138000 坐标 lat 22.5431 lon 114.0579 ssid MyHomeWiFi apiKey sk-live-abcdef1234567890 bleKey myblekeysecret bluetoothKey=XPBKTHABCDEF1234567890== hex 0123456789abcdef0123456789abcdef',
+        'VIN LDC61A2A1NG123456 车牌 粤B12345 手机 13800138000 坐标 lat 22.5431 lon 114.0579 ssid MyHomeWiFi apiKey sk-live-abcdef1234567890 bleKey myblekeysecret bluetoothKey=XPBKTHABCDEF1234567890== hex 0123456789abcdef0123456789abcdef JSON {"bleKey":"JSON_BLE_SECRET_999"} bleKey="space secret token" ssid "My Home WiFi" apiKey plain-api-key-12345 loc 22.54312, 114.05791',
       steps: [
         {
           commandId: 'door.unlock',
           status: 'success',
           detail:
-            'phone 13800138000 bleKey myblekeysecret 0123456789abcdef0123456789abcdef01234567',
+            'phone 13800138000 bleKey myblekeysecret bluetoothKey=0123456789abcdef0123456789abcdef01234567',
         },
       ],
       skippedReason: '车主手机 13800138000 不在附近',
@@ -575,10 +606,19 @@ test('脱敏日志：白名单字段落盘、额外字段丢弃、明文敏感�
     'myblekeysecret',
     'XPBKTHABCDEF1234567890',
     '0123456789abcdef0123456789abcdef',
+    'JSON_BLE_SECRET_999',
+    'space secret token',
+    'My Home WiFi',
+    'plain-api-key-12345',
+    '22.54312',
+    '114.05791',
     'SHOULD_NOT_PERSIST',
   ]) {
     assert.ok(!storedRaw.includes(secret), `日志不应包含明文 ${secret}`);
   }
+  assert.ok(storedRaw.includes('blekey:***'));
+  assert.ok(storedRaw.includes('ssid:***'));
+  assert.ok(storedRaw.includes('coord:***'));
 
   // 最小字段：未提供可选字段时不落盘
   const minimal = await appendScheduleLog({
@@ -762,5 +802,236 @@ test('epoch：切车/登出递增并撤销在途 grant，旧 epoch 立即失效'
     () => assertControlAllowed(staleAuth, 'door.unlock', VIN, BASE_TIME + 100, { uid: UID, args: {} }),
     (error: unknown) =>
       error instanceof ControlGateError && error.code === 'confirmation_required',
+  );
+});
+
+test('P0-2 脱敏兜底：JSON 蓝牙密钥、多词引号值、空格 API Key、裸坐标与 XPBKTH 均擦除', async () => {
+  const { fake, getNow } = setupStore();
+  const entry = await appendScheduleLog(
+    makeLog({
+      id: 'log-p0-2',
+      createdAt: getNow(),
+      redactedSummary: [
+        JSON.stringify({ bleKey: 'MY_SECRET_BLE_KEY' }),
+        'bleKey="space secret"',
+        'ssid "My Home WiFi"',
+        'apiKey plainApiKeyToken123',
+        'loc 22.54312, 114.05791',
+        'XPBKTHsecretTokenValue',
+      ].join(' | '),
+    }),
+  );
+  const storedRaw = fake.map.get(StorageKey.scheduleLogs) ?? '';
+  for (const secret of [
+    'MY_SECRET_BLE_KEY',
+    'space secret',
+    'My Home WiFi',
+    'plainApiKeyToken123',
+    '22.54312',
+    '114.05791',
+    'XPBKTHsecretTokenValue',
+  ]) {
+    assert.ok(!storedRaw.includes(secret), `不应泄漏 ${secret}`);
+  }
+  assert.ok(!storedRaw.includes('XPBKTH'));
+  assert.match(entry.redactedSummary, /blekey:\*\*\*/);
+});
+
+test('P1-1 外部触发 token 使用 CSPRNG，禁用 Math.random', async () => {
+  // 注入确定性 CSPRNG。
+  {
+    const fake = createFakeStorage();
+    __resetScheduleStoreForTest();
+    resetControlGate();
+    __setScheduleStoreDepsForTest({
+      storageGet: fake.storageGet,
+      storageSet: fake.storageSet,
+      storageRemove: fake.storageRemove,
+      now: () => BASE_TIME,
+      createRedactor: () => createRedactor('schedule-test-salt'),
+      randomBytes: (byteLength: number) => {
+        assert.equal(byteLength, 16);
+        return new Uint8Array(16).fill(0xab);
+      },
+    });
+    const config = await setExternalTriggerConfig({ enabled: true });
+    assert.equal(config.token, 'ab'.repeat(16));
+    assert.equal(await verifyExternalTriggerToken(config.token), true);
+  }
+  // 随机源字节不足：拒绝生成弱 token。
+  {
+    const fake = createFakeStorage();
+    __resetScheduleStoreForTest();
+    __setScheduleStoreDepsForTest({
+      storageGet: fake.storageGet,
+      storageSet: fake.storageSet,
+      storageRemove: fake.storageRemove,
+      now: () => BASE_TIME,
+      randomBytes: () => new Uint8Array(8),
+    });
+    await assert.rejects(
+      () => setExternalTriggerConfig({ enabled: true }),
+      (error: unknown) => error instanceof ScheduleStoreError && error.code === 'E_NO_CSPRNG',
+    );
+  }
+  // 缺省使用 globalThis.crypto：即使 Math.random 被禁也能生成 32 位 hex。
+  {
+    setupStore();
+    const originalRandom = Math.random;
+    Math.random = () => {
+      throw new Error('Math.random 不得用于生成鉴权 token');
+    };
+    try {
+      const config = await setExternalTriggerConfig({ enabled: true });
+      assert.match(config.token, /^[0-9a-f]{32}$/);
+      assert.equal(await verifyExternalTriggerToken(config.token), true);
+    } finally {
+      Math.random = originalRandom;
+    }
+  }
+});
+
+test('P1-4 写盘失败抛 E_STORAGE_WRITE（fail-closed）且串行队列可恢复', async () => {
+  __resetScheduleStoreForTest();
+  resetControlGate();
+  const fake = createFakeStorage();
+  let failSet = true;
+  __setScheduleStoreDepsForTest({
+    storageGet: fake.storageGet,
+    storageSet: async (key: string, value: string) => {
+      if (failSet) throw new Error('disk full');
+      await fake.storageSet(key, value);
+    },
+    storageRemove: fake.storageRemove,
+    now: () => BASE_TIME,
+    createRedactor: () => createRedactor('schedule-test-salt'),
+  });
+
+  const isStorageWrite = (error: unknown) =>
+    error instanceof ScheduleStoreError &&
+    error.code === 'E_STORAGE_WRITE' &&
+    /写入定时任务存储失败/.test(error.message);
+
+  await assert.rejects(() => setSchedulePolicy('all'), isStorageWrite);
+  assert.equal(await getSchedulePolicy(), 'deny');
+  await assert.rejects(() => setBoundPileMac('AA:BB:CC:DD:EE:FF'), isStorageWrite);
+  assert.equal(await getBoundPileMac(), null);
+  await assert.rejects(() => saveScheduleTask(makeRuleTask()), isStorageWrite);
+  assert.deepEqual(await listScheduleTasks(), []);
+  await assert.rejects(
+    () => claimScheduleSlot({ taskId: 't', slot: 's', vin: VIN }),
+    isStorageWrite,
+  );
+  await assert.rejects(() => appendScheduleLog(makeLog({ createdAt: BASE_TIME })), isStorageWrite);
+  await assert.rejects(() => setExternalTriggerConfig({ enabled: true }), isStorageWrite);
+  await assert.rejects(() => bumpScheduleEpoch('logout'), isStorageWrite);
+
+  // 串行队列在任务抛错后恢复：恢复写盘后同一队列可继续成功。
+  failSet = false;
+  assert.equal(await setSchedulePolicy('all'), 'all');
+  assert.equal(await getSchedulePolicy(), 'all');
+  assert.equal(await claimScheduleSlot({ taskId: 't', slot: 's', vin: VIN }), true);
+});
+
+test('P2-1 saveScheduleTask 禁用或修改动作时撤销该任务在途 grant', async () => {
+  setupStore();
+  const baseTask = makeRuleTask({ id: 'task-revoke' });
+  await saveScheduleTask(baseTask);
+  const makeAuth = (grant: ReturnType<typeof issueScheduleGrant>) => ({
+    origin: 'schedule' as const,
+    mode: 'rule' as const,
+    policy: 'all' as const,
+    uid: UID,
+    vin: VIN,
+    epoch: 0,
+    grant,
+  });
+  const issue = () =>
+    issueScheduleGrant({
+      uid: UID,
+      vin: VIN,
+      epoch: 0,
+      commandId: 'door.unlock',
+      args: {},
+      mode: 'rule',
+      taskId: 'task-revoke',
+      now: BASE_TIME,
+    });
+
+  // 仅改标题：不撤销，凭证仍可用。
+  const g1 = issue();
+  await saveScheduleTask({ ...baseTask, title: '改名' });
+  assert.doesNotThrow(() =>
+    assertControlAllowed(makeAuth(g1), 'door.unlock', VIN, BASE_TIME + 100, {
+      uid: UID,
+      args: {},
+    }),
+  );
+
+  // 禁用：撤销在途 grant。
+  const g2 = issue();
+  await saveScheduleTask({ ...baseTask, title: '改名', enabled: false });
+  assert.throws(
+    () =>
+      assertControlAllowed(makeAuth(g2), 'door.unlock', VIN, BASE_TIME + 100, {
+        uid: UID,
+        args: {},
+      }),
+    (error: unknown) =>
+      error instanceof ControlGateError && error.code === 'confirmation_required',
+  );
+
+  // 修改动作：撤销在途 grant。
+  await saveScheduleTask({
+    ...baseTask,
+    enabled: true,
+    actions: [{ commandId: 'light.flash', waitSeconds: 5 }],
+  });
+  const g3 = issue();
+  await saveScheduleTask({
+    ...baseTask,
+    enabled: true,
+    actions: [{ commandId: 'hvac.on', waitSeconds: 10 }],
+  });
+  assert.throws(
+    () =>
+      assertControlAllowed(makeAuth(g3), 'door.unlock', VIN, BASE_TIME + 100, {
+        uid: UID,
+        args: {},
+      }),
+    (error: unknown) =>
+      error instanceof ControlGateError && error.code === 'confirmation_required',
+  );
+});
+
+test('P2-2 日志 7 天窗口：旧 createdAt 拒绝落盘、读路径过滤过期记录', async () => {
+  const { fake, advance, getNow } = setupStore();
+  const fresh = await appendScheduleLog(makeLog({ id: 'fresh', createdAt: getNow() }));
+  assert.equal(fresh.id, 'fresh');
+
+  // 超过 7 天后补发旧 createdAt：明确拒绝，不伪造已落盘。
+  advance(SCHEDULE_LOG_RETENTION_DAYS * 24 * 3600_000 + 1000);
+  await assert.rejects(
+    () => appendScheduleLog(makeLog({ id: 'stale', createdAt: BASE_TIME })),
+    (error: unknown) =>
+      error instanceof ScheduleStoreError &&
+      error.code === 'E_LOG_EXPIRED' &&
+      /7 天/.test(error.message),
+  );
+  assert.deepEqual(await listScheduleLogs(), []);
+
+  // 读路径直接过滤存储中的过期记录。
+  const now = getNow();
+  fake.map.set(
+    StorageKey.scheduleLogs,
+    JSON.stringify([
+      makeLog({ id: 'old', createdAt: now - 8 * 24 * 3600_000 }),
+      makeLog({ id: 'new', createdAt: now }),
+    ]),
+  );
+  const logs = await listScheduleLogs();
+  assert.deepEqual(
+    logs.map((log) => log.id),
+    ['new'],
   );
 });

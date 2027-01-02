@@ -255,18 +255,27 @@ function fnv1a(text: string): number {
   return hash >>> 0;
 }
 
-/** 递归归一化参数：对象键排序、数值有限化、undefined → null，保证键序无关。 */
-function normalizeArgs(value: unknown): unknown {
+/** 递归归一化参数：对象键排序、数值有限化、undefined → null，保证键序无关。
+ * 使用无原型对象避免 `__proto__` 键改写原型，并用 `WeakSet` 检测循环引用。 */
+function normalizeArgs(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (value === null || value === undefined) return null;
   const type = typeof value;
   if (type === 'number') return Number.isFinite(value as number) ? value : null;
   if (type === 'string' || type === 'boolean') return value;
-  if (Array.isArray(value)) return value.map((item) => normalizeArgs(item));
   if (type === 'object') {
-    const source = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(source).sort()) out[key] = normalizeArgs(source[key]);
-    return out;
+    if (seen.has(value as object)) {
+      throw new ControlGateError('blocked', '参数包含循环引用，拒绝处理');
+    }
+    seen.add(value as object);
+    try {
+      if (Array.isArray(value)) return value.map((item) => normalizeArgs(item, seen));
+      const source = value as Record<string, unknown>;
+      const out: Record<string, unknown> = Object.create(null);
+      for (const key of Object.keys(source).sort()) out[key] = normalizeArgs(source[key], seen);
+      return out;
+    } finally {
+      seen.delete(value as object);
+    }
   }
   return String(value);
 }
@@ -371,11 +380,18 @@ export interface IssueScheduleGrantInput {
  */
 export function issueScheduleGrant(input: IssueScheduleGrantInput): ScheduleGrant {
   const now = input.now ?? Date.now();
-  const uid = String(input.uid);
-  const vin = String(input.vin);
-  const commandId = String(input.commandId);
+  const uid = typeof input.uid === 'string' ? input.uid.trim() : String(input.uid ?? '').trim();
+  if (!uid) throw new ControlGateError('blocked', '签发定时任务授权失败：uid 不能为空');
+  const vin = typeof input.vin === 'string' ? input.vin.trim() : '';
+  if (!vin) throw new ControlGateError('blocked', '签发定时任务授权失败：vin 不能为空');
+  const commandId =
+    typeof input.commandId === 'string' ? input.commandId.trim() : '';
+  if (!commandId) throw new ControlGateError('blocked', '签发定时任务授权失败：commandId 不能为空');
+  if (typeof input.epoch !== 'number' || !Number.isFinite(input.epoch) || input.epoch < 0) {
+    throw new ControlGateError('blocked', '签发定时任务授权失败：epoch 必须是非负有限数值');
+  }
+  const epoch = input.epoch;
   const argsHash = canonicalArgsHash(input.args ?? {});
-  const epoch = Number.isFinite(input.epoch) ? input.epoch : 0;
   scheduleGrantSeq += 1;
   const grantId = `sg_${fnv1a(`${uid}|${vin}|${epoch}|${commandId}|${argsHash}|${input.mode}|${now}|${scheduleGrantSeq}`).toString(16).padStart(8, '0')}${scheduleGrantSeq.toString(16)}`;
   const ttl =
@@ -450,6 +466,12 @@ function verifyScheduleAccess(
   if (auth.vin != null && vin != null && String(auth.vin) !== String(vin)) {
     throw new ControlGateError('confirmation_required', `发起者 VIN 与目标车辆不匹配：${commandId}`);
   }
+  if (auth.epoch != null && context.epoch != null && auth.epoch !== context.epoch) {
+    throw new ControlGateError(
+      'confirmation_required',
+      `发起者 epoch 与当前车辆代次不匹配：${commandId}`,
+    );
+  }
   const policy = normalizeSchedulePolicy(auth.policy);
   const evaluation = evaluateScheduleRisk(commandId, policy, auth.mode, {
     boundPileMac: context.boundPileMac ?? auth.boundPileMac,
@@ -469,6 +491,9 @@ function verifyScheduleAccess(
   }
   if (grant.commandId !== commandId) {
     throw new ControlGateError('confirmation_required', '定时任务授权凭证与动作不匹配');
+  }
+  if (auth.taskId != null && grant.taskId != null && auth.taskId !== grant.taskId) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与任务不匹配');
   }
   const targetUid = context.uid ?? auth.uid;
   if (targetUid == null || String(grant.uid) !== String(targetUid)) {
@@ -704,10 +729,52 @@ export function consumeBleWriteNonce(nonce: string, now: number = Date.now()): v
 /** BLE 写帧物理渠道。 */
 export type BleWriteChannel = 'ble-v2' | 'summon' | 'pile' | 'ble-v3';
 
+/**
+ * 定时任务 BLE 渠道统一约束：
+ * - summon / ble-v3 永久禁止；
+ * - pile 渠道仅允许已绑定常用私桩的 pile.start / pile.stop，且目标 MAC 非空并与
+ *   boundPileMac 一致；
+ * - ble-v2 渠道禁止任何 pile.* 动作。
+ */
+function assertScheduleBleChannelAllowed(
+  scheduleAuth: ScheduleControlAuth,
+  channel: BleWriteChannel,
+  commandId: string | undefined,
+  mac: string | null | undefined,
+  verb: '写帧' | '发起操作' = '写帧',
+): void {
+  if (channel === 'summon' || channel === 'ble-v3') {
+    throw new ControlGateError('forbidden', `定时任务不可通过 ${channel} 渠道${verb}`);
+  }
+  const id = typeof commandId === 'string' ? commandId.trim() : '';
+  if (channel === 'pile') {
+    if (id !== 'pile.start' && id !== 'pile.stop') {
+      throw new ControlGateError(
+        'forbidden',
+        `定时任务私桩渠道仅允许 pile.start / pile.stop，禁止：${id || '空动作'}`,
+      );
+    }
+    const bound = normalizePileMac(scheduleAuth.boundPileMac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝执行私桩写帧（禁止后台盲扫）');
+    }
+    const target = normalizePileMac(mac);
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝写帧');
+    }
+    return;
+  }
+  if (channel === 'ble-v2' && id.startsWith('pile.')) {
+    throw new ControlGateError('forbidden', `定时任务 ble-v2 渠道禁止执行私桩动作：${id}`);
+  }
+}
+
 /** BLE 写帧请求。 */
 export interface BleWriteRequest {
   channel: BleWriteChannel;
   auth?: ControlAuthContext | null;
+  /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
+  mac?: string | null;
   /** v2 通道的动作 id（提供时会再走一次 `assertControlAllowed`，敏感动作需凭证）。 */
   commandId?: string;
   vin?: string | null;
@@ -739,9 +806,13 @@ export async function authorizedBleWrite<T>(
   if (origin === 'schedule') {
     const scheduleAuth = auth as ScheduleControlAuth;
     const now = request.now ?? Date.now();
-    if (request.channel === 'summon' || request.channel === 'ble-v3') {
-      throw new ControlGateError('forbidden', `定时任务不可通过 ${request.channel} 渠道写帧`);
-    }
+    assertScheduleBleChannelAllowed(
+      scheduleAuth,
+      request.channel,
+      request.commandId,
+      request.mac,
+      '写帧',
+    );
     assertControlAllowed(
       scheduleAuth,
       request.commandId ?? '',
@@ -751,6 +822,7 @@ export async function authorizedBleWrite<T>(
         uid: scheduleAuth.uid,
         args: request.args,
         boundPileMac: scheduleAuth.boundPileMac,
+        mac: request.mac,
       },
     );
     return write(null);
@@ -827,6 +899,7 @@ export async function performBleWrite(request: PerformBleWriteRequest): Promise<
         channel: request.channel,
         auth,
         commandId: request.commandId,
+        mac,
         vin: request.vin,
         args: request.args,
         writeNonce: request.writeNonce,
@@ -872,6 +945,8 @@ export interface BeginBleOperationRequest {
   auth?: ControlAuthContext | null;
   /** 稳定命令 id（agent 必填；human 忽略）。风险分级与凭证绑定的键。 */
   commandId?: string;
+  /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
+  mac?: string | null;
   vin?: string | null;
   args?: Record<string, unknown>;
   now?: number;
@@ -944,9 +1019,13 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
   if (origin === 'schedule') {
     const scheduleAuth = auth as ScheduleControlAuth;
     const now = request.now ?? Date.now();
-    if (channel === 'summon' || channel === 'ble-v3') {
-      throw new ControlGateError('forbidden', `定时任务不可通过 ${channel} 渠道发起操作`);
-    }
+    assertScheduleBleChannelAllowed(
+      scheduleAuth,
+      channel,
+      request.commandId,
+      request.mac,
+      '发起操作',
+    );
     assertControlAllowed(
       scheduleAuth,
       request.commandId ?? '',
@@ -956,6 +1035,7 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
         uid: scheduleAuth.uid,
         args: request.args,
         boundPileMac: scheduleAuth.boundPileMac,
+        mac: request.mac,
       },
     );
     const state: BleGrantState = {
@@ -969,7 +1049,22 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
       origin,
       channel,
       isAgent: false,
-      nextFrameAllowance: () => null,
+      nextFrameAllowance(at?: number): string | null {
+        const time = at ?? Date.now();
+        if (!state.active) throw new ControlGateError('cancelled', 'BLE 操作授权已结束或撤销');
+        if (time >= state.expiresAt) {
+          state.active = false;
+          activeGrantStates.delete(state);
+          throw new ControlGateError('confirmation_expired', 'BLE 操作授权已过期');
+        }
+        if (state.maxFrames > 0 && state.frames >= state.maxFrames) {
+          state.active = false;
+          activeGrantStates.delete(state);
+          throw new ControlGateError('blocked', 'BLE 操作超出授权帧预算');
+        }
+        state.frames += 1;
+        return null;
+      },
       finish(): void {
         state.active = false;
         activeGrantStates.delete(state);
@@ -1053,12 +1148,19 @@ export async function writeBleOperationFrame(
   grant: BleOperationGrant,
   now?: number,
 ): Promise<void> {
-  if (!grant.isAgent) {
+  if (grant.origin === 'human') {
     await bridge.write(mac, hex);
     return;
   }
   // 由 grant 统一判定：已结束/撤销 → cancelled，过期 → confirmation_expired，超预算 → blocked。
   const allowance = grant.nextFrameAllowance(now);
+  if (grant.origin === 'schedule') {
+    await bridge.write(mac, hex);
+    return;
+  }
+  if (grant.origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝写帧');
+  }
   if (!bridge.writeWithOrigin) {
     throw new ControlGateError('blocked', '原生 BLE 桥缺少 writeWithOrigin，拒绝 agent 写帧');
   }

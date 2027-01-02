@@ -36,15 +36,17 @@ export function normalizeSchedulePolicy(raw: unknown): SchedulePolicy {
   return raw === 'rules_only' || raw === 'all' || raw === 'deny' ? raw : DEFAULT_SCHEDULE_POLICY;
 }
 
-/** 规范化蓝牙 MAC：接受 `:`/`-`/无分隔，输出大写冒号分隔；非法返回 null。 */
+/** 规范化蓝牙 MAC：严格匹配冒号/短横线/纯 12 位 hex 三种标准格式，输出大写冒号分隔；非法返回 null。 */
 export function normalizePileMac(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const compact = trimmed.replace(/[:-]/g, '');
-  if (!/^[0-9a-fA-F]{12}$/.test(compact)) return null;
+  const isColon = /^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$/.test(trimmed);
+  const isDash = /^[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}$/.test(trimmed);
+  const isPlain = /^[0-9a-fA-F]{12}$/.test(trimmed);
+  if (!isColon && !isDash && !isPlain) return null;
+  const compact = trimmed.replace(/[:-]/g, '').toUpperCase();
   return compact
-    .toUpperCase()
     .match(/.{2}/g)!
     .join(':');
 }
@@ -89,9 +91,15 @@ export function validateScheduleActionWaits(
   }
   let totalWaitMs = 0;
   for (const action of actions) {
-    const wait = validateScheduleWaitSeconds(action?.waitSeconds);
+    if (!action || typeof action !== 'object' || Array.isArray(action)) {
+      return { ok: false, totalWaitMs, reason: '规则动作列表包含非法元素' };
+    }
+    if (typeof action.commandId !== 'string' || !action.commandId.trim()) {
+      return { ok: false, totalWaitMs, reason: '规则动作缺少有效 commandId' };
+    }
+    const wait = validateScheduleWaitSeconds(action.waitSeconds);
     if (!wait.ok) return { ok: false, totalWaitMs, reason: wait.reason };
-    if (typeof action?.waitSeconds === 'number') totalWaitMs += action.waitSeconds * 1000;
+    if (typeof action.waitSeconds === 'number') totalWaitMs += action.waitSeconds * 1000;
   }
   if (totalWaitMs > SCHEDULE_MAX_TOTAL_WAIT_MS) {
     return {
