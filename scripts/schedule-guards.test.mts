@@ -173,6 +173,75 @@ test('守卫：降雨不允许与最低温度生效', async () => {
   assert.match(cold.skippedReason ?? '', /室外 18℃ 未高于 20℃/);
 });
 
+test('守卫：无 phone 时 wifiSsids 仍生效；allowWifi=false 硬门控', async () => {
+  let ssidCalls = 0;
+  const blocked = await evaluateScheduleGuards(
+    { wifiSsids: ['HomeWiFi'] },
+    baseDeps({
+      getPrivacySettings: async () => ({ allowLocation: false, allowWifi: false }),
+      currentSsid: async () => {
+        ssidCalls += 1;
+        return 'HomeWiFi';
+      },
+    }),
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(ssidCalls, 0);
+  assert.match(blocked.skippedReason ?? '', /未开启 Wi-Fi 信息共享权限/);
+  assert.equal(blocked.snapshot.wifiConnected, null);
+
+  const hit = await evaluateScheduleGuards(
+    { wifiSsids: ['HomeWiFi'] },
+    baseDeps({ currentSsid: async () => 'HomeWiFi' }),
+  );
+  assert.equal(hit.ok, true);
+  assert.equal(hit.snapshot.wifiConnected, true);
+  assert.equal(hit.evaluated.includes('wifiSsids'), true);
+
+  const miss = await evaluateScheduleGuards(
+    { wifiSsids: ['OfficeWiFi'] },
+    baseDeps({ currentSsid: async () => 'HomeWiFi' }),
+  );
+  assert.equal(miss.ok, false);
+  assert.match(miss.skippedReason ?? '', /未命中指定网络/);
+});
+
+test('守卫：placeName 命中/未命中/常用地点缺失', async () => {
+  const deps = (places: Array<{ name: string; lat: number; lon: number; radiusM?: number }>) =>
+    baseDeps({
+      currentLocation: async () => ({ lat: 31.23, lon: 121.47 }),
+      getFrequentPlaces: async () => places as never,
+    });
+  const hit = await evaluateScheduleGuards(
+    { placeName: '家' },
+    deps([{ name: '家', lat: 31.23, lon: 121.47, radiusM: 200 }]),
+  );
+  assert.equal(hit.ok, true);
+  assert.equal(hit.snapshot.matchedPlace, true);
+
+  const wrongName = await evaluateScheduleGuards(
+    { placeName: '公司' },
+    deps([{ name: '家', lat: 31.23, lon: 121.47, radiusM: 200 }]),
+  );
+  assert.equal(wrongName.ok, false);
+  assert.match(wrongName.skippedReason ?? '', /未命中指定常用地点/);
+
+  const far = await evaluateScheduleGuards(
+    { placeName: '家' },
+    deps([{ name: '家', lat: 39.9, lon: 116.4, radiusM: 200 }]),
+  );
+  assert.equal(far.ok, false);
+  assert.match(far.skippedReason ?? '', /未命中常用地点/);
+});
+
+test('守卫：maxTempC 边界相等不误跳过', async () => {
+  const report = await evaluateScheduleGuards({ weather: { maxTempC: 18 } }, baseDeps());
+  assert.equal(report.ok, true);
+  const over = await evaluateScheduleGuards({ weather: { maxTempC: 17.9 } }, baseDeps());
+  assert.equal(over.ok, false);
+  assert.match(over.skippedReason ?? '', /未低于或等于/);
+});
+
 test('守卫：瞬态快照缺失时 fail-closed 跳过并说明原因', async () => {
   const report = await evaluateScheduleGuards(
     { minBatteryPercent: 20 },

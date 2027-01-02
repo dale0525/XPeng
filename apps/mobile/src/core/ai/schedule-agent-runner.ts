@@ -16,7 +16,7 @@ import type {
   AiController,
   AiControllerState,
   PendingConfirmation,
-} from '@xpeng/protocol';
+} from '@xpeng/protocol/src/ai-contracts.ts';
 import {
   SCHEDULE_BUDGET_MS,
   SCHEDULE_DEFAULT_COOLDOWN_MS,
@@ -33,8 +33,8 @@ import {
   type ScheduleTask,
   type ScheduleTaskRunResult,
   type ScheduleTriggerSource,
-} from '@xpeng/protocol';
-import type { VehicleStatus } from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-contracts.ts';
+import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
 import {
   createOpenAiClient,
   type OpenAiClient,
@@ -56,6 +56,7 @@ import {
   type SchedulePileRunner,
 } from './vehicle-tools.ts';
 import { buildToolRegistry } from './tool-registry.ts';
+import { classifyScheduleRisk } from '@xpeng/protocol/src/ai-control-gate.ts';
 import {
   evaluateScheduleGuards,
   type ScheduleGuardDeps,
@@ -81,13 +82,27 @@ import {
   type ScheduleRuleRunOptions,
   type ScheduleRuleRunOutcome,
   type ScheduleSessionStoreLike,
+  type ScheduleSingleFlightLock,
   type ScheduleVehicleContext,
 } from '../schedule-rule-engine.ts';
 
 const MIN_REMAINING_BUDGET_MS = 15_000;
 
+const SCHEDULE_HEADLESS_SYSTEM_PROMPT = [
+  '你是小鹏汽车 App 的后台定时任务执行助手，用简洁中文完成车主预先设定的任务。',
+  '只能依据工具返回的脱敏车况与能力目录行动，禁止编造车辆状态或夸大已执行动作。',
+  '车控动作必须通过 control_vehicle 工具发起；当前车型未配备的功能要明确说明不支持，可调用 report_unsupported。',
+  '蓝牙私桩说明：已绑定常用私桩（可在「车控 → 连接充电桩」保存）时，可直接用 pile.start 启动充电、pile.stop 停止充电；未绑定时必须引导用户前往「车控 → 连接充电桩」保存常用私桩后再试。除直线召唤（summon.*）永久禁止外，不得把蓝牙私桩视为禁区。',
+  '后台执行没有前端弹窗：高敏动作严格由当前定时任务安全策略裁决，严禁伪造用户确认或绕过授权；策略禁止时必须停止并说明需要用户确认。',
+  '只读感知工具分工：get_app_and_device_context 读取本地时间、网络类型、电量、蓝牙/MQTT/BLE 状态与脱敏多车列表；get_location_context 读取车/手机位置、常用地点与中文地址；get_wifi_context 读取当前 Wi-Fi 名称；get_weather_context 查询室外温度、体感、天气现象、湿度、降水概率与风速。',
+  '当用户询问位置、Wi-Fi 或室外温度/天气但对应隐私工具当前不可用或开关未开启时，要清晰说明原因并停止，严禁猜测或编造位置、SSID 与天气。',
+  '单轮最多执行 3 步工具调用；达到上限后应停止继续调用，并清晰说明当前进展。',
+].join('\n');
+
 export interface ScheduleAgentRunnerDeps {
   store?: Partial<ScheduleEngineStore>;
+  /** 可选的共享单飞锁（由运行时在 rule / agent 引擎间共享）。 */
+  inFlightLock?: ScheduleSingleFlightLock;
   sessionStore?: ScheduleSessionStoreLike;
   getSessionState?: () => unknown | Promise<unknown>;
   isCloudOffline?: () => boolean | Promise<boolean>;
@@ -371,6 +386,7 @@ async function executeAgentTaskInternal(
     }
   }
 
+  let preResolvedCtx: NormalizedVehicleContext | null | undefined;
   let guardReport: ScheduleGuardReport;
   try {
     guardReport = await retrySchedulePreWrite(
@@ -379,6 +395,44 @@ async function executeAgentTaskInternal(
     );
   } catch (error) {
     const message = `读取前置条件失败：${sanitizeScheduleDetail(error)}`;
+    if (dryRun) {
+      return {
+        dryRun: true,
+        ok: false,
+        status: 'failed',
+        taskId: task.id,
+        slot,
+        wouldRun: false,
+        policy,
+        guards: {
+          ok: false,
+          skippedReason: message,
+          warnings: [message],
+          violations: [{ code: 'guard_error', guard: 'guards', message }],
+          evaluated: [],
+          snapshot: {
+            vehicleBatteryPercent: null,
+            vehicleOnline: null,
+            pileConnected: null,
+            outsideTempC: null,
+            weatherText: null,
+            precipitationProbabilityPercent: null,
+            phoneBatteryPercent: null,
+            phoneCharging: null,
+            networkTransport: null,
+            wifiConnected: null,
+            matchedPlace: null,
+          },
+        },
+        prompt: task.prompt,
+        availableActions: [],
+        plannedCommands: [],
+        skippedReason: message,
+        errorCode: 'E_GUARD_LOAD',
+        message,
+        summary: message,
+      };
+    }
     return finish('failed', message, { errorCode: 'E_GUARD_LOAD', skippedReason: message });
   }
 
@@ -410,14 +464,46 @@ async function executeAgentTaskInternal(
     });
   }
 
-  if (dryRun) {
-    let ctx: NormalizedVehicleContext | null = null;
-    try {
-      const provider = deps.getVehicleContext ?? deps.vehicleContext;
-      if (provider) ctx = normalizeRunContext(await provider(), task, boundPileMac);
-    } catch {
-      ctx = null;
+  let initialCtx: NormalizedVehicleContext | null = null;
+  try {
+    const contextProvider = deps.getVehicleContext ?? deps.vehicleContext;
+    if (contextProvider) {
+      initialCtx = normalizeRunContext(await contextProvider(), task, boundPileMac);
     }
+  } catch {
+    initialCtx = null;
+  }
+  preResolvedCtx = initialCtx;
+  if (!initialCtx) {
+    const message = '未获取到车辆上下文，无法执行 AI 定时任务';
+    if (dryRun) {
+      return {
+        dryRun: true,
+        ok: false,
+        status: 'failed',
+        taskId: task.id,
+        slot,
+        wouldRun: false,
+        policy,
+        guards: guardReport,
+        prompt: task.prompt,
+        availableActions: [],
+        plannedCommands: [],
+        skippedReason: message,
+        errorCode: 'E_VEHICLE_CONTEXT',
+        message,
+        summary: message,
+      };
+    }
+    return finish('failed', message, {
+      guards: guardReport,
+      skippedReason: message,
+      errorCode: 'E_VEHICLE_CONTEXT',
+    });
+  }
+
+  if (dryRun) {
+    const ctx = initialCtx;
     let availableActions: ScheduleRuleActionPlan[] = [];
     if (ctx) {
       const registry = buildToolRegistry({
@@ -434,16 +520,16 @@ async function executeAgentTaskInternal(
         origin: 'schedule',
         boundPileMac,
       });
-      availableActions = registry.actions.map((action) => ({
-        commandId: action.id,
-        label: action.label,
-        riskLevel:
-          action.id === 'pile.start' || action.id === 'pile.stop'
-            ? 'low'
-            : action.riskLevel,
-        requiresGrant: action.riskLevel === 'sensitive',
-        status: action.riskLevel === 'forbidden' ? 'forbidden' : 'allowed',
-      }));
+      availableActions = registry.actions.map((action) => {
+        const risk = classifyScheduleRisk(action.id, policy, 'agent', { boundPileMac });
+        return {
+          commandId: action.id,
+          label: action.label,
+          riskLevel: risk,
+          requiresGrant: risk === 'sensitive',
+          status: risk === 'forbidden' ? 'forbidden' : 'allowed',
+        };
+      });
     }
     const sensitive = availableActions.filter((action) => action.requiresGrant);
     const commands = availableActions.map((action) => action.commandId);
@@ -511,26 +597,13 @@ async function executeAgentTaskInternal(
 
   const provider = deps.getVehicleContext ?? deps.vehicleContext;
   const resolveVehicleContext = async (): Promise<NormalizedVehicleContext | null> => {
-    const fallback: NormalizedVehicleContext = {
-      uid: task.uid,
-      vin: task.vin,
-      vehicleTypeCode: '',
-      vehicleTypeName: null,
-      function: {},
-      equipment: {},
-      permissions: { remoteControl: true },
-      status: null,
-      isOwner: true,
-      location: null,
-      locationAvailable: false,
-      boundPileMac,
-    };
-    if (!provider) return fallback;
+    if (preResolvedCtx !== undefined) return preResolvedCtx;
+    if (!provider) return null;
     try {
       const raw = await provider();
-      return normalizeRunContext(raw, task, boundPileMac) ?? fallback;
+      return normalizeRunContext(raw, task, boundPileMac);
     } catch {
-      return fallback;
+      return null;
     }
   };
 
@@ -544,7 +617,7 @@ async function executeAgentTaskInternal(
       : SCHEDULE_PREWRITE_RETRY_DELAYS_MS[0];
 
   while (attempts <= 2) {
-    if (remainingBudget() < MIN_REMAINING_BUDGET_MS) {
+    if (remainingBudget() <= MIN_REMAINING_BUDGET_MS) {
       const message = `剩余执行预算不足（${Math.max(0, Math.floor(remainingBudget() / 1000))} 秒），已主动中断并记录超时`;
       return finish('failed', message, {
         guards: guardReport,
@@ -570,7 +643,7 @@ async function executeAgentTaskInternal(
       ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
     const checkBudgetBeforeWrite = (): string | null => {
-      if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) return null;
+      if (remainingBudget() > MIN_REMAINING_BUDGET_MS) return null;
       budgetInterrupted = true;
       try {
         controller?.stop();
@@ -672,6 +745,47 @@ async function executeAgentTaskInternal(
         }
       : undefined;
 
+    const wrappedRemoteStart = deps.remoteStart
+      ? {
+          ...deps.remoteStart,
+          ...(deps.remoteStart.sendCommand
+            ? {
+                sendCommand: async (
+                  command: Parameters<NonNullable<NonNullable<ScheduleAgentRunnerDeps['remoteStart']>['sendCommand']>>[0],
+                  timeoutMs?: number,
+                  auth?: Parameters<NonNullable<NonNullable<ScheduleAgentRunnerDeps['remoteStart']>['sendCommand']>>[2],
+                ) => {
+                  const budgetError = checkBudgetBeforeWrite();
+                  if (budgetError) {
+                    return { ok: false, msgId: '', error: budgetError };
+                  }
+                  writeAttempted = true;
+                  try {
+                    const result = await deps.remoteStart!.sendCommand!(command, timeoutMs, auth);
+                    const rec =
+                      result && typeof result === 'object'
+                        ? (result as { ok?: boolean; error?: string })
+                        : null;
+                    if (rec && rec.ok === false) {
+                      lastActionFailure = {
+                        commandId: 'remote.start',
+                        message: rec.error ?? '远程启动失败',
+                      };
+                    }
+                    return result;
+                  } catch (error) {
+                    lastActionFailure = {
+                      commandId: 'remote.start',
+                      message: sanitizeScheduleDetail(error),
+                    };
+                    throw error;
+                  }
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
     const wrappedExecuteRemoteStart: ToolEngineDeps['executeRemoteStart'] = deps.executeRemoteStart
       ? async (input) => {
           const budgetError = checkBudgetBeforeWrite();
@@ -711,7 +825,7 @@ async function executeAgentTaskInternal(
         confirmationTtlMs: 60_000,
         commandTimeoutMs: Math.min(deps.commandTimeoutMs ?? 20_000, 20_000),
         streamTimeoutMs: deps.streamTimeoutMs ?? SCHEDULE_BUDGET_MS,
-        systemPrompt: deps.systemPrompt,
+        systemPrompt: deps.systemPrompt ?? SCHEDULE_HEADLESS_SYSTEM_PROMPT,
         getConfigSummary,
         getApiKey,
         getConfig: deps.getConfig,
@@ -724,11 +838,28 @@ async function executeAgentTaskInternal(
         sendCommand: wrappedSendCommand,
         bleWrite: wrappedBleWrite,
         executePreparedV2: wrappedExecutePreparedV2,
-        remoteStart: deps.remoteStart,
+        remoteStart: wrappedRemoteStart,
         executeRemoteStart: wrappedExecuteRemoteStart,
         controlOrigin: 'schedule',
+        schedulePolicy: policy,
+        getScheduleEpoch: async () => {
+          try {
+            const value = await store.getEpoch();
+            return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+          } catch {
+            return 0;
+          }
+        },
+        scheduleTaskId: task.id,
+        scheduleSlot: slot,
         boundPileMac,
-        getBoundPileMac: async () => boundPileMac,
+        getBoundPileMac: async () => {
+          try {
+            return normalizePileMac((await store.getBoundPileMac()) ?? null);
+          } catch {
+            return null;
+          }
+        },
         pileRunner: wrappedPileRunner,
       });
       const engine = controller;
@@ -754,8 +885,15 @@ async function executeAgentTaskInternal(
         }
       };
       const unsubscribe = engine.subscribe(handleState);
-      const watchdogDelay = Math.max(0, remainingBudget() - MIN_REMAINING_BUDGET_MS);
-      if (watchdogDelay > 0) {
+      const watchdogDelay = remainingBudget() - MIN_REMAINING_BUDGET_MS;
+      if (watchdogDelay <= 0) {
+        budgetTimedOut = true;
+        try {
+          engine.stop();
+        } catch {
+          // ignore
+        }
+      } else {
         const handle = scheduleSetTimeout(() => {
           budgetTimedOut = true;
           try {
@@ -835,7 +973,12 @@ async function executeAgentTaskInternal(
       });
     }
 
-    if (budgetTimedOut || budgetInterrupted || remainingBudget() < MIN_REMAINING_BUDGET_MS) {
+    const hasUnfinishedSteps =
+      stateSnapshot?.status === 'thinking' ||
+      stateSnapshot?.status === 'streaming' ||
+      stateSnapshot?.status === 'tool_running' ||
+      stateSnapshot?.status === 'awaiting_confirmation';
+    if (budgetTimedOut || budgetInterrupted || hasUnfinishedSteps) {
       const message = `剩余执行预算不足（${Math.max(0, Math.floor(remainingBudget() / 1000))} 秒），已主动中断并记录超时`;
       return finish('failed', message, {
         guards: guardReport,
@@ -954,7 +1097,18 @@ export function createScheduleAgentRunner(
   deps: ScheduleAgentRunnerDeps = {},
 ): ScheduleAgentRunner {
   const store = resolveScheduleEngineStore(deps.store);
-  let inFlight = false;
+  let localInFlight = false;
+  const inFlightLock: ScheduleSingleFlightLock =
+    deps.inFlightLock ?? {
+      tryAcquire() {
+        if (localInFlight) return false;
+        localInFlight = true;
+        return true;
+      },
+      release() {
+        localInFlight = false;
+      },
+    };
 
   const dryRunAgentTask = async (
     task: AgentScheduleTask,
@@ -967,7 +1121,7 @@ export function createScheduleAgentRunner(
     task: AgentScheduleTask,
     options: ScheduleRuleRunOptions = {},
   ): Promise<ScheduleAgentRunOutcome> => {
-    if (inFlight) {
+    if (!inFlightLock.tryAcquire()) {
       const now = options.now ?? resolveClock(deps)();
       const slot = options.slot ?? `manual:${now}`;
       const message = '已有定时任务正在执行，已跳过重复触发';
@@ -1001,11 +1155,10 @@ export function createScheduleAgentRunner(
         errorCode: 'E_IN_FLIGHT',
       };
     }
-    inFlight = true;
     try {
       return (await executeAgentTaskInternal(task, store, deps, options, false)) as ScheduleAgentRunOutcome;
     } finally {
-      inFlight = false;
+      inFlightLock.release();
     }
   };
 

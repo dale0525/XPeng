@@ -4,7 +4,7 @@
  * 每个模板都是普通数据 + 能力裁剪函数：按车型能力（#62 复用协议能力表）与已绑定常用私桩
  * 剔除不支持的步骤，并复用 `classifyScheduleRisk` 标注风险等级 / 最低安全策略。
  */
-import type { ActionRiskLevel } from '@xpeng/protocol';
+import type { ActionRiskLevel } from '@xpeng/protocol/src/ai-contracts.ts';
 import { classifyScheduleRisk } from '@xpeng/protocol/src/ai-control-gate.ts';
 import {
   SCHEDULE_DEFAULT_COOLDOWN_MS,
@@ -15,8 +15,8 @@ import {
   type ScheduleNotifyMode,
   type SchedulePolicy,
   type ScheduleTrigger,
-} from '@xpeng/protocol';
-import { resolveCloudCapabilities } from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-contracts.ts';
+import { resolveCloudCapabilities } from '@xpeng/protocol/src/cloud-capability.ts';
 import {
   bleTier,
   bleTrunkSupported,
@@ -345,6 +345,7 @@ export function pruneScheduleTemplate(
   const actions: ScheduleAction[] = [];
 
   if (isLegacyMonaUnsupported(typeCode)) {
+    const legacyRisk = riskOfActions([], template.mode, boundPileMac, template.risk.notes);
     return {
       ...template,
       actions: template.actions ? [] : undefined,
@@ -353,7 +354,10 @@ export function pruneScheduleTemplate(
         commandId: action.commandId,
         reason: '2024 款老款 MONA M03 暂不支持云端状态与车控',
       })),
-      risk: riskOfActions([], template.mode, boundPileMac, template.risk.notes),
+      risk:
+        template.mode === 'agent' && !Array.isArray(template.actions)
+          ? { ...legacyRisk, level: template.risk.level }
+          : legacyRisk,
       skipReason: '2024 款老款 MONA M03 暂不支持云端状态与车控',
     };
   }
@@ -401,7 +405,11 @@ export function pruneScheduleTemplate(
           })
           .join('；')
       : undefined;
-  const risk = riskOfActions(actions, template.mode, boundPileMac, template.risk.notes);
+  const computedRisk = riskOfActions(actions, template.mode, boundPileMac, template.risk.notes);
+  const risk =
+    template.mode === 'agent' && !Array.isArray(template.actions)
+      ? { ...computedRisk, level: template.risk.level }
+      : computedRisk;
   const pruned: PrunedScheduleTemplate = {
     ...template,
     ...(template.actions ? { actions } : {}),

@@ -25,7 +25,9 @@ import {
   classifyScheduleRisk,
   consumeControlAuth,
   issueConfirmationTicket,
+  issueScheduleGrant,
   revokeConfirmationTicket,
+  revokeScheduleGrant,
   type ControlAuthContext,
 } from '@xpeng/protocol/src/ai-control-gate.ts';
 import {
@@ -58,6 +60,7 @@ import { REMOTE_START_WINDOW_MS } from '../remote-start.ts';
 import {
   normalizePileMac,
   type ScheduleControlAuth,
+  type ScheduleGrant,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
 import type { ToolRegistry, ToolRegistryVehicle } from './tool-registry.ts';
 
@@ -486,41 +489,21 @@ function loadDefaultPileRunner(): SchedulePileRunner | null {
       runPileCommand?: (options: {
         mac: string;
         action: 'start' | 'stop';
-        auth: ScheduleControlAuth;
+        auth: ControlAuthContext;
         boundPileMac?: string | null;
         now?: number;
       }) => Promise<unknown>;
     };
     const run = mod?.runPileCommand;
     if (typeof run !== 'function') return null;
-    return async (request) => {
-      // pile.ts 的既有后台封装只接受 schedule 鉴权；agent 来源的绑桩动作在此桥接为
-      // 低风险 schedule 上下文（mode=rule / policy=deny 即可执行已绑桩 pile.start/stop），
-      // 不改变上层工具看到的 origin 与审计字段，也绝不后台盲扫。
-      const auth: ScheduleControlAuth =
-        request.auth.origin === 'schedule'
-          ? {
-              ...request.auth,
-              boundPileMac: request.boundPileMac ?? request.auth.boundPileMac ?? null,
-            }
-          : {
-              origin: 'schedule',
-              mode: 'rule',
-              policy: 'deny',
-              uid: request.auth.origin === 'agent' ? request.auth.uid : undefined,
-              vin: request.auth.origin === 'agent' ? request.auth.vin : undefined,
-              epoch: request.epoch,
-              boundPileMac: request.boundPileMac ?? null,
-              taskId: 'agent-pile',
-            };
-      return run({
+    return async (request) =>
+      run({
         mac: request.mac,
         action: request.action,
-        auth,
+        auth: request.auth,
         boundPileMac: request.boundPileMac ?? null,
         ...(request.now !== undefined ? { now: request.now } : {}),
       });
-    };
   } catch {
     return null;
   }
@@ -555,10 +538,9 @@ async function executeBoundPileAction(
   }
   if (runtime.getBoundPileMac) {
     try {
-      const loaded = await runtime.getBoundPileMac();
-      if (loaded) boundRaw = loaded;
+      boundRaw = (await runtime.getBoundPileMac()) ?? null;
     } catch {
-      // fail-closed below
+      boundRaw = null;
     }
   }
   const bound = normalizePileMac(boundRaw ?? null);
@@ -1097,6 +1079,7 @@ async function sendThroughVehicleCommand(
   if (!runtime.sendCommand && !runtime.bleWrite && !runtime.executePreparedV2) {
     return { ok: false, msgId: '', error: '车控通道未就绪' };
   }
+  const isScheduleAuth = auth.origin === 'schedule';
   const sensitive = classifyCommandRisk(actionId) === 'sensitive';
   const timeoutMs = runtime.commandTimeoutMs ?? 20_000;
   let bleAttempted = false;
@@ -1156,28 +1139,32 @@ async function sendThroughVehicleCommand(
         setBlocked('blocked', reason);
         return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
       }
-      if (!authority) {
-        const reason = '缺少已消费的确认授权，未下发车辆指令';
-        setBlocked('blocked', reason);
-        return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
+      if (isScheduleAuth) {
+        cloudAuth = auth;
+      } else {
+        if (!authority) {
+          const reason = '缺少已消费的确认授权，未下发车辆指令';
+          setBlocked('blocked', reason);
+          return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
+        }
+        const ticketNow = clockOf(runtime);
+        if (ticketNow >= authority.expiresAt) {
+          const reason = '确认已过期（超过 60 秒），未下发车辆指令';
+          setBlocked('expired', reason);
+          return { ok: false, msgId: '', error: reason, outcomeStatus: 'expired' };
+        }
+        const freshTicket = authority.issue(def.msgContent, ticketNow);
+        if (!freshTicket) {
+          const reason = '确认已过期（超过 60 秒），未下发车辆指令';
+          setBlocked('expired', reason);
+          return { ok: false, msgId: '', error: reason, outcomeStatus: 'expired' };
+        }
+        cloudTicket = freshTicket;
+        cloudAuth = {
+          ...normalizeAgentAuth(auth, expectedBinding),
+          ticket: freshTicket,
+        };
       }
-      const ticketNow = clockOf(runtime);
-      if (ticketNow >= authority.expiresAt) {
-        const reason = '确认已过期（超过 60 秒），未下发车辆指令';
-        setBlocked('expired', reason);
-        return { ok: false, msgId: '', error: reason, outcomeStatus: 'expired' };
-      }
-      const freshTicket = authority.issue(def.msgContent, ticketNow);
-      if (!freshTicket) {
-        const reason = '确认已过期（超过 60 秒），未下发车辆指令';
-        setBlocked('expired', reason);
-        return { ok: false, msgId: '', error: reason, outcomeStatus: 'expired' };
-      }
-      cloudTicket = freshTicket;
-      cloudAuth = {
-        ...normalizeAgentAuth(auth, expectedBinding),
-        ticket: freshTicket,
-      };
     }
     cloudAttempted = true;
     try {
@@ -1223,26 +1210,30 @@ async function sendThroughVehicleCommand(
       const attemptNow = clockOf(runtime);
       let attemptAuth: ControlAuthContext = auth;
       if (sensitive) {
-        if (!authority) {
-          const reason = '缺少已消费的确认授权，未下发车辆指令';
-          setBlocked('blocked', reason);
-          throw new Error(reason);
+        if (isScheduleAuth) {
+          attemptAuth = auth;
+        } else {
+          if (!authority) {
+            const reason = '缺少已消费的确认授权，未下发车辆指令';
+            setBlocked('blocked', reason);
+            throw new Error(reason);
+          }
+          if (attemptNow >= authority.expiresAt) {
+            const reason = '确认已过期（超过 60 秒），未下发车辆指令';
+            setBlocked('expired', reason);
+            throw new Error(reason);
+          }
+          freshTicket = authority.issue(def.msgContent, attemptNow);
+          if (!freshTicket) {
+            const reason = '确认已过期（超过 60 秒），未下发车辆指令';
+            setBlocked('expired', reason);
+            throw new Error(reason);
+          }
+          attemptAuth = {
+            ...normalizeAgentAuth(auth, expectedBinding),
+            ticket: freshTicket,
+          };
         }
-        if (attemptNow >= authority.expiresAt) {
-          const reason = '确认已过期（超过 60 秒），未下发车辆指令';
-          setBlocked('expired', reason);
-          throw new Error(reason);
-        }
-        freshTicket = authority.issue(def.msgContent, attemptNow);
-        if (!freshTicket) {
-          const reason = '确认已过期（超过 60 秒），未下发车辆指令';
-          setBlocked('expired', reason);
-          throw new Error(reason);
-        }
-        attemptAuth = {
-          ...normalizeAgentAuth(auth, expectedBinding),
-          ticket: freshTicket,
-        };
       }
       let result: { code: number };
       if (runtime.executePreparedV2) {
@@ -1574,12 +1565,15 @@ async function executeRemoteStart(
   input: ExecuteVehicleActionInput,
   action: { id: string; label: string; riskLevel: ActionRiskLevel },
   binding: { uid: string; vin: string },
-  agentAuth: AgentControlAuth,
+  authForExec: ControlAuthContext,
   runtime: VehicleToolRuntime,
   now: number,
   authority: SensitiveTicketAuthority | null,
 ): Promise<VehicleActionOutcome> {
   const label = action.label;
+  const scheduleAuth =
+    authForExec.origin === 'schedule' ? (authForExec as ScheduleControlAuth) : null;
+  const agentAuth = authForExec as AgentControlAuth;
   const expectedBinding: ExpectedBinding = {
     uid: input.expectedUid,
     vin: input.expectedVin,
@@ -1598,18 +1592,34 @@ async function executeRemoteStart(
     }
     const ticketArgs = resolveTicketArgs('remote.start', input.args, input.registry.typeCode, {});
     const ticketNow = clockOf(runtime);
-    if (!authority || ticketNow >= authority.expiresAt) {
-      return blockedOutcome(action.id, label, action.riskLevel, 'expired', '确认已过期（超过 60 秒），未下发车辆指令');
-    }
-    const freshTicket = authority.issue(ticketArgs, ticketNow);
-    if (!freshTicket) {
-      return blockedOutcome(action.id, label, action.riskLevel, 'expired', '确认已过期（超过 60 秒），未下发车辆指令');
+    let freshTicket: ConfirmationTicket | null = null;
+    let runtimeAuth: ControlAuthContext;
+    if (scheduleAuth) {
+      if ((scheduleAuth.policy ?? 'deny') !== 'all' || !scheduleAuth.grant) {
+        return blockedOutcome(
+          action.id,
+          label,
+          action.riskLevel,
+          'blocked',
+          '当前定时任务安全策略未允许远程启动，或缺少一次性授权',
+        );
+      }
+      runtimeAuth = scheduleAuth;
+    } else {
+      if (!authority || ticketNow >= authority.expiresAt) {
+        return blockedOutcome(action.id, label, action.riskLevel, 'expired', '确认已过期（超过 60 秒），未下发车辆指令');
+      }
+      freshTicket = authority.issue(ticketArgs, ticketNow);
+      if (!freshTicket) {
+        return blockedOutcome(action.id, label, action.riskLevel, 'expired', '确认已过期（超过 60 秒），未下发车辆指令');
+      }
+      runtimeAuth = { ...agentAuth, ticket: freshTicket };
     }
     try {
       const result = await runtime.executeRemoteStart({
         vin: binding.vin,
         uid: binding.uid,
-        auth: { ...agentAuth, ticket: freshTicket },
+        auth: runtimeAuth,
         args: input.args,
         now,
       });
@@ -1659,7 +1669,7 @@ async function executeRemoteStart(
       const reason = sanitizeErrorReason(error);
       return blockedOutcome(action.id, label, action.riskLevel, 'rejected', reason, { reason });
     } finally {
-      revokeConfirmationTicket(freshTicket.ticketId);
+      if (freshTicket) revokeConfirmationTicket(freshTicket.ticketId);
     }
   }
   const config = runtime.remoteStart;
@@ -1687,34 +1697,65 @@ async function executeRemoteStart(
             };
           }
           const ticketNow = clockOf(runtime);
-          if (!authority || ticketNow >= authority.expiresAt) {
-            return {
-              ok: false,
-              msgId: '',
-              error: '确认已过期（超过 60 秒），未下发车辆指令',
+          let authForCommand: ControlAuthContext;
+          let freshTicket: ConfirmationTicket | null = null;
+          let stepGrant: ScheduleGrant | null = null;
+          if (scheduleAuth) {
+            if ((scheduleAuth.policy ?? 'deny') !== 'all') {
+              return {
+                ok: false,
+                msgId: '',
+                error: '当前定时任务安全策略禁止高敏远程启动',
+              };
+            }
+            const slot = (scheduleAuth as unknown as { slot?: string }).slot;
+            try {
+              stepGrant = issueScheduleGrant({
+                uid: binding.uid,
+                vin: binding.vin,
+                epoch: scheduleAuth.epoch ?? 0,
+                commandId: 'remote.start',
+                args: commandDef.msgContent,
+                mode: scheduleAuth.mode ?? 'agent',
+                ...(scheduleAuth.taskId ? { taskId: scheduleAuth.taskId } : {}),
+                ...(slot ? { slot } : {}),
+                now: ticketNow,
+              });
+            } catch (error) {
+              return { ok: false, msgId: '', error: sanitizeErrorReason(error) };
+            }
+            authForCommand = { ...scheduleAuth, grant: stepGrant };
+          } else {
+            if (!authority || ticketNow >= authority.expiresAt) {
+              return {
+                ok: false,
+                msgId: '',
+                error: '确认已过期（超过 60 秒），未下发车辆指令',
+              };
+            }
+            freshTicket = authority.issue(commandDef.msgContent, ticketNow);
+            if (!freshTicket) {
+              return {
+                ok: false,
+                msgId: '',
+                error: '确认已过期（超过 60 秒），未下发车辆指令',
+              };
+            }
+            authForCommand = {
+              origin: 'agent',
+              uid: binding.uid,
+              vin: binding.vin,
+              ticket: freshTicket,
             };
           }
-          const freshTicket = authority.issue(commandDef.msgContent, ticketNow);
-          if (!freshTicket) {
-            return {
-              ok: false,
-              msgId: '',
-              error: '确认已过期（超过 60 秒），未下发车辆指令',
-            };
-          }
-          const authForCommand: AgentControlAuth = {
-            origin: 'agent',
-            uid: binding.uid,
-            vin: binding.vin,
-            ticket: freshTicket,
-          };
           let raw: unknown;
           try {
             raw = await send(commandDef, timeoutMs, authForCommand);
           } catch (error) {
             return { ok: false, msgId: '', error: sanitizeErrorReason(error) };
           } finally {
-            revokeConfirmationTicket(freshTicket.ticketId);
+            if (freshTicket) revokeConfirmationTicket(freshTicket.ticketId);
+            if (stepGrant) revokeScheduleGrant(stepGrant.grantId);
           }
           const post = livenessGuard(runtime, expectedBinding);
           if (!post.ok) {
@@ -1802,6 +1843,7 @@ export async function executeVehicleAction(
   input: ExecuteVehicleActionInput,
 ): Promise<VehicleActionOutcome> {
   const { registry, actionId, args, auth, runtime } = input;
+  const scheduleAuth = auth && auth.origin === 'schedule' ? auth : null;
   const action = registry.getAction(actionId);
   const preCtx = runtime.getContext();
   const gateBoundPileMac = normalizePileMac(
@@ -1852,51 +1894,106 @@ export async function executeVehicleAction(
   if (actionId === 'pile.start' || actionId === 'pile.stop') {
     return executeBoundPileAction(input, action, binding, runtime, expectedBinding);
   }
-  if (!auth || auth.origin !== 'agent') {
-    return blockedOutcome(actionId, label, riskLevel, 'blocked', 'AI 车控必须以 agent 来源执行');
+  if (scheduleAuth) {
+    const scheduleRisk = classifyScheduleRisk(
+      actionId,
+      scheduleAuth.policy ?? 'deny',
+      scheduleAuth.mode ?? 'agent',
+      { boundPileMac: gateBoundPileMac },
+    );
+    if (scheduleRisk === 'forbidden' || actionId.startsWith('remoteView.')) {
+      return blockedOutcome(
+        actionId,
+        label,
+        'forbidden',
+        'blocked',
+        '禁止动作：当前定时任务安全策略或范围不允许该车控',
+      );
+    }
+  }
+  if (!auth || (auth.origin !== 'agent' && auth.origin !== 'schedule')) {
+    return blockedOutcome(actionId, label, riskLevel, 'blocked', 'AI 车控必须以 agent 或 schedule 来源执行');
   }
   const now = clockOf(runtime);
   const ticketArgs = resolveTicketArgs(actionId, args, registry.typeCode, ctx.function);
 
   let authority: SensitiveTicketAuthority | null = null;
-  let agentAuth: AgentControlAuth;
+  let execAuth: ControlAuthContext;
   if (riskLevel === 'sensitive') {
-    // P0-1①：先用调用者原始 auth（含原始 uid/vin）校验，绝不能用当前绑定覆盖身份；
-    // 任何 agent uid/vin 与目标不一致都会在真实闸门处被拒绝。
-    const checked = validateSensitiveTicket(auth, actionId, ticketArgs, binding);
-    if (!checked.ok) {
-      return blockedOutcome(actionId, label, riskLevel, checked.status, checked.reason);
+    if (scheduleAuth) {
+      const policy = scheduleAuth.policy ?? 'deny';
+      const grant = scheduleAuth.grant;
+      if (policy !== 'all' || !grant) {
+        return blockedOutcome(
+          actionId,
+          label,
+          riskLevel,
+          'blocked',
+          '定时任务高敏动作缺少有效一次性授权，未下发车辆指令',
+        );
+      }
+      if (
+        grant.commandId !== actionId ||
+        grant.uid !== binding.uid ||
+        grant.vin !== binding.vin ||
+        (scheduleAuth.epoch !== undefined && grant.epoch !== scheduleAuth.epoch)
+      ) {
+        return blockedOutcome(
+          actionId,
+          label,
+          riskLevel,
+          'blocked',
+          '定时任务一次性授权与当前账号/车辆/动作不匹配，未下发车辆指令',
+        );
+      }
+      execAuth = scheduleAuth;
+    } else {
+      // P0-1①：先用调用者原始 auth（含原始 uid/vin）校验，绝不能用当前绑定覆盖身份；
+      // 任何 agent uid/vin 与目标不一致都会在真实闸门处被拒绝。
+      const checked = validateSensitiveTicket(auth, actionId, ticketArgs, binding);
+      if (!checked.ok) {
+        return blockedOutcome(actionId, label, riskLevel, checked.status, checked.reason);
+      }
+      try {
+        // P0-1②：消费结果返回协议表内的可信 expiresAt；票面上的 ticket.expiresAt 一律忽略。
+        const consumed = consumeControlAuth(auth, actionId, binding.vin, now, {
+          uid: binding.uid,
+          args: ticketArgs,
+        });
+        authority = createSensitiveTicketAuthority(
+          binding.uid,
+          binding.vin,
+          actionId,
+          consumed.expiresAt,
+        );
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        const reason = sanitizeErrorReason(error);
+        const status: VehicleActionStatus =
+          code === 'confirmation_expired' || /过期/.test(reason) ? 'expired' : 'blocked';
+        return blockedOutcome(actionId, label, riskLevel, status, reason);
+      }
+      // 通过真实闸门后才构造物理通道上下文。
+      execAuth = normalizeAgentAuth(auth, binding);
     }
-    try {
-      // P0-1②：消费结果返回协议表内的可信 expiresAt；票面上的 ticket.expiresAt 一律忽略。
-      const consumed = consumeControlAuth(auth, actionId, binding.vin, now, {
-        uid: binding.uid,
-        args: ticketArgs,
-      });
-      authority = createSensitiveTicketAuthority(
-        binding.uid,
-        binding.vin,
-        actionId,
-        consumed.expiresAt,
-      );
-    } catch (error) {
-      const code = (error as { code?: string } | null)?.code;
-      const reason = sanitizeErrorReason(error);
-      const status: VehicleActionStatus =
-        code === 'confirmation_expired' || /过期/.test(reason) ? 'expired' : 'blocked';
-      return blockedOutcome(actionId, label, riskLevel, status, reason);
-    }
-    // 通过真实闸门后才构造物理通道上下文。
-    agentAuth = normalizeAgentAuth(auth, binding);
   } else {
-    agentAuth = normalizeAgentAuth(auth, binding);
+    execAuth = scheduleAuth ?? normalizeAgentAuth(auth, binding);
   }
 
   if (actionId === 'remote.start') {
-    return executeRemoteStart(input, action, binding, agentAuth, runtime, now, authority);
+    return executeRemoteStart(input, action, binding, execAuth, runtime, now, authority);
   }
   if (actionId.startsWith('remoteView.')) {
-    return executeRemoteView(input, action, binding, agentAuth, ctx, runtime, now, authority);
+    return executeRemoteView(
+      input,
+      action,
+      binding,
+      execAuth as AgentControlAuth,
+      ctx,
+      runtime,
+      now,
+      authority,
+    );
   }
 
   let plan: ResolvedCommandPlan | null;
@@ -1912,7 +2009,7 @@ export async function executeVehicleAction(
   const result = await sendThroughVehicleCommand(
     ctx,
     plan.def,
-    agentAuth,
+    execAuth,
     actionId,
     runtime,
     now,

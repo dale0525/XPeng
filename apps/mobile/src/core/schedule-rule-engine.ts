@@ -29,15 +29,15 @@ import {
   type ScheduleTask,
   type ScheduleTaskRunResult,
   type ScheduleTriggerSource,
-} from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 import {
   ControlGateError,
   classifyScheduleRisk,
   issueScheduleGrant,
   revokeScheduleGrant,
 } from '@xpeng/protocol/src/ai-control-gate.ts';
-import { createRedactor } from '@xpeng/protocol';
-import type { CommandDef } from '@xpeng/protocol';
+import { createRedactor } from '@xpeng/protocol/src/diagnostic-log.ts';
+import type { CommandDef } from '@xpeng/protocol/src/commands.ts';
 import { sendRemoteStart } from './remote-start-service.ts';
 import {
   describePileError,
@@ -212,8 +212,15 @@ export interface ScheduleRemoteStartConfig {
   timeoutMs?: number;
 }
 
+export interface ScheduleSingleFlightLock {
+  tryAcquire(): boolean;
+  release(): void;
+}
+
 export interface ScheduleRuleEngineDeps {
   store?: Partial<ScheduleEngineStore>;
+  /** 可选的共享单飞锁（由运行时在 rule / agent 引擎间共享）。 */
+  inFlightLock?: ScheduleSingleFlightLock;
   sessionStore?: ScheduleSessionStoreLike;
   getSessionState?: () => unknown | Promise<unknown>;
   isCloudOffline?: () => boolean | Promise<boolean>;
@@ -508,14 +515,15 @@ export async function notifyScheduleOutcome(
   },
 ): Promise<void> {
   if (!notifier || !shouldNotifySchedule(task.notifyMode, outcome.status)) return;
+  const safeTaskTitle = sanitizeScheduleDetail(task.title || '定时任务');
   const title =
     outcome.status === 'success'
-      ? `定时任务「${task.title}」已完成`
+      ? `定时任务「${safeTaskTitle}」已完成`
       : outcome.status === 'skipped'
-        ? `定时任务「${task.title}」已跳过`
+        ? `定时任务「${safeTaskTitle}」已跳过`
         : outcome.status === 'needs_confirmation'
-          ? `定时任务「${task.title}」需要确认`
-          : `定时任务「${task.title}」执行失败`;
+          ? `定时任务「${safeTaskTitle}」需要确认`
+          : `定时任务「${safeTaskTitle}」执行失败`;
   const body = sanitizeScheduleDetail(
     outcome.status === 'success'
       ? outcome.summary ?? '定时任务已执行完成'
@@ -524,16 +532,19 @@ export async function notifyScheduleOutcome(
             ? `高敏动作 ${outcome.pendingAction ?? ''} 需要用户确认，已中止下发`
             : outcome.summary ?? '定时任务执行失败'),
   );
+  const safeSkippedReason = outcome.skippedReason
+    ? sanitizeScheduleDetail(outcome.skippedReason)
+    : undefined;
   try {
     await notifier({
       taskId: task.id,
-      taskTitle: task.title,
-      title,
+      taskTitle: safeTaskTitle,
+      title: sanitizeScheduleDetail(title),
       body,
       status: outcome.status,
-      ...(outcome.skippedReason ? { skippedReason: outcome.skippedReason } : {}),
-      ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
-      ...(outcome.pendingAction ? { pendingAction: outcome.pendingAction } : {}),
+      ...(safeSkippedReason ? { skippedReason: safeSkippedReason } : {}),
+      ...(outcome.errorCode ? { errorCode: sanitizeScheduleDetail(outcome.errorCode) } : {}),
+      ...(outcome.pendingAction ? { pendingAction: sanitizeScheduleDetail(outcome.pendingAction) } : {}),
       ...(outcome.logId ? { logId: outcome.logId } : {}),
     });
   } catch {
@@ -1288,8 +1299,7 @@ async function executeRuleTaskInternal(
         const message = forbiddenReason(commandId, policy, task.mode, boundPileMac);
         failure = { kind: 'failed', errorCode: 'forbidden', message, detail: message };
       } else {
-        const ticketArgs: Record<string, unknown> = {};
-        const buildAuth = (): { auth: ScheduleControlAuth; grant?: ScheduleGrant } => {
+        const buildAuth = (args: Record<string, unknown>): { auth: ScheduleControlAuth; grant?: ScheduleGrant } => {
           if (risk !== 'sensitive') {
             return {
               auth: {
@@ -1309,7 +1319,7 @@ async function executeRuleTaskInternal(
             vin: task.vin,
             epoch,
             commandId,
-            args: ticketArgs,
+            args,
             mode: task.mode,
             taskId: task.id,
             slot,
@@ -1340,7 +1350,7 @@ async function executeRuleTaskInternal(
           break;
         }
         if (deps.executeRemoteStart) {
-          const { auth, grant } = buildAuth();
+          const { auth, grant } = buildAuth(actionArgs);
           try {
             const result = await deps.executeRemoteStart({
               vin: task.vin,
@@ -1382,9 +1392,9 @@ async function executeRuleTaskInternal(
                 enabled: deps.remoteStart.enabled,
                 fetchAuthData: () => deps.remoteStart!.fetchAuthData(task.vin) as never,
                 sendCommand: async (command, timeoutMs) => {
-                  const { auth, grant } = buildAuth();
+                  const commandDef = command as unknown as CommandDef;
+                  const { auth, grant } = buildAuth(commandDef.msgContent);
                   try {
-                    const commandDef = command as unknown as CommandDef;
                     const sent = await remoteSend(commandDef, timeoutMs ?? 20_000, auth);
                     return parseCommandResult(sent);
                   } finally {
@@ -1580,9 +1590,22 @@ async function executeRuleTaskInternal(
 
     if (timedOut || finalStatus === 'failed') break;
 
-    if (typeof action.waitSeconds === 'number') {
+    if (
+      index < task.actions.length - 1 &&
+      typeof action.waitSeconds === 'number' &&
+      action.waitSeconds > 0
+    ) {
+      const waitMs = action.waitSeconds * 1000;
+      if (remainingBudget() - waitMs < MIN_REMAINING_BUDGET_MS) {
+        timedOut = true;
+        finalStatus = 'failed';
+        finalErrorCode = SCHEDULE_BUDGET_TIMEOUT_CODE;
+        finalMessage = '剩余执行预算不足以完成步间等待，已主动中断并记录超时';
+        steps.push({ commandId, status: 'skipped', detail: finalMessage });
+        break;
+      }
       try {
-        await sleep(action.waitSeconds * 1000);
+        await sleep(waitMs);
       } catch (error) {
         steps.push({
           commandId,
@@ -1624,7 +1647,18 @@ export function createScheduleRuleEngine(
   deps: ScheduleRuleEngineDeps = {},
 ): ScheduleRuleEngine {
   const store = resolveScheduleEngineStore(deps.store);
-  let inFlight = false;
+  let localInFlight = false;
+  const inFlightLock: ScheduleSingleFlightLock =
+    deps.inFlightLock ?? {
+      tryAcquire() {
+        if (localInFlight) return false;
+        localInFlight = true;
+        return true;
+      },
+      release() {
+        localInFlight = false;
+      },
+    };
 
   const dryRunRule = async (
     task: RuleScheduleTask,
@@ -1637,7 +1671,7 @@ export function createScheduleRuleEngine(
     task: RuleScheduleTask,
     options: ScheduleRuleRunOptions = {},
   ): Promise<ScheduleRuleRunOutcome> => {
-    if (inFlight) {
+    if (!inFlightLock.tryAcquire()) {
       const now = options.now ?? resolveClock(deps)();
       const slot = options.slot ?? `manual:${now}`;
       const message = '已有定时任务正在执行，已跳过重复触发';
@@ -1671,11 +1705,10 @@ export function createScheduleRuleEngine(
         errorCode: 'E_IN_FLIGHT',
       };
     }
-    inFlight = true;
     try {
       return (await executeRuleTaskInternal(task, store, deps, options, false)) as ScheduleRuleRunOutcome;
     } finally {
-      inFlight = false;
+      inFlightLock.release();
     }
   };
 

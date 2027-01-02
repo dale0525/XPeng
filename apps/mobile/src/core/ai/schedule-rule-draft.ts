@@ -6,7 +6,7 @@
  * - 畸形 JSON、越权动作（summon/remoteView/三代蓝牙）、非法字段、超限等待一律
  *   fail-closed 标警并提示重试，绝不返回/落盘损坏草稿。
  */
-import type { ActionRiskLevel } from '@xpeng/protocol';
+import type { ActionRiskLevel } from '@xpeng/protocol/src/ai-contracts.ts';
 import { classifyScheduleRisk } from '@xpeng/protocol/src/ai-control-gate.ts';
 import {
   SCHEDULE_DEFAULT_COOLDOWN_MS,
@@ -18,12 +18,15 @@ import {
   type SchedulePolicy,
   type ScheduleTrigger,
   type ScheduleTriggerKind,
-} from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-contracts.ts';
+import { createRedactor } from '@xpeng/protocol/src/diagnostic-log.ts';
 import {
   createOpenAiClient,
   type OpenAiClient,
   type OpenAiClientDeps,
 } from './openai-client.ts';
+
+const draftRedactor = createRedactor('schedule-rule-draft-v1');
 
 export interface ScheduleDraftRisk {
   level: ActionRiskLevel;
@@ -420,6 +423,11 @@ function validateActions(
       if (reason) return { error: reason };
       args = { ...item.args };
     }
+    if ((commandId === 'pile.start' || commandId === 'pile.stop') && args?.mac !== undefined) {
+      if (typeof args.mac !== 'string' || !normalizePileMac(args.mac)) {
+        return { error: `actions[${i}].args.mac 必须为合法蓝牙 MAC 地址` };
+      }
+    }
     let waitSeconds: number | undefined;
     if (item.waitSeconds !== undefined) {
       if (typeof item.waitSeconds !== 'number') {
@@ -641,7 +649,11 @@ export function validateScheduleDraft(
       warnings: ['prompt 过长'],
     };
   }
-  if (/\b(?:summon\.|remoteView\.)/i.test(prompt) || containsV3CommandToken(prompt)) {
+  if (
+    /\b(?:summon\.|remoteView\.)/i.test(prompt) ||
+    containsV3CommandToken(prompt) ||
+    /(直线召唤|召唤车辆|远程召唤|远程查看|查看车外|车外查看|打开[^，。；\n]{0,6}摄像头|三代蓝牙)/.test(prompt)
+  ) {
     return {
       ok: false,
       errorCode: 'forbidden_action',
@@ -808,7 +820,7 @@ function parseDeterministicActions(input: string): ScheduleAction[] {
   }
   if (/提醒|通知/.test(input)) {
     const match = /提醒|通知/.exec(input)!;
-    if (!candidates.some((item) => item.action.commandId.startsWith('hvac.temp'))) {
+    if (!candidates.some((item) => item.action.commandId === 'notify')) {
       candidates.push({
         index: match.index,
         action: {
@@ -960,8 +972,11 @@ export async function draftScheduleTask(
       timeoutMs: 20_000,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error ?? '');
-    return failure('ai_failed', `AI 生成草稿失败，请重试（${message.slice(0, 80)}）`, ['AI 请求异常']);
+    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+    const safeMessage = draftRedactor
+      .text(rawMessage)
+      .replace(/https?:\/\/[^\s"'<>]+/gi, '<url>');
+    return failure('ai_failed', `AI 生成草稿失败，请重试（${safeMessage.slice(0, 80)}）`, ['AI 请求异常']);
   }
   if (!result || result.ok !== true) {
     return failure(

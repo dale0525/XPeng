@@ -7,8 +7,8 @@
  * - 本文件只做依赖装配与薄路由，不包含任何原生调度实现。
  */
 import type { OpenAiClient, OpenAiClientDeps } from './ai/openai-client.ts';
-import type { AiConfigSummary } from '@xpeng/protocol';
-import type { VehicleStatus } from '@xpeng/protocol';
+import type { AiConfigSummary } from '@xpeng/protocol/src/ai-contracts.ts';
+import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
 import type { ToolEngineDeps, AiRuntimeConfigInput } from './ai/tool-engine.ts';
 import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
@@ -22,6 +22,7 @@ import {
   type ScheduleRuleEngine,
   type ScheduleRuleEngineDeps,
   type ScheduleSessionStoreLike,
+  type ScheduleSingleFlightLock,
 } from './schedule-rule-engine.ts';
 import {
   createScheduleAgentRunner,
@@ -37,7 +38,7 @@ import type {
   ScheduleTask,
   ScheduleTaskRunResult,
   ScheduleTriggerSource,
-} from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 
 export interface ScheduleRuntimeDeps {
   store?: Partial<ScheduleEngineStore>;
@@ -161,10 +162,22 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
                 : () => Date.now();
   const resolvedNotifier: ScheduleNotifier =
     deps.notifier ?? deps.ruleDeps?.notifier ?? deps.agentDeps?.notifier ?? createDefaultNotifier();
+  let sharedLocked = false;
+  const sharedInFlightLock: ScheduleSingleFlightLock = {
+    tryAcquire() {
+      if (sharedLocked) return false;
+      sharedLocked = true;
+      return true;
+    },
+    release() {
+      sharedLocked = false;
+    },
+  };
 
   const ruleDeps: ScheduleRuleEngineDeps = {
     ...(deps.ruleDeps ?? {}),
     store,
+    inFlightLock: sharedInFlightLock,
     sessionStore: deps.sessionStore ?? deps.ruleDeps?.sessionStore,
     getSessionState: deps.getSessionState ?? deps.ruleDeps?.getSessionState,
     isCloudOffline: deps.isCloudOffline ?? deps.ruleDeps?.isCloudOffline,
@@ -200,6 +213,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
   const agentDeps: ScheduleAgentRunnerDeps = {
     ...(deps.agentDeps ?? {}),
     store,
+    inFlightLock: sharedInFlightLock,
     sessionStore: deps.sessionStore ?? deps.agentDeps?.sessionStore,
     getSessionState: deps.getSessionState ?? deps.agentDeps?.getSessionState,
     isCloudOffline: deps.isCloudOffline ?? deps.agentDeps?.isCloudOffline,
@@ -276,6 +290,48 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     }
   };
 
+  const dispatchResolvedTask = async (
+    task: ScheduleTask,
+    payload: ScheduleHeadlessPayload,
+    explicitNow?: number,
+  ): Promise<ScheduleTaskRunResult> => {
+    const vin = payload.vin || task.vin;
+    const uid = payload.uid || task.uid;
+    if (payload.vin && task.vin && payload.vin !== task.vin) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'forbidden',
+        message: '触发车辆与任务归属不一致，已拒绝执行',
+      };
+    }
+    if (payload.uid && task.uid && payload.uid !== task.uid) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'forbidden',
+        message: '触发账号与任务归属不一致，已拒绝执行',
+      };
+    }
+    const now =
+      typeof explicitNow === 'number' && Number.isFinite(explicitNow)
+        ? explicitNow
+        : typeof payload.enqueuedAt === 'number' && Number.isFinite(payload.enqueuedAt)
+          ? payload.enqueuedAt
+          : clock();
+    const options = {
+      slot: payload.slot || `alarm:${now}`,
+      triggerSource: payload.triggerSource,
+      uid,
+      vin,
+      now,
+    };
+    if (task.mode === 'rule') {
+      return ruleEngine.executeTask(task, options);
+    }
+    return agentEngine.executeTask(task, options);
+  };
+
   const runTask = async (payload: ScheduleHeadlessPayload): Promise<ScheduleTaskRunResult> => {
     const task = await getTask(payload.taskId);
     if (!task) {
@@ -305,10 +361,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         };
       }
     }
-    if (task.mode === 'rule') {
-      return ruleEngine.runTask({ ...payload, vin: payload.vin || task.vin, uid: payload.uid || task.uid });
-    }
-    return agentEngine.runTask({ ...payload, vin: payload.vin || task.vin, uid: payload.uid || task.uid });
+    return dispatchResolvedTask(task, payload);
   };
 
   const triggerExternal = async (
@@ -341,15 +394,19 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       };
     }
     const now = input.now ?? clock();
-    return runTask({
-      taskId: task.id,
-      slot: input.slot ?? `external:${now}`,
-      triggerSource: 'external',
-      vin: task.vin,
-      uid: task.uid,
-      ...(input.token ? { token: input.token } : {}),
-      enqueuedAt: now,
-    });
+    return dispatchResolvedTask(
+      task,
+      {
+        taskId: task.id,
+        slot: input.slot ?? `external:${now}`,
+        triggerSource: 'external',
+        vin: task.vin,
+        uid: task.uid,
+        ...(input.token ? { token: input.token } : {}),
+        enqueuedAt: now,
+      },
+      now,
+    );
   };
 
   const runNow = async (input: ScheduleRunNowInput): Promise<ScheduleTaskRunResult> => {
@@ -371,14 +428,18 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       };
     }
     const now = input.now ?? clock();
-    return runTask({
-      taskId: task.id,
-      slot: input.slot ?? `manual:${now}`,
-      triggerSource: input.triggerSource ?? 'manual',
-      vin: task.vin,
-      uid: task.uid,
-      enqueuedAt: now,
-    });
+    return dispatchResolvedTask(
+      task,
+      {
+        taskId: task.id,
+        slot: input.slot ?? `manual:${now}`,
+        triggerSource: input.triggerSource ?? 'manual',
+        vin: task.vin,
+        uid: task.uid,
+        enqueuedAt: now,
+      },
+      now,
+    );
   };
 
   let unregisterHandle: (() => void) | null = null;

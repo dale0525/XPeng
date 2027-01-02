@@ -10,8 +10,8 @@
 import {
   normalizeAiPrivacySettings,
   type AiPrivacySettings,
-} from '@xpeng/protocol';
-import type { ScheduleGuards } from '@xpeng/protocol';
+} from '@xpeng/protocol/src/ai-contracts.ts';
+import type { ScheduleGuards } from '@xpeng/protocol/src/schedule-contracts.ts';
 import {
   getAppAndDeviceContext,
   getLocationContext,
@@ -19,7 +19,7 @@ import {
   getWifiContext,
   type ContextToolDeps,
 } from './ai/context-tools.ts';
-import type { VehicleStatus } from '@xpeng/protocol';
+import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
 
 /** 可选的常用地点 / Wi-Fi SSID 扩展守卫（在 #62 契约字段之外按需启用）。 */
 export interface ScheduleGuardExtensions {
@@ -339,7 +339,12 @@ export async function evaluateScheduleGuards(
             ),
           );
         } else {
-          const checkMax = (guardName: string, limitRaw: unknown, wording: '未低于' | '未低于或等于' = '未低于') => {
+          const checkMax = (
+            guardName: string,
+            limitRaw: unknown,
+            wording: '未低于' | '未低于或等于' = '未低于',
+            inclusive = false,
+          ) => {
             const limit = finiteNumber(limitRaw);
             evaluated.push(guardName);
             if (limit === null) {
@@ -352,7 +357,8 @@ export async function evaluateScheduleGuards(
               );
               return;
             }
-            if (temp >= limit) {
+            const tooHot = inclusive ? temp > limit : temp >= limit;
+            if (tooHot) {
               violations.push(
                 violation(
                   'outside_too_hot',
@@ -397,7 +403,7 @@ export async function evaluateScheduleGuards(
           }
           if (weatherGuards && typeof weatherGuards === 'object') {
             if (weatherGuards.maxTempC !== undefined) {
-              checkMax('weather.maxTempC', weatherGuards.maxTempC, '未低于或等于');
+              checkMax('weather.maxTempC', weatherGuards.maxTempC, '未低于或等于', true);
             }
             if (weatherGuards.minTempC !== undefined) {
               checkMin('weather.minTempC', weatherGuards.minTempC);
@@ -512,57 +518,59 @@ export async function evaluateScheduleGuards(
       }
     }
 
-    const wifiNames = Array.isArray(guards.wifiSsids)
-      ? guards.wifiSsids.filter((name): name is string => typeof name === 'string' && !!name.trim()).map((name) => name.trim())
-      : [];
-    const needsWifi = phoneGuards.requireWifi === true || wifiNames.length > 0;
-    if (needsWifi) {
-      if (!privacy.allowWifi) {
+  }
+
+  const wifiNames = Array.isArray(guards.wifiSsids)
+    ? guards.wifiSsids.filter((name): name is string => typeof name === 'string' && !!name.trim()).map((name) => name.trim())
+    : [];
+  const requireWifi = phoneGuards && typeof phoneGuards === 'object' && phoneGuards.requireWifi === true;
+  const needsWifi = requireWifi || wifiNames.length > 0;
+  if (needsWifi) {
+    if (!privacy.allowWifi) {
+      const message = '未开启 Wi-Fi 信息共享权限，无法读取当前 Wi-Fi，已跳过本定时任务';
+      warnings.push(message);
+      evaluated.push(requireWifi ? 'phone.requireWifi.privacy' : 'wifiSsids.privacy');
+      violations.push(
+        violation('privacy_disabled', requireWifi ? 'phone.requireWifi' : 'wifiSsids', message, true, false),
+      );
+    } else {
+      const result = await getWifiContext(deps);
+      if (!result.ok) {
         const message = '未开启 Wi-Fi 信息共享权限，无法读取当前 Wi-Fi，已跳过本定时任务';
         warnings.push(message);
-        evaluated.push('phone.requireWifi.privacy');
+        evaluated.push(requireWifi ? 'phone.requireWifi.privacy' : 'wifiSsids.privacy');
         violations.push(
-          violation('privacy_disabled', 'phone.requireWifi', message, true, false),
+          violation('privacy_disabled', requireWifi ? 'phone.requireWifi' : 'wifiSsids', message, true, false),
         );
       } else {
-        const result = await getWifiContext(deps);
-        if (!result.ok) {
-          const message = '未开启 Wi-Fi 信息共享权限，无法读取当前 Wi-Fi，已跳过本定时任务';
-          warnings.push(message);
-          evaluated.push('phone.requireWifi.privacy');
-          violations.push(
-            violation('privacy_disabled', 'phone.requireWifi', message, true, false),
-          );
-        } else {
-          const ssid = result.data.ssid;
-          snapshot.wifiConnected = ssid !== null;
-          if (phoneGuards.requireWifi === true) {
-            evaluated.push('phone.requireWifi');
-            if (!ssid) {
-              violations.push(
-                violation(
-                  'wifi_not_connected',
-                  'phone.requireWifi',
-                  result.data.unavailableReason === 'wifi_disabled'
-                    ? '手机未连接 Wi-Fi，已跳过本定时任务'
-                    : '无法读取当前 Wi-Fi 名称，已跳过本定时任务',
-                  true,
-                  false,
-                ),
-              );
-            }
+        const ssid = result.data.ssid;
+        snapshot.wifiConnected = ssid !== null;
+        if (requireWifi) {
+          evaluated.push('phone.requireWifi');
+          if (!ssid) {
+            violations.push(
+              violation(
+                'wifi_not_connected',
+                'phone.requireWifi',
+                result.data.unavailableReason === 'wifi_disabled'
+                  ? '手机未连接 Wi-Fi，已跳过本定时任务'
+                  : '无法读取当前 Wi-Fi 名称，已跳过本定时任务',
+                true,
+                false,
+              ),
+            );
           }
-          if (wifiNames.length > 0) {
-            evaluated.push('wifiSsids');
-            if (!ssid) {
-              violations.push(
-                violation('wifi_not_connected', 'wifiSsids', '手机未连接 Wi-Fi，已跳过本定时任务', true, false),
-              );
-            } else if (!wifiNames.includes(ssid)) {
-              violations.push(
-                violation('wifi_mismatch', 'wifiSsids', '当前 Wi-Fi 未命中指定网络，已跳过本定时任务', true, false),
-              );
-            }
+        }
+        if (wifiNames.length > 0) {
+          evaluated.push('wifiSsids');
+          if (!ssid) {
+            violations.push(
+              violation('wifi_not_connected', 'wifiSsids', '手机未连接 Wi-Fi，已跳过本定时任务', true, false),
+            );
+          } else if (!wifiNames.includes(ssid)) {
+            violations.push(
+              violation('wifi_mismatch', 'wifiSsids', '当前 Wi-Fi 未命中指定网络，已跳过本定时任务', true, false),
+            );
           }
         }
       }

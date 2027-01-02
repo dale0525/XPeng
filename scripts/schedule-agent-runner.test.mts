@@ -8,6 +8,13 @@ import {
 } from '../apps/mobile/src/core/ai/schedule-agent-runner.ts';
 import { maskAiApiKey } from '../apps/mobile/src/core/ai/tool-engine.ts';
 import { buildToolRegistry } from '../apps/mobile/src/core/ai/tool-registry.ts';
+import { base64Encode } from '../packages/protocol/src/bytes.ts';
+import { syntheticAuthFrame } from './remote-start-vectors.mts';
+import {
+  assertControlAllowed,
+  resetControlGate,
+  revokeAllScheduleGrants,
+} from '../packages/protocol/src/ai-control-gate.ts';
 import { createScheduleRuntime } from '../apps/mobile/src/core/schedule-runtime.ts';
 import { resolveScheduleEngineStore } from '../apps/mobile/src/core/schedule-rule-engine.ts';
 import {
@@ -164,6 +171,7 @@ function makeFakeStore(task: ScheduleTask | null, opts: {
 } = {}) {
   const logs: ScheduleRunLog[] = [...(opts.logs ?? [])];
   const claims: Array<{ taskId: string; slot: string; vin: string }> = [];
+  let epoch = 5;
   const base = {
     async getTask(id: string) {
       return task && task.id === id ? task : null;
@@ -172,7 +180,7 @@ function makeFakeStore(task: ScheduleTask | null, opts: {
       return opts.policy ?? 'deny';
     },
     async getEpoch() {
-      return 5;
+      return epoch;
     },
     async getBoundPileMac() {
       return opts.boundPileMac ?? null;
@@ -197,7 +205,17 @@ function makeFakeStore(task: ScheduleTask | null, opts: {
       return token === 'good-token';
     },
   };
-  return { store: resolveScheduleEngineStore(base), logs, claims };
+  return {
+    store: resolveScheduleEngineStore(base),
+    logs,
+    claims,
+    getEpoch: () => epoch,
+    bumpEpoch: () => {
+      epoch += 1;
+      revokeAllScheduleGrants();
+      return epoch;
+    },
+  };
 }
 
 function baseAgentDeps(
@@ -262,7 +280,12 @@ test('AI 后台执行器：主动 sessionStore.init 后复用工具引擎执行�
   assert.equal(calls.length, 2);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.id, 'hvac.on');
-  assert.equal((sent[0]!.auth as { origin?: string }).origin, 'agent');
+  assert.equal((sent[0]!.auth as { origin?: string }).origin, 'schedule');
+  assert.equal((sent[0]!.auth as { mode?: string }).mode, 'agent');
+  assert.equal((sent[0]!.auth as { policy?: string }).policy, 'deny');
+  assert.equal((sent[0]!.auth as { uid?: string }).uid, 'uid_agent');
+  assert.equal((sent[0]!.auth as { vin?: string }).vin, 'VIN_AGENT_0001');
+  assert.equal((sent[0]!.auth as { epoch?: number }).epoch, 5);
   assert.equal(result.log?.status, 'success');
   assert.equal(fake.logs.length, 1);
   assert.equal(fake.claims.length, 1);
@@ -305,7 +328,7 @@ test('AI 后台执行器：deny / rules_only 下高敏动作严禁自动签票�
   }
 });
 
-test('AI 后台执行器：policy=all 才放行高敏动作（一次性确认票绑定仍生效）', async () => {
+test('AI 后台执行器：policy=all 才放行高敏动作（一次性 ScheduleGrant 绑定生效）', async () => {
   const task = makeAgentTask();
   const fake = makeFakeStore(task, { policy: 'all' });
   const { client } = makeFakeClient([
@@ -325,9 +348,20 @@ test('AI 后台执行器：policy=all 才放行高敏动作（一次性确认票
   const result = await runner.executeTask(task, { slot: 'slot_all' });
   assert.equal(result.status, 'success', result.message);
   assert.equal(auths.length, 1);
-  const auth = auths[0]!.auth as { origin?: string; ticket?: { commandId?: string } };
-  assert.equal(auth.origin, 'agent');
-  assert.equal(auth.ticket?.commandId, 'door.unlock');
+  const auth = auths[0]!.auth as {
+    origin?: string;
+    mode?: string;
+    policy?: string;
+    taskId?: string;
+    grant?: { commandId?: string; mode?: string; taskId?: string };
+  };
+  assert.equal(auth.origin, 'schedule');
+  assert.equal(auth.mode, 'agent');
+  assert.equal(auth.policy, 'all');
+  assert.equal(auth.taskId, task.id);
+  assert.equal(auth.grant?.commandId, 'door.unlock');
+  assert.equal(auth.grant?.mode, 'agent');
+  assert.equal(auth.grant?.taskId, task.id);
 });
 
 test('AI 后台执行器：绑桩 pile.start 在 schedule AI 任务中可执行且保持绑桩上下文', async () => {
@@ -355,12 +389,16 @@ test('AI 后台执行器：绑桩 pile.start 在 schedule AI 任务中可执行�
   const req = pileCalls[0] as {
     mac?: string;
     action?: string;
-    auth?: { origin?: string; boundPileMac?: string };
+    epoch?: number;
+    boundPileMac?: string;
+    auth?: { origin?: string; boundPileMac?: string; epoch?: number };
   };
   assert.equal(req.mac, 'AA:BB:CC:DD:EE:FF');
   assert.equal(req.action, 'start');
-  assert.equal(req.auth?.origin, 'agent');
+  assert.equal(req.auth?.origin, 'schedule');
+  assert.equal(req.auth?.boundPileMac, 'AA:BB:CC:DD:EE:FF');
   assert.equal(typeof req.epoch, 'number');
+  assert.equal(typeof req.auth?.epoch, 'number');
   assert.equal(req.boundPileMac, 'AA:BB:CC:DD:EE:FF');
 });
 
@@ -667,6 +705,284 @@ test('运行时：注册 #62 runner、路由规则/AI、外部 token 校验、�
   runtime.dispose();
   assert.equal(hasScheduleTaskRunner(), false);
   runtime2.dispose();
+});
+
+test('AI 后台执行器：绑桩 pile.start 经真实 assertControlAllowed；policy=all 高敏 grant 经真实闸门且 finally 撤销', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const boundMac = 'AA:BB:CC:DD:EE:FF';
+  const pileFake = makeFakeStore(task, { boundPileMac: boundMac });
+  const pileClient = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'pile.start' })]),
+    () => okResult('已启动充电'),
+  ]);
+  let pileChecked = 0;
+  const pileRunner = createScheduleAgentRunner(
+    baseAgentDeps(pileFake.store, {
+      boundPileMac: boundMac,
+      openAiClient: pileClient.client,
+      getVehicleContext: async () => makeCtx({ boundPileMac: boundMac }),
+      pileRunner: async (request) => {
+        const auth = request.auth as { origin?: string };
+        assert.equal(auth.origin, 'schedule');
+        assert.doesNotThrow(() =>
+          assertControlAllowed(request.auth, `pile.${request.action}`, task.vin, NOW, {
+            uid: task.uid,
+            args: { mac: request.mac, action: request.action },
+            boundPileMac: request.boundPileMac,
+            mac: request.mac,
+          }),
+        );
+        pileChecked += 1;
+        return { ok: true };
+      },
+    }),
+  );
+  const pileResult = await pileRunner.executeTask(task, { slot: 'slot_pile_real_gate' });
+  assert.equal(pileResult.status, 'success', pileResult.message);
+  assert.equal(pileChecked, 1);
+
+  const allFake = makeFakeStore(task, { policy: 'all' });
+  const allClient = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'door.unlock' })]),
+    () => okResult('已解锁'),
+  ]);
+  let capturedAuth: unknown = null;
+  const allRunner = createScheduleAgentRunner(
+    baseAgentDeps(allFake.store, {
+      openAiClient: allClient.client,
+      sendCommand: async (def, _timeout, auth) => {
+        capturedAuth = auth;
+        assert.doesNotThrow(() =>
+          assertControlAllowed(auth, def.id, task.vin, NOW, {
+            uid: task.uid,
+            args: def.msgContent,
+            boundPileMac: null,
+          }),
+        );
+        return { ok: true, msgId: 'm1', echo: { cmd_type: 0 } };
+      },
+    }),
+  );
+  const allResult = await allRunner.executeTask(task, { slot: 'slot_all_real_gate' });
+  assert.equal(allResult.status, 'success', allResult.message);
+  assert.ok(capturedAuth);
+  assert.throws(() =>
+    assertControlAllowed(capturedAuth as never, 'door.unlock', task.vin, NOW, {
+      uid: task.uid,
+      args: (capturedAuth as { grant?: { argsHash?: unknown } }).grant?.argsHash ?? {},
+    }),
+  );
+});
+
+test('AI 后台执行器：执行中 bumpScheduleEpoch 撤销 grant 后物理下发被拒', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const fake = makeFakeStore(task, { policy: 'all' });
+  const { client } = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'door.unlock' })]),
+    () => okResult('已解锁'),
+  ]);
+  let denied = 0;
+  const runner = createScheduleAgentRunner(
+    baseAgentDeps(fake.store, {
+      openAiClient: client,
+      sendCommand: async (def, _timeout, auth) => {
+        fake.bumpEpoch();
+        try {
+          assertControlAllowed(auth, def.id, task.vin, NOW, {
+            uid: task.uid,
+            args: def.msgContent,
+          });
+        } catch {
+          denied += 1;
+          return { ok: false, msgId: '', error: 'epoch 已变化，授权撤销' };
+        }
+        return { ok: true, msgId: 'm1', echo: { cmd_type: 0 } };
+      },
+    }),
+  );
+  const result = await runner.executeTask(task, { slot: 'slot_epoch_revoke' });
+  assert.equal(denied, 1);
+  assert.notEqual(result.status, 'success');
+});
+
+test('AI 后台执行器：其余高敏动作在 deny/rules_only 下均拦截并返回 needs_confirmation', async () => {
+  const sensitiveActions = [
+    'door.unlock',
+    'trunk.open',
+    'trunk.close',
+    'window.down',
+    'light.horn',
+    'temp.park',
+    'remote.start',
+  ];
+  for (const policy of ['deny', 'rules_only'] as const) {
+    for (const commandId of sensitiveActions) {
+      resetControlGate();
+      const task = makeAgentTask();
+      const fake = makeFakeStore(task, { policy });
+      const { client } = makeFakeClient([
+        () => okResult('', [tc('c1', 'control_vehicle', { commandId })]),
+      ]);
+      let sends = 0;
+      const runner = createScheduleAgentRunner(
+        baseAgentDeps(fake.store, {
+          openAiClient: client,
+          sendCommand: async () => {
+            sends += 1;
+            return { ok: true };
+          },
+          executeRemoteStart: async () => {
+            sends += 1;
+            return { ok: true };
+          },
+        }),
+      );
+      const result = await runner.executeTask(task, { slot: `slot_${policy}_${commandId}` });
+      assert.equal(result.status, 'needs_confirmation', `${policy}:${commandId}`);
+      assert.equal(result.pendingAction, commandId, `${policy}:${commandId}`);
+      assert.equal(sends, 0, `${policy}:${commandId}`);
+    }
+  }
+});
+
+test('AI 后台执行器：maxToolSteps=3 封顶；上下文缺失/抛错 fail-closed；冷却/配额/槽位/单飞幂等', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const fake = makeFakeStore(task);
+  const { client, calls } = makeFakeClient([
+    () =>
+      okResult('', [
+        tc('c1', 'control_vehicle', { commandId: 'hvac.on' }),
+        tc('c2', 'control_vehicle', { commandId: 'window.up' }),
+        tc('c3', 'control_vehicle', { commandId: 'door.lock' }),
+        tc('c4', 'control_vehicle', { commandId: 'shade.close' }),
+      ]),
+    () => okResult('已执行'),
+  ]);
+  let sends = 0;
+  const capRunner = createScheduleAgentRunner(
+    baseAgentDeps(fake.store, {
+      openAiClient: client,
+      sendCommand: async () => {
+        sends += 1;
+        return { ok: true, msgId: 'm', echo: {} };
+      },
+    }),
+  );
+  await capRunner.executeTask(task, { slot: 'slot_cap' });
+  assert.equal(sends <= 3, true);
+  assert.equal(calls.length <= 2, true);
+
+  const ctxFake = makeFakeStore(task);
+  const ctxClient = makeFakeClient([() => okResult('不应调用模型')]);
+  let ctxSends = 0;
+  const ctxRunner = createScheduleAgentRunner(
+    baseAgentDeps(ctxFake.store, {
+      openAiClient: ctxClient.client,
+      getVehicleContext: async () => {
+        throw new Error('ctx failed');
+      },
+      sendCommand: async () => {
+        ctxSends += 1;
+        return { ok: true };
+      },
+    }),
+  );
+  const ctxResult = await ctxRunner.executeTask(task, { slot: 'slot_ctx_fail' });
+  assert.notEqual(ctxResult.status, 'success');
+  assert.equal(ctxSends, 0);
+  assert.equal(ctxClient.calls.length, 0);
+
+  let clock = NOW;
+  const quotaFake = makeFakeStore(task);
+  const quotaClient = makeFakeClient([() => okResult('已跳过')]);
+  const quotaRunner = createScheduleAgentRunner(
+    baseAgentDeps(quotaFake.store, {
+      now: () => clock,
+      openAiClient: quotaClient.client,
+    }),
+  );
+  const first = await quotaRunner.executeTask(task, { slot: 'slot_quota_1' });
+  assert.equal(first.status, 'success', first.message);
+  clock += 1_000;
+  const second = await quotaRunner.executeTask(task, { slot: 'slot_quota_2' });
+  assert.equal(second.status, 'skipped');
+  assert.match(second.message ?? '', /冷却|配额/);
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = false;
+  const flightFake = makeFakeStore(task);
+  const flightClient = makeFakeClient([
+    () => {
+      started = true;
+      return gate.then(() => okResult('已完成'));
+    },
+  ]);
+  const flightRunner = createScheduleAgentRunner(
+    baseAgentDeps(flightFake.store, { openAiClient: flightClient.client }),
+  );
+  const firstFlight = flightRunner.executeTask(task, { slot: 'slot_flight_1' });
+  while (!started) await new Promise((resolve) => setTimeout(resolve, 1));
+  const secondFlight = await flightRunner.executeTask(task, { slot: 'slot_flight_2' });
+  assert.equal(secondFlight.status, 'skipped');
+  assert.equal(secondFlight.errorCode, 'E_IN_FLIGHT');
+  release();
+  assert.equal((await firstFlight).status, 'success');
+});
+
+test('AI 后台执行器：deps.remoteStart 写前校验预算并标记已写，写后网络错误绝不重试', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const fake = makeFakeStore(task, { policy: 'all' });
+  const { client, calls } = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'remote.start' })]),
+    () => errorResult('network'),
+  ]);
+  let remoteSends = 0;
+  const runner = createScheduleAgentRunner(
+    baseAgentDeps(fake.store, {
+      openAiClient: client,
+      remoteStart: {
+        fetchAuthData: async () => [base64Encode(syntheticAuthFrame(131, 1))],
+        sendCommand: async () => {
+          remoteSends += 1;
+          return { ok: true, msgId: 'm1', echo: { code: 200, msg: '成功' } };
+        },
+      },
+    }),
+  );
+  const result = await runner.executeTask(task, { slot: 'slot_remote_no_retry' });
+  assert.equal(remoteSends, 1);
+  assert.equal(calls.length, 2);
+  assert.notEqual(result.status, 'success');
+});
+
+test('AI 后台执行器：dryRun 在 deny/rules_only 下不把高敏动作标 allowed 或放进 plannedCommands', async () => {
+  const task = makeAgentTask();
+  for (const policy of ['deny', 'rules_only'] as const) {
+    const fake = makeFakeStore(task, { policy });
+    const result = await dryRunAgentTask(
+      task,
+      baseAgentDeps(fake.store, {
+        getVehicleContext: async () => makeCtx(),
+      }),
+      { slot: `dry_${policy}` },
+    );
+    assert.equal(result.dryRun, true);
+    assert.equal(result.policy, policy);
+    const unlock = result.availableActions.find((a) => a.commandId === 'door.unlock');
+    if (unlock) {
+      assert.equal(unlock.riskLevel, 'forbidden', policy);
+      assert.equal(unlock.status, 'forbidden', policy);
+      assert.equal(unlock.requiresGrant, false, policy);
+    }
+    assert.equal(result.plannedCommands.includes('door.unlock'), false, policy);
+  }
 });
 
 test('静态边界：schedule-runtime 与规则引擎不 import native-schedule', () => {

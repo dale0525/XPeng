@@ -12,6 +12,12 @@ import {
   listScheduleTemplates,
   pruneScheduleTemplate,
 } from '../apps/mobile/src/core/schedule-templates.ts';
+import {
+  assertControlAllowed,
+  resetControlGate,
+} from '../packages/protocol/src/ai-control-gate.ts';
+import { base64Encode } from '../packages/protocol/src/bytes.ts';
+import { syntheticAuthFrame } from './remote-start-vectors.mts';
 import type {
   RuleScheduleTask,
   ScheduleRunLog,
@@ -313,6 +319,73 @@ test('规则引擎：remote.start 适配 executeRemoteStart 且高敏需 grant',
   assert.equal(auth.grant?.commandId, 'remote.start');
 });
 
+test('规则引擎：remote.start deps.remoteStart 经真实 assertControlAllowed 校验 argsHash 一致', async () => {
+  resetControlGate();
+  const task = makeTask({ actions: [{ commandId: 'remote.start' }] });
+  const fake = makeFakeStore(task, { policy: 'all', epoch: 7 });
+  let checked = 0;
+  let capturedAuth: Record<string, unknown> | null = null;
+  const engine = createScheduleRuleEngine(
+    baseDeps(fake.store, {
+      now: () => 1_800_000_000_000,
+      remoteStart: {
+        fetchAuthData: async () => [base64Encode(syntheticAuthFrame(131, 1))],
+        sendCommand: async (def, _timeout, auth) => {
+          capturedAuth = auth as unknown as Record<string, unknown>;
+          assert.doesNotThrow(() => {
+            assertControlAllowed(auth, def.id, task.vin, 1_800_000_000_000, {
+              uid: task.uid,
+              args: def.msgContent,
+              boundPileMac: null,
+            });
+            checked += 1;
+          });
+          return { ok: true, msgId: 'm1', echo: { code: 200, msg: '成功' } };
+        },
+      },
+    }),
+  );
+  const result = await engine.executeTask(task, { slot: 'slot_remote_real' });
+  assert.equal(result.status, 'success', result.message);
+  assert.equal(checked, 1);
+  assert.equal(capturedAuth?.origin, 'schedule');
+  const grant = (capturedAuth as { grant?: { grantId?: string } } | null)?.grant;
+  assert.ok(grant?.grantId);
+  // finally 撤销后同一 grant 不能再次通过真实闸门。
+  assert.throws(() =>
+    assertControlAllowed(capturedAuth, 'remote.start', task.vin, 1_800_000_000_000, {
+      uid: task.uid,
+      args: (capturedAuth as { grant?: { argsHash?: string } }).grant?.argsHash ?? {},
+    }),
+  );
+});
+
+test('规则引擎：remote.start 使用 executeRemoteStart 时真实闸门校验 argsHash', async () => {
+  resetControlGate();
+  const task = makeTask({ actions: [{ commandId: 'remote.start' }] });
+  const fake = makeFakeStore(task, { policy: 'all', epoch: 2 });
+  let checked = 0;
+  const engine = createScheduleRuleEngine(
+    baseDeps(fake.store, {
+      now: () => 1_800_000_000_000,
+      executeRemoteStart: async (input) => {
+        const auth = input.auth as { origin?: string; grant?: { argsHash?: string } };
+        assert.equal(auth.origin, 'schedule');
+        assertControlAllowed(input.auth, 'remote.start', task.vin, 1_800_000_000_000, {
+          uid: task.uid,
+          args: {},
+          boundPileMac: null,
+        });
+        checked += 1;
+        return { ok: true };
+      },
+    }),
+  );
+  const result = await engine.executeTask(task, { slot: 'slot_remote_exec' });
+  assert.equal(result.status, 'success', result.message);
+  assert.equal(checked, 1);
+});
+
 test('规则引擎：未绑桩私桩动作 fail-closed 并引导绑定', async () => {
   const task = makeTask({ actions: [{ commandId: 'pile.start' }] });
   const fake = makeFakeStore(task);
@@ -572,6 +645,94 @@ test('规则引擎：dryRunRule 真实拉取守卫、零物理出口/零槽位/�
   assert.equal(fake.logs.length, 0);
 });
 
+test('规则引擎：超限 waitSeconds 拒绝、最后一步不等待、异常释放单飞锁', async () => {
+  const badTask = makeTask({
+    actions: [{ commandId: 'door.lock', waitSeconds: 60 }],
+  });
+  const badFake = makeFakeStore(badTask);
+  let badSends = 0;
+  const badEngine = createScheduleRuleEngine(
+    baseDeps(badFake.store, {
+      sendCommand: async () => {
+        badSends += 1;
+        return { ok: true };
+      },
+    }),
+  );
+  const badResult = await badEngine.executeTask(badTask, { slot: 'slot_bad_wait' });
+  assert.equal(badResult.status, 'failed');
+  assert.equal(badResult.errorCode, 'E_INVALID_WAIT');
+  assert.equal(badSends, 0);
+
+  const lastTask = makeTask({
+    actions: [{ commandId: 'door.lock', waitSeconds: 5 }],
+  });
+  const lastFake = makeFakeStore(lastTask);
+  const sleeps: number[] = [];
+  const lastEngine = createScheduleRuleEngine(
+    baseDeps(lastFake.store, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      sendCommand: async () => ({ ok: true }),
+    }),
+  );
+  const lastResult = await lastEngine.executeTask(lastTask, { slot: 'slot_last_wait' });
+  assert.equal(lastResult.status, 'success', lastResult.message);
+  assert.deepEqual(sleeps, []);
+
+  const errTask = makeTask({ actions: [{ commandId: 'door.lock' }] });
+  const errFake = makeFakeStore(errTask);
+  let errClock = 1_800_000_000_000;
+  let first = true;
+  const errEngine = createScheduleRuleEngine(
+    baseDeps(errFake.store, {
+      now: () => errClock,
+      getVehicleContext: async () => ({ vehicleTypeCode: 'EA', function: {} }),
+      sendCommand: async () => {
+        if (first) {
+          first = false;
+          throw new Error('boom');
+        }
+        return { ok: true };
+      },
+    }),
+  );
+  const failed = await errEngine.executeTask(errTask, { slot: 'slot_err_lock' });
+  assert.equal(failed.status, 'failed');
+  errClock += 400_000;
+  const retry = await errEngine.executeTask(errTask, { slot: 'slot_err_lock_2' });
+  assert.notEqual(retry.errorCode, 'E_IN_FLIGHT');
+  assert.equal(retry.status, 'success', retry.message);
+});
+
+test('规则引擎：通知 title/taskTitle/skippedReason 统一脱敏', async () => {
+  const task = makeTask({
+    title: '敏感标题 13800138000',
+    actions: [{ commandId: 'door.lock' }],
+    guards: { minBatteryPercent: 90 },
+    notifyMode: 'every',
+  });
+  const fake = makeFakeStore(task);
+  const notifications: Array<Record<string, unknown>> = [];
+  const engine = createScheduleRuleEngine(
+    baseDeps(fake.store, {
+      notifier: async (payload) => {
+        notifications.push(payload as unknown as Record<string, unknown>);
+      },
+      getVehicleSnapshot: async () => ({ batteryPercent: 10, online: true, pileConnected: false }),
+    }),
+  );
+  const result = await engine.executeTask(task, { slot: 'slot_notify_redact' });
+  assert.equal(result.status, 'skipped');
+  assert.equal(notifications.length, 1);
+  const payload = notifications[0]!;
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes('13800138000'), false);
+  assert.match(String(payload.title ?? ''), /定时任务/);
+  assert.match(String(payload.taskTitle ?? ''), /敏感标题/);
+});
+
 test('规则引擎：单飞防重入，并发第二次触发跳过', async () => {
   const task = makeTask({ actions: [{ commandId: 'door.lock' }] });
   const fake = makeFakeStore(task);
@@ -606,7 +767,12 @@ test('模板库：五类模板、能力裁剪回退与绑桩/风险标注', () =
   for (const expected of ['冬日早晨预热', '睡前忘锁/关窗巡检', '低电量充电提醒', '地库私桩谷电充电', '下班前智能温控']) {
     assert.equal(names.includes(expected), true, expected);
   }
-  assert.equal(getScheduleTemplate('offwork-climate-ai')?.mode, 'agent');
+  const aiTemplate = getScheduleTemplate('offwork-climate-ai')!;
+  assert.equal(aiTemplate.mode, 'agent');
+  assert.equal(aiTemplate.risk.level, 'low');
+  const aiPruned = pruneScheduleTemplate(aiTemplate, { vehicleTypeCode: 'EA' });
+  assert.equal(aiPruned.available, true);
+  assert.equal(aiPruned.risk.level, 'low');
 
   const winter = getScheduleTemplate('winter-morning-preheat')!;
   const prunedSupported = pruneScheduleTemplate(winter, {

@@ -226,6 +226,73 @@ test('一句话草稿：畸形 JSON / 越权动作 / 非法字段 / 超限等待
   assert.equal(unknownResult.errorCode, 'forbidden_action');
 });
 
+test('一句话草稿：设置温度+提醒保留 notify；agent.prompt 禁止中文越权词；pile.mac 严格校验', async () => {
+  const tempRemind = await draftScheduleTask('每天 7:30 把空调调到 22 度并提醒我', {});
+  assert.equal(tempRemind.ok, true);
+  assert.equal(tempRemind.source, 'deterministic');
+  if (tempRemind.ok && tempRemind.draft.mode === 'rule') {
+    assert.equal(tempRemind.draft.actions.some((a) => a.commandId === 'hvac.temp'), true);
+    assert.equal(tempRemind.draft.actions.some((a) => a.commandId === 'notify'), true);
+  }
+
+  const escalationInput = await draftScheduleTask('如果检测到异常就直线召唤车辆', {
+    openAiClient: makeClient('{}').client,
+  });
+  assert.equal(escalationInput.ok, false);
+  assert.equal(escalationInput.errorCode, 'forbidden_action');
+
+  const agentEscalation = JSON.stringify({
+    mode: 'agent',
+    title: '越权提示',
+    trigger: { kind: 'daily', time: '07:30' },
+    prompt: '如果车外异常，就远程查看并直线召唤车辆',
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  const promptResult = await draftScheduleTask('如果条件满足就根据情况处理车辆', {
+    openAiClient: makeClient(agentEscalation).client,
+  });
+  assert.equal(promptResult.ok, false);
+  assert.equal(promptResult.errorCode, 'forbidden_action');
+
+  const badMac = JSON.stringify({
+    mode: 'rule',
+    title: '非法私桩 MAC',
+    trigger: { kind: 'daily', time: '23:30' },
+    actions: [{ commandId: 'pile.start', args: { mac: 'not-a-mac' } }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  const badMacResult = await draftScheduleTask('如果条件满足就根据情况启动充电', {
+    openAiClient: makeClient(badMac).client,
+    boundPileMac: 'AA:BB:CC:DD:EE:FF',
+  });
+  assert.equal(badMacResult.ok, false);
+  assert.equal(badMacResult.errorCode, 'schema_invalid');
+  assert.match(badMacResult.message, /MAC/);
+});
+
+test('一句话草稿：AI 异常信息脱敏 key 与 URL 后返回', async () => {
+  const client: OpenAiClient = {
+    async streamChat() {
+      throw new Error('upstream failed api_key=sk-1234567890abcdef url=https://api.example.com/v1/chat?key=abc');
+    },
+    async testConnection() {
+      return { ok: true, latencyMs: 1, model: 'm' };
+    },
+    cancel() {},
+  };
+  const result = await draftScheduleTask('如果条件满足就根据情况处理车辆', {
+    openAiClient: client,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'ai_failed');
+  assert.equal(result.message.includes('sk-1234567890abcdef'), false);
+  assert.equal(result.message.includes('api.example.com'), false);
+});
+
 test('一句话草稿：未配置 AI 时复杂句子优雅降级提示配置/重试；直接校验白名单', async () => {
   const noConfig = await draftScheduleTask('如果明天下雨就根据情况帮我把车弄舒服一点', {});
   assert.equal(noConfig.ok, false);
