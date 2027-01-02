@@ -213,4 +213,73 @@ class ScheduleTimeTest {
         assertEquals(millis(2027, 1, 4, 7, 30), rolledBack!!.triggerAt)
         assertTrue(rolledBack.triggerAt > entry.triggerAt)
     }
+
+    @Test
+    fun cronKindDelegatesToScheduleCronAndAdvancesPlanner() {
+        val after = millis(2026, 3, 6, 7, 30)
+        val expected = millis(2026, 3, 9, 7, 0)
+        assertEquals(
+            expected,
+            ScheduleTime.nextTriggerAt(
+                "cron",
+                time = "",
+                afterMillis = after,
+                zone = shanghai,
+                cronExpr = "0 7 * * 1-5",
+            ),
+        )
+        assertNull(ScheduleTime.nextTriggerAt("cron", time = "", afterMillis = after, zone = shanghai))
+        assertNull(
+            ScheduleTime.nextTriggerAt(
+                "cron",
+                time = "",
+                afterMillis = after,
+                zone = shanghai,
+                cronExpr = "60 7 * * *",
+            ),
+        )
+        assertEquals("cron", ScheduleTime.normalizeKind("cron"))
+        assertTrue(ScheduleTime.isRecurring("cron"))
+
+        val entry = ScheduleAlarmEntry(
+            taskId = "task-cron",
+            triggerAt = expected,
+            slot = "2026-03-09T07:00",
+            triggerKind = "cron",
+            cronExpr = "0 7 * * 1-5",
+        )
+        val next = ScheduleAlarmPlanner.nextEntry(entry, expected, shanghai)
+        assertNotNull(next)
+        assertEquals(millis(2026, 3, 10, 7, 0), next!!.triggerAt)
+        assertEquals("2026-03-10T07:00", next.slot)
+        assertEquals("0 7 * * 1-5", next.cronExpr)
+    }
+
+    @Test
+    fun onceIsRecognizedForCompatButNeverScheduled() {
+        assertEquals("once", ScheduleTime.normalizeKind("once"))
+        assertEquals("once", ScheduleTime.normalizeKind("one_time"))
+        assertEquals("once", ScheduleTime.normalizeKind("onetime"))
+        assertFalse(ScheduleTime.isRecurring("once"))
+        assertFalse(ScheduleTime.isRecurring("one_time"))
+        // 即使 triggerAt 在未来，once 也不再由 planner 推进/续排。
+        val futureOnce = ScheduleAlarmEntry(
+            taskId = "task-once",
+            triggerAt = millis(2027, 1, 2, 7, 30),
+            slot = "2027-01-02T07:30",
+            triggerKind = "once",
+            time = "07:30",
+        )
+        assertNull(ScheduleAlarmPlanner.nextEntry(futureOnce, millis(2027, 1, 1, 0, 0), shanghai))
+        // cron 表达式缺失/非法时返回 null，绝不崩溃。
+        assertNull(
+            ScheduleTime.nextTriggerAt(
+                "cron",
+                time = "07:30",
+                afterMillis = millis(2027, 1, 2, 7, 0),
+                zone = shanghai,
+                cronExpr = null,
+            ),
+        )
+    }
 }

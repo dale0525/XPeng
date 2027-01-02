@@ -50,6 +50,13 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                     handledRemovals.add(entry.taskId)
                     continue
                 }
+                // 双保险：once 已停用，不写入也不排程，清理并取消旧闹钟。
+                if (ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
+                    if (store.removeAlarm(entry.taskId)) removed += 1
+                    ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
+                    handledRemovals.add(entry.taskId)
+                    continue
+                }
                 desired.add(entry.taskId)
                 store.upsertAlarm(entry)
                 val result = ScheduleAlarmScheduler.schedule(appCtx, entry)
@@ -86,6 +93,13 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 return
             }
             if (!entry.enabled) {
+                val removed = if (store.removeAlarm(entry.taskId)) 1 else 0
+                ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
+                promise.resolve(syncResultMap(0, 0, 0, 0, removed))
+                return
+            }
+            // 双保险：once 已停用，不写入也不排程，清理并取消旧闹钟。
+            if (ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
                 val removed = if (store.removeAlarm(entry.taskId)) 1 else 0
                 ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
                 promise.resolve(syncResultMap(0, 0, 0, 0, removed))
@@ -275,6 +289,12 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 }
             }
         }
+        val triggerKind = ScheduleTime.normalizeKind(optString(map, "triggerKind"))
+        val cronExpr = optString(map, "cronExpr").ifEmpty { null }
+        if (triggerKind == ScheduleTime.KIND_CRON && cronExpr == null) return null
+        if (cronExpr != null && ScheduleCron.validate(cronExpr, afterMillis = triggerAt) != null) {
+            return null
+        }
         ScheduleAlarmEntry(
             taskId = taskId,
             triggerAt = triggerAt,
@@ -282,11 +302,12 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
             title = optString(map, "title"),
             vin = optString(map, "vin"),
             uid = optString(map, "uid"),
-            triggerKind = ScheduleTime.normalizeKind(optString(map, "triggerKind")),
+            triggerKind = triggerKind,
             time = optString(map, "time"),
             weekdays = weekdays,
             powerSaving = optBoolean(map, "powerSaving", false),
             enabled = true,
+            cronExpr = cronExpr,
         )
     }.getOrNull()
 

@@ -19,6 +19,7 @@ object ScheduleTime {
     const val KIND_WORKDAYS = "workdays"
     const val KIND_WEEKENDS = "weekends"
     const val KIND_CUSTOM = "custom"
+    const val KIND_CRON = "cron"
 
     private val TIME_REGEX = Regex("^([01]\\d|2[0-3]):([0-5]\\d)$")
     private val SLOT_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")
@@ -38,6 +39,7 @@ object ScheduleTime {
             KIND_WORKDAYS, "weekdays", "workday", "weekday" -> KIND_WORKDAYS
             KIND_WEEKENDS, "weekend" -> KIND_WEEKENDS
             KIND_CUSTOM -> KIND_CUSTOM
+            KIND_CRON -> KIND_CRON
             else -> KIND_ONCE
         }
     }
@@ -82,9 +84,14 @@ object ScheduleTime {
         weekdays: List<Int> = emptyList(),
         afterMillis: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        cronExpr: String? = null,
     ): Long? {
+        val normalized = normalizeKind(kind)
+        if (normalized == KIND_CRON) {
+            return ScheduleCron.nextTriggerAt(cronExpr, afterMillis, zone)
+        }
         val localTime = parseTime(time) ?: return null
-        val days = resolveDays(kind, weekdays) ?: return null
+        val days = resolveDays(normalized, weekdays) ?: return null
         val baseDate = Instant.ofEpochMilli(afterMillis).atZone(zone).toLocalDate()
         for (offset in 0..7) {
             val date = baseDate.plusDays(offset.toLong())

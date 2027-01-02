@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import java.time.ZoneId
 
 /**
  * 闹钟注册/取消/重启恢复与系统权限探测（精确闹钟、电池优化、通知设置）。
@@ -22,6 +23,7 @@ object ScheduleAlarmScheduler {
     const val MODE_EXACT = "exact"
     const val MODE_INEXACT = "inexact"
     const val MODE_FAILED = "failed"
+    const val MODE_SKIPPED = "skipped"
     const val EXTRA_TASK_ID = "xpeng.schedule.taskId"
     const val EXTRA_SLOT = "xpeng.schedule.slot"
     const val EXTRA_TRIGGER_AT = "xpeng.schedule.triggerAt"
@@ -47,13 +49,38 @@ object ScheduleAlarmScheduler {
 
     fun schedule(ctx: Context, entry: ScheduleAlarmEntry): ScheduleScheduleResult {
         val appCtx = ctx.applicationContext ?: ctx
+        val kind = ScheduleTime.normalizeKind(entry.triggerKind)
+        // 双保险：once 已停用，绝不排程，直接取消旧闹钟。
+        if (kind == ScheduleTime.KIND_ONCE) {
+            cancel(appCtx, entry.taskId)
+            return ScheduleScheduleResult(false, MODE_SKIPPED, "once_disabled")
+        }
+        var target = entry
+        if (kind == ScheduleTime.KIND_CRON) {
+            val zone = ZoneId.systemDefault()
+            val now = System.currentTimeMillis()
+            // 优先沿用当前 triggerAt（若它是合法 cron 命中点）；否则从当前时刻找下一次。
+            val afterMillis = if (entry.triggerAt > 0L) maxOf(now, entry.triggerAt - 1L) else now
+            val next = ScheduleCron.nextTriggerAt(entry.cronExpr, afterMillis, zone)
+            if (next == null) {
+                cancel(appCtx, entry.taskId)
+                return ScheduleScheduleResult(false, MODE_SKIPPED, ScheduleCron.E_CRON_NO_OCCURRENCE)
+            }
+            target = entry.copy(
+                triggerAt = next,
+                slot = ScheduleTime.formatSlot(next, zone),
+            )
+            if (target != entry) {
+                runCatching { ScheduleStore.get(appCtx).upsertAlarm(target) }
+            }
+        }
         val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             ?: return ScheduleScheduleResult(false, MODE_FAILED, "no_alarm_manager")
-        val pi = triggerPendingIntent(appCtx, entry)
+        val pi = triggerPendingIntent(appCtx, target)
         val exactAllowed = canScheduleExactAlarms(appCtx)
-        if (!entry.powerSaving && exactAllowed) {
+        if (!target.powerSaving && exactAllowed) {
             try {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.triggerAt, pi)
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target.triggerAt, pi)
                 return ScheduleScheduleResult(true, MODE_EXACT)
             } catch (e: SecurityException) {
                 Log.w(TAG, "exact alarm denied, fallback inexact: ${e.javaClass.simpleName}")
@@ -62,7 +89,7 @@ object ScheduleAlarmScheduler {
             }
         }
         return try {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.triggerAt, pi)
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, target.triggerAt, pi)
             ScheduleScheduleResult(true, MODE_INEXACT)
         } catch (e: Exception) {
             Log.w(TAG, "inexact alarm failed: ${e.javaClass.simpleName} ${e.message}")
@@ -103,11 +130,35 @@ object ScheduleAlarmScheduler {
                 skipped += 1
                 continue
             }
-            val target: ScheduleAlarmEntry = if (entry.triggerAt <= now) {
+            val kind = ScheduleTime.normalizeKind(entry.triggerKind)
+            // 双保险：存量 once 任务绝不排程，清理并取消旧闹钟。
+            if (kind == ScheduleTime.KIND_ONCE) {
+                store.removeAlarm(entry.taskId)
+                cancel(appCtx, entry.taskId)
+                skipped += 1
+                continue
+            }
+            val target: ScheduleAlarmEntry = if (kind == ScheduleTime.KIND_CRON) {
+                val zone = ZoneId.systemDefault()
+                val next = ScheduleCron.nextTriggerAt(entry.cronExpr, now, zone)
+                if (next == null) {
+                    store.removeAlarm(entry.taskId)
+                    cancel(appCtx, entry.taskId)
+                    skipped += 1
+                    continue
+                }
+                val resolved = entry.copy(
+                    triggerAt = next,
+                    slot = ScheduleTime.formatSlot(next, zone),
+                )
+                store.upsertAlarm(resolved)
+                resolved
+            } else if (entry.triggerAt <= now) {
                 if (ScheduleTime.isRecurring(entry.triggerKind)) {
                     val next = ScheduleAlarmPlanner.nextEntry(entry, now)
                     if (next == null) {
                         store.removeAlarm(entry.taskId)
+                        cancel(appCtx, entry.taskId)
                         skipped += 1
                         continue
                     }
@@ -115,6 +166,7 @@ object ScheduleAlarmScheduler {
                     next
                 } else {
                     store.removeAlarm(entry.taskId)
+                    cancel(appCtx, entry.taskId)
                     skipped += 1
                     continue
                 }

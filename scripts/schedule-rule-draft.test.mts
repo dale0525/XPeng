@@ -331,3 +331,126 @@ test('一句话草稿：未配置 AI 时复杂句子优雅降级提示配置/重
   assert.equal(protoAttempt.ok, false);
   assert.equal(protoAttempt.errorCode, 'schema_invalid');
 });
+
+test('一句话草稿：支持 Cron 触发校验，彻底拒绝并停止产出 once', async () => {
+  const cronValid = validateScheduleDraft({
+    mode: 'rule',
+    title: '工作日预热',
+    trigger: { kind: 'cron', expr: '0 7 * * 1-5' },
+    actions: [{ commandId: 'hvac.quickWarm' }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  assert.equal(cronValid.ok, true);
+  if (cronValid.ok) {
+    assert.equal(cronValid.draft.trigger.kind, 'cron');
+    assert.equal(cronValid.draft.trigger.expr, '0 7 * * 1-5');
+    assert.equal(cronValid.draft.trigger.time, undefined);
+  }
+
+  const cronInvalid = validateScheduleDraft({
+    mode: 'rule',
+    title: '非法 Cron',
+    trigger: { kind: 'cron', expr: '60 0 * * *' },
+    actions: [{ commandId: 'door.lock' }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  assert.equal(cronInvalid.ok, false);
+  assert.equal(cronInvalid.errorCode, 'schema_invalid');
+  if (!cronInvalid.ok) assert.match(cronInvalid.message, /Cron|范围/);
+
+  for (const trigger of [
+    { kind: 'cron', expr: '0 7 * * 1-5', time: '07:00' },
+    { kind: 'cron', expr: '0 7 * * 1-5', weekdays: [1] },
+    { kind: 'cron', expr: '' },
+    { kind: 'once', time: '07:30' },
+  ]) {
+    const result = validateScheduleDraft({
+      mode: 'rule',
+      title: '非法触发',
+      trigger,
+      actions: [{ commandId: 'door.lock' }],
+      notifyMode: 'failure_only',
+      maxDailyRuns: 1,
+      cooldownMs: 300000,
+    });
+    assert.equal(result.ok, false, `trigger ${JSON.stringify(trigger)} 必须拒绝`);
+    assert.equal(result.errorCode, 'schema_invalid');
+  }
+
+  const tomorrow = await draftScheduleTask('明天早上 8 点开空调', {});
+  assert.equal(tomorrow.ok, false);
+  assert.equal(tomorrow.draft, null);
+  assert.notEqual(tomorrow.errorCode, 'invalid_json');
+
+  const onceJson = JSON.stringify({
+    mode: 'rule',
+    title: '旧版一次',
+    trigger: { kind: 'once', time: '07:30' },
+    actions: [{ commandId: 'hvac.on' }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  const onceAi = await draftScheduleTask('早上帮我开空调', {
+    openAiClient: makeClient(onceJson).client,
+    preferAi: true,
+  });
+  assert.equal(onceAi.ok, false);
+  assert.equal(onceAi.errorCode, 'schema_invalid');
+
+  const cronJson = JSON.stringify({
+    mode: 'rule',
+    title: '工作日锁车',
+    trigger: { kind: 'cron', expr: '0 7 * * 1-5' },
+    actions: [{ commandId: 'door.lock' }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  const { client, calls } = makeClient(cronJson);
+  const cronAi = await draftScheduleTask('工作日早上七点锁车', {
+    openAiClient: client,
+    preferAi: true,
+  });
+  assert.equal(cronAi.ok, true);
+  assert.equal(cronAi.source, 'ai');
+  assert.equal(cronAi.draft.trigger.kind, 'cron');
+  assert.equal(cronAi.draft.trigger.expr, '0 7 * * 1-5');
+  const messages = calls[0]?.messages as Array<{ role: string; content: string }> | undefined;
+  const systemPrompt = messages?.[0]?.content ?? '';
+  assert.match(systemPrompt, /cron/);
+  assert.doesNotMatch(systemPrompt, /\bonce\b/i);
+});
+
+test('P1-4：按月/每年/每小时/数字日期/Cron 语句不被确定性解析劫持成 daily', async () => {
+  const cronJson = JSON.stringify({
+    mode: 'rule',
+    title: 'Cron 草稿',
+    trigger: { kind: 'cron', expr: '0 7 * * 1-5' },
+    actions: [{ commandId: 'hvac.quickWarm' }],
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+  });
+  const phrases = [
+    '每月 1 日 8 点预热车辆',
+    '每月 15 号 08:00 锁车',
+    '每小时整点提醒',
+    '每 15 分钟提醒',
+    '每年 1 月 1 日 8 点预热车辆',
+    'CRON 0 7 * * 1-5 预热车辆',
+  ];
+  for (const phrase of phrases) {
+    const { client, calls } = makeClient(cronJson);
+    const result = await draftScheduleTask(phrase, { openAiClient: client });
+    assert.equal(result.ok, true, `${phrase} 应成功生成`);
+    assert.equal(result.source, 'ai', `${phrase} 必须交由 AI 生成 Cron，而不是确定性 daily`);
+    assert.equal(calls.length, 1, `${phrase} 应调用 AI 一次`);
+    assert.equal(result.draft.trigger.kind, 'cron');
+    assert.equal(result.draft.trigger.expr, '0 7 * * 1-5');
+  }
+});

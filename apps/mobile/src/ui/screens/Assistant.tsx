@@ -298,6 +298,7 @@ export function AssistantScreen({
   onGoControl,
   openScheduleSignal = 0,
   openLogsSignal = 0,
+  onConsumeOpenSignals,
 }: {
   bottomInset: number;
   bottomOverlayInset: number;
@@ -316,10 +317,13 @@ export function AssistantScreen({
   onGoControl: () => void;
   openScheduleSignal?: number;
   openLogsSignal?: number;
+  onConsumeOpenSignals?: () => void;
 }): React.JSX.Element {
   const [assistantTab, setAssistantTab] = useState<'chat' | 'schedule'>('chat');
-  const [scheduleLogsSignal, setScheduleLogsSignal] = useState(0);
-  const [scheduleSecuritySignal, setScheduleSecuritySignal] = useState(0);
+  const [scheduleLogsVisible, setScheduleLogsVisible] = useState(false);
+  const [scheduleLogsRefreshSeq, setScheduleLogsRefreshSeq] = useState(0);
+  const [scheduleSecurityVisible, setScheduleSecurityVisible] = useState(false);
+  const [scheduleEditorVisible, setScheduleEditorVisible] = useState(false);
   const palette = usePalette();
   const scheduleColors = scheduleTheme(useScheme());
   const insets = useSafeAreaInsets();
@@ -417,15 +421,29 @@ export function AssistantScreen({
     if (nearBottomRef.current) scrollRef.current?.scrollToEnd({ animated: false });
   }, [effectiveInputHeight]);
 
-  // 深链通知拉起待确认层后，切到「定时任务」页签；确认执行后打开并刷新执行记录。
+  // 切离「定时任务」页签时统一关闭执行记录/安全设置/编辑器，避免回切自动重开。
   useEffect(() => {
-    if (openScheduleSignal > 0) setAssistantTab('schedule');
-  }, [openScheduleSignal]);
+    if (assistantTab !== 'schedule') {
+      setScheduleLogsVisible(false);
+      setScheduleSecurityVisible(false);
+      setScheduleEditorVisible(false);
+    }
+  }, [assistantTab]);
+
+  // 深链通知拉起待确认层后，切到「定时任务」页签；消费后立即由 App 清零，阻断跨主 Tab 重触发。
+  useEffect(() => {
+    if (openScheduleSignal > 0) {
+      setAssistantTab('schedule');
+      onConsumeOpenSignals?.();
+    }
+  }, [openScheduleSignal, onConsumeOpenSignals]);
   useEffect(() => {
     if (openLogsSignal <= 0) return;
     setAssistantTab('schedule');
-    setScheduleLogsSignal((prev) => prev + 1);
-  }, [openLogsSignal]);
+    setScheduleLogsVisible(true);
+    setScheduleLogsRefreshSeq((prev) => prev + 1);
+    onConsumeOpenSignals?.();
+  }, [openLogsSignal, onConsumeOpenSignals]);
 
   // 切车即清除已结算确认历史（App 切车会同步清空控制器，这里兜底清本地记录）。
   useEffect(() => {
@@ -537,7 +555,7 @@ export function AssistantScreen({
           <View className="flex-row items-center gap-2">
             <Pressable
               testID="schedule-open-logs"
-              onPress={() => setScheduleLogsSignal((prev) => prev + 1)}
+              onPress={() => setScheduleLogsVisible(true)}
               accessibilityRole="button"
               accessibilityLabel="执行记录"
               className="w-12 h-12 items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low active:translate-y-[1px]"
@@ -548,7 +566,7 @@ export function AssistantScreen({
             </Pressable>
             <Pressable
               testID="schedule-open-security"
-              onPress={() => setScheduleSecuritySignal((prev) => prev + 1)}
+              onPress={() => setScheduleSecurityVisible(true)}
               accessibilityRole="button"
               accessibilityLabel="安全与外部连招"
               className="w-12 h-12 items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low active:translate-y-[1px]"
@@ -903,10 +921,16 @@ export function AssistantScreen({
           vehicle={vehicle}
           bottomInset={bottomInset}
           bottomOverlayInset={bottomOverlayInset}
+          hasModelKey={summary.configured === true}
           onGoControl={onGoControl}
           onOpenConfig={onOpenConfig}
-          openLogsSignal={scheduleLogsSignal}
-          openSecuritySignal={scheduleSecuritySignal}
+          logsVisible={scheduleLogsVisible}
+          onLogsVisibleChange={setScheduleLogsVisible}
+          logsRefreshSeq={scheduleLogsRefreshSeq}
+          securityVisible={scheduleSecurityVisible}
+          onSecurityVisibleChange={setScheduleSecurityVisible}
+          editorVisible={scheduleEditorVisible}
+          onEditorVisibleChange={setScheduleEditorVisible}
         />
       )}
     </Animated.View>

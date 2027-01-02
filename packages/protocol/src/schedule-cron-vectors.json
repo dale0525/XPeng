@@ -1,0 +1,596 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "spec": {
+    "name": "xpeng-schedule-cron-vectors",
+    "version": 1,
+    "purpose": "Issue #70 跨语言（TS / Kotlin）Cron 语义单一真源：5 段标准 Cron 的解析、校验错误码与下一次触发时刻（本地时区 + DST）。",
+    "syntax": {
+      "fields": [
+        "minute",
+        "hour",
+        "dom",
+        "month",
+        "dow"
+      ],
+      "ranges": {
+        "minute": "0-59",
+        "hour": "0-23",
+        "dom": "1-31",
+        "month": "1-12",
+        "dow": "0-7 (0 and 7 both map to Sunday)"
+      },
+      "fieldCount": 5,
+      "separator": "ASCII whitespace split by /\\s+/ after trim; leading/trailing whitespace and multiple consecutive spaces are allowed",
+      "supportedTokens": [
+        "* (full range)",
+        "integer (single value)",
+        "a,b,c (comma list)",
+        "a-b (inclusive range, a <= b)",
+        "* / n or a-b/n (positive integer step; left side of '/' must be '*' or 'a-b' only)"
+      ],
+      "forbidden": [
+        "step left side must not be a single integer (e.g. 5/15) or a list (e.g. 1,3/2)",
+        "step must be a positive decimal integer (no 0, negative, '*', or non-numeric)",
+        "no names (MON/JAN), no ?, L, W, #, @macros",
+        "no empty list items (leading/trailing/double comma)"
+      ],
+      "domDowSemantics": "If BOTH raw DOM field text and raw DOW field text are not exactly '*', match when DOM matches OR DOW matches (standard Vixie Cron union). If either raw field text is exactly '*', the other field alone decides (and if both are '*', every day). Note: '*' check is on raw field text, so '*/1' counts as restricted.",
+      "domDowSemanticsExample": "expr '0 12 13 * 5' matches 12:00 on every 13th OR every Friday."
+    },
+    "timezone": {
+      "rule": "All matching and conversion use the vector's explicit IANA timeZone; never the host time zone. A candidate is a local wall-clock (date, hour, minute) in that zone.",
+      "localToInstant": {
+        "normal": "Unique instant.",
+        "springGap": "Nonexistent local wall time: shift forward by the DST gap duration, identical to java.time LocalDateTime.atZone(zone) (also identical to Python zoneinfo fold=0 pre-transition-offset instant). Example: 2026-03-08 02:30 America/New_York -> 2026-03-08T03:30:00-04:00 (07:30Z).",
+        "fallOverlap": "Ambiguous local wall time: take the FIRST (earlier-offset, pre-transition) occurrence, identical to java.time LocalDateTime.atZone(zone) and Python zoneinfo fold=0. The second occurrence is NEVER used. Example: 2026-11-01 01:30 America/New_York -> 2026-11-01T01:30:00-04:00 (05:30Z).",
+        "strictlyAfter": "Only instants strictly greater than afterMillis are candidates (millis > afterMillis). For fall overlap: if the first occurrence is <= afterMillis, the second occurrence is NOT used; search moves on to the next matching local wall time. Example: afterMillis = 2026-11-01T01:30:00-04:00 with '30 1 1 11 *' -> 2027-11-01T01:30:00-04:00.",
+        "dedupe": "Candidate local wall times are enumerated in ascending local wall-clock order per local date (hour then minute). If two distinct local wall times map to the same instant (possible in a spring gap, e.g. 02:30 and 03:30 both map to 03:30 EDT), keep only the first occurrence of that instant (dedupe by millis).",
+        "startDate": "Enumeration starts at the local date of afterMillis in timeZone and checks ALL matching times on that date (do not skip wall times earlier than afterMillis's local time, because a spring-gap shift can still map them to an instant > afterMillis).",
+        "note": "Both TS Intl.DateTimeFormat and Kotlin java.time must implement this exact local-wall-clock -> instant rule."
+      }
+    },
+    "searchLimit": {
+      "maxYears": 8,
+      "rule": "Only consider candidate local dates date <= afterLocalDate.plusYears(8) (if afterLocalDate is Feb 29, clamp the limit to Feb 28). If no instant is found, return null and error E_CRON_NO_OCCURRENCE.",
+      "example": "expr '0 0 29 2 *' with afterMillis 2024-03-01T00:00:00+08:00 (Asia/Shanghai) hits 2028-02-29T00:00:00+08:00 within the 8-year window."
+    },
+    "validationOrder": [
+      "1. If expr is not a string, trim is empty, or whitespace-split field count != 5 -> E_CRON_FIELD_COUNT. (Leading '@' is checked before field count: see step 2.)",
+      "2. If trimmed expr starts with '@' -> E_CRON_SYNTAX (macros like @daily are unsupported).",
+      "3. Split on /\\s+/; if field count != 5 -> E_CRON_FIELD_COUNT.",
+      "4. Per field, split on ','; any empty item -> E_CRON_SYNTAX.",
+      "5. Per item: if it contains '/', validate step first: step text must match ^\\d+$ and value > 0 else E_CRON_STEP_INVALID; left side must be '*' or '^\\d+-\\d+$' else E_CRON_STEP_INVALID.",
+      "6. Item/range token syntax: only '*', ^\\d+$, ^\\d+-\\d+$ allowed; anything else -> E_CRON_SYNTAX.",
+      "7. Numeric range check against the field's allowed range -> E_CRON_OUT_OF_RANGE.",
+      "8. Range order check a <= b -> E_CRON_RANGE_ORDER.",
+      "9. Structural validation passes but nextOccurrence finds nothing within 8 years -> E_CRON_NO_OCCURRENCE."
+    ],
+    "errorCodes": {
+      "E_CRON_FIELD_COUNT": "Not 5 whitespace-separated fields (empty/whitespace string counts as 0 fields).",
+      "E_CRON_OUT_OF_RANGE": "A numeric value (single, range endpoint, or step-generated value endpoint) is outside the field's allowed range.",
+      "E_CRON_RANGE_ORDER": "Range a-b has a > b.",
+      "E_CRON_STEP_INVALID": "Step is not a positive decimal integer, or step left side is not '*' or 'a-b'.",
+      "E_CRON_SYNTAX": "Unsupported token/structure (names, ?, L, W, #, @macro, empty list item, malformed range).",
+      "E_CRON_NO_OCCURRENCE": "Expression is structurally valid but has no matching instant within 8 years of afterMillis (e.g. Feb 31, Apr 31)."
+    }
+  },
+  "version": 1,
+  "errorCodes": [
+    "E_CRON_FIELD_COUNT",
+    "E_CRON_OUT_OF_RANGE",
+    "E_CRON_RANGE_ORDER",
+    "E_CRON_STEP_INVALID",
+    "E_CRON_SYNTAX",
+    "E_CRON_NO_OCCURRENCE"
+  ],
+  "validVectors": [
+    {
+      "id": "workdays-cross-weekend",
+      "expr": "0 7 * * 1-5",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772753400000,
+      "afterIso": "2026-03-06T07:30:00+08:00",
+      "expectedNextMillis": 1773010800000,
+      "expectedNextIso": "2026-03-09T07:00:00+08:00",
+      "note": "工作日 07:00；周五 07:30 已过，跨周末到周一 2026-03-09 07:00。",
+      "expectedNext3Millis": [
+        1773010800000,
+        1773097200000,
+        1773183600000
+      ],
+      "expectedNext3Iso": [
+        "2026-03-09T07:00:00+08:00",
+        "2026-03-10T07:00:00+08:00",
+        "2026-03-11T07:00:00+08:00"
+      ]
+    },
+    {
+      "id": "daily-not-yet",
+      "expr": "30 22 * * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772802000000,
+      "afterIso": "2026-03-06T21:00:00+08:00",
+      "expectedNextMillis": 1772807400000,
+      "expectedNextIso": "2026-03-06T22:30:00+08:00",
+      "note": "每天 22:30；当天尚未到点，命中当天。"
+    },
+    {
+      "id": "daily-already-passed",
+      "expr": "30 22 * * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772807400000,
+      "afterIso": "2026-03-06T22:30:00+08:00",
+      "expectedNextMillis": 1772893800000,
+      "expectedNextIso": "2026-03-07T22:30:00+08:00",
+      "note": "每天 22:30；afterMillis 恰为触发时刻，严格 > 跳到次日。"
+    },
+    {
+      "id": "weekend-0-and-6",
+      "expr": "0 23 * * 0,6",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772769600000,
+      "afterIso": "2026-03-06T12:00:00+08:00",
+      "expectedNextMillis": 1772895600000,
+      "expectedNextIso": "2026-03-07T23:00:00+08:00",
+      "note": "周末 23:00；0=周日、6=周六，周五中午之后先命中周六。",
+      "expectedNext3Millis": [
+        1772895600000,
+        1772982000000,
+        1773500400000
+      ],
+      "expectedNext3Iso": [
+        "2026-03-07T23:00:00+08:00",
+        "2026-03-08T23:00:00+08:00",
+        "2026-03-14T23:00:00+08:00"
+      ]
+    },
+    {
+      "id": "step-15-exact-boundary",
+      "expr": "*/15 * * * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772763300000,
+      "afterIso": "2026-03-06T10:15:00+08:00",
+      "expectedNextMillis": 1772764200000,
+      "expectedNextIso": "2026-03-06T10:30:00+08:00",
+      "note": "每 15 分钟；afterMillis 恰在 10:15 整点，严格 > 命中 10:30。",
+      "expectedNext3Millis": [
+        1772764200000,
+        1772765100000,
+        1772766000000
+      ],
+      "expectedNext3Iso": [
+        "2026-03-06T10:30:00+08:00",
+        "2026-03-06T10:45:00+08:00",
+        "2026-03-06T11:00:00+08:00"
+      ]
+    },
+    {
+      "id": "range-step-10-50-20",
+      "expr": "10-50/20 * * * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772764200000,
+      "afterIso": "2026-03-06T10:30:00+08:00",
+      "expectedNextMillis": 1772765400000,
+      "expectedNextIso": "2026-03-06T10:50:00+08:00",
+      "note": "分钟 10-50 步长 20 = 10,30,50；afterMillis 恰在 10:30，命中 10:50。",
+      "expectedNext3Millis": [
+        1772765400000,
+        1772766600000,
+        1772767800000
+      ],
+      "expectedNext3Iso": [
+        "2026-03-06T10:50:00+08:00",
+        "2026-03-06T11:10:00+08:00",
+        "2026-03-06T11:30:00+08:00"
+      ]
+    },
+    {
+      "id": "monthly-first",
+      "expr": "0 8 1 * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1773536400000,
+      "afterIso": "2026-03-15T09:00:00+08:00",
+      "expectedNextMillis": 1775001600000,
+      "expectedNextIso": "2026-04-01T08:00:00+08:00",
+      "note": "每月 1 日 08:00；从 3 月 15 日跳到 4 月 1 日。"
+    },
+    {
+      "id": "weekly-monday",
+      "expr": "0 9 * * 1",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772589600000,
+      "afterIso": "2026-03-04T10:00:00+08:00",
+      "expectedNextMillis": 1773018000000,
+      "expectedNextIso": "2026-03-09T09:00:00+08:00",
+      "note": "每周一 09:00；从周三命中下一个周一 2026-03-09。"
+    },
+    {
+      "id": "dow-7-sunday",
+      "expr": "0 9 * * 7",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772589600000,
+      "afterIso": "2026-03-04T10:00:00+08:00",
+      "expectedNextMillis": 1772931600000,
+      "expectedNextIso": "2026-03-08T09:00:00+08:00",
+      "note": "DOW=7 映射周日；从周三命中 2026-03-08（周日）09:00。"
+    },
+    {
+      "id": "dom-dow-vixie-or",
+      "expr": "0 12 13 * 5",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1775836800000,
+      "afterIso": "2026-04-11T00:00:00+08:00",
+      "expectedNextMillis": 1776052800000,
+      "expectedNextIso": "2026-04-13T12:00:00+08:00",
+      "note": "DOM=13 与 DOW=5（周五）均非 *，Vixie OR 并集：4/13（13 日）、4/17（周五）、4/24（周五）。",
+      "expectedNext3Millis": [
+        1776052800000,
+        1776398400000,
+        1777003200000
+      ],
+      "expectedNext3Iso": [
+        "2026-04-13T12:00:00+08:00",
+        "2026-04-17T12:00:00+08:00",
+        "2026-04-24T12:00:00+08:00"
+      ]
+    },
+    {
+      "id": "leap-feb29-from-2026",
+      "expr": "0 0 29 2 *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772294400000,
+      "afterIso": "2026-03-01T00:00:00+08:00",
+      "expectedNextMillis": 1835366400000,
+      "expectedNextIso": "2028-02-29T00:00:00+08:00",
+      "note": "闰年 2 月 29 日；从 2026 跳到 2028-02-29。"
+    },
+    {
+      "id": "leap-feb29-within-8y-after-2024",
+      "expr": "0 0 29 2 *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1709222400000,
+      "afterIso": "2024-03-01T00:00:00+08:00",
+      "expectedNextMillis": 1835366400000,
+      "expectedNextIso": "2028-02-29T00:00:00+08:00",
+      "note": "8 年搜索上限内可命中：2024 闰年之后命中 2028-02-29（距 after 约 4 年）。"
+    },
+    {
+      "id": "small-month-skip-31",
+      "expr": "0 0 31 * *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1774972800000,
+      "afterIso": "2026-04-01T00:00:00+08:00",
+      "expectedNextMillis": 1780156800000,
+      "expectedNextIso": "2026-05-31T00:00:00+08:00",
+      "note": "每月 31 日；4 月无 31 日跳到 2026-05-31，6 月无 31 日跳到 2026-07-31。",
+      "expectedNext3Millis": [
+        1780156800000,
+        1785427200000,
+        1788105600000
+      ],
+      "expectedNext3Iso": [
+        "2026-05-31T00:00:00+08:00",
+        "2026-07-31T00:00:00+08:00",
+        "2026-08-31T00:00:00+08:00"
+      ]
+    },
+    {
+      "id": "year-boundary-59-23-31-12",
+      "expr": "59 23 31 12 *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1798732680000,
+      "afterIso": "2026-12-31T23:58:00+08:00",
+      "expectedNextMillis": 1798732740000,
+      "expectedNextIso": "2026-12-31T23:59:00+08:00",
+      "note": "每年 12 月 31 日 23:59；跨年边界 2026 -> 2027 -> 2028。",
+      "expectedNext3Millis": [
+        1798732740000,
+        1830268740000,
+        1861891140000
+      ],
+      "expectedNext3Iso": [
+        "2026-12-31T23:59:00+08:00",
+        "2027-12-31T23:59:00+08:00",
+        "2028-12-31T23:59:00+08:00"
+      ]
+    },
+    {
+      "id": "whitespace-trim-and-multi-space",
+      "expr": "  0  7 * * 1-5  ",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1772753400000,
+      "afterIso": "2026-03-06T07:30:00+08:00",
+      "expectedNextMillis": 1773010800000,
+      "expectedNextIso": "2026-03-09T07:00:00+08:00",
+      "note": "首尾空白 + 多空格分隔等价于 0 7 * * 1-5。"
+    },
+    {
+      "id": "dst-spring-gap-ny",
+      "expr": "30 2 8 3 *",
+      "timeZone": "America/New_York",
+      "afterMillis": 1772946000000,
+      "afterIso": "2026-03-08T00:00:00-05:00",
+      "expectedNextMillis": 1772955000000,
+      "expectedNextIso": "2026-03-08T03:30:00-04:00",
+      "note": "America/New_York 春季 DST 缺口：2026-03-08 02:30 不存在，按 LocalDateTime.atZone 规则顺延至 03:30 EDT（-04:00）。"
+    },
+    {
+      "id": "dst-spring-gap-dedupe-ny",
+      "expr": "30 2,3 8 3 *",
+      "timeZone": "America/New_York",
+      "afterMillis": 1772946000000,
+      "afterIso": "2026-03-08T00:00:00-05:00",
+      "expectedNextMillis": 1772955000000,
+      "expectedNextIso": "2026-03-08T03:30:00-04:00",
+      "note": "春季缺口去重：02:30 顺延至 03:30 EDT，03:30 本身也映射到同一瞬时 03:30 EDT，去重后仅一次；再下一次为 2027-03-08（2027 DST 于 3/14 开始，02:30 与 03:30 均合法）。",
+      "expectedNext3Millis": [
+        1772955000000,
+        1804491000000,
+        1804494600000
+      ],
+      "expectedNext3Iso": [
+        "2026-03-08T03:30:00-04:00",
+        "2027-03-08T02:30:00-05:00",
+        "2027-03-08T03:30:00-05:00"
+      ]
+    },
+    {
+      "id": "dst-fall-overlap-first-ny",
+      "expr": "30 1 1 11 *",
+      "timeZone": "America/New_York",
+      "afterMillis": 1793505600000,
+      "afterIso": "2026-11-01T00:00:00-04:00",
+      "expectedNextMillis": 1793511000000,
+      "expectedNextIso": "2026-11-01T01:30:00-04:00",
+      "note": "America/New_York 秋季 DST 重叠：2026-11-01 01:30 出现两次，取首次出现（EDT -04:00 = 05:30Z）。"
+    },
+    {
+      "id": "dst-fall-overlap-after-first-ny",
+      "expr": "30 1 1 11 *",
+      "timeZone": "America/New_York",
+      "afterMillis": 1793511000000,
+      "afterIso": "2026-11-01T01:30:00-04:00",
+      "expectedNextMillis": 1825047000000,
+      "expectedNextIso": "2027-11-01T01:30:00-04:00",
+      "note": "秋季重叠取首次出现且严格 > afterMillis：after 等于首次出现 01:30 EDT 时，不取第二次 01:30 EST，跳到 2027-11-01 01:30 EDT。"
+    },
+    {
+      "id": "multi-combination",
+      "expr": "0 8 1-15/7 1,6 *",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1767225600000,
+      "afterIso": "2026-01-01T08:00:00+08:00",
+      "expectedNextMillis": 1767830400000,
+      "expectedNextIso": "2026-01-08T08:00:00+08:00",
+      "note": "多段组合：DOM 1,8,15，月份 1,6，08:00；after 恰在 1/1 08:00，命中 1/8、1/15，再跳到 6/1。",
+      "expectedNext3Millis": [
+        1767830400000,
+        1768435200000,
+        1780272000000
+      ],
+      "expectedNext3Iso": [
+        "2026-01-08T08:00:00+08:00",
+        "2026-01-15T08:00:00+08:00",
+        "2026-06-01T08:00:00+08:00"
+      ]
+    }
+  ],
+  "invalidVectors": [
+    {
+      "id": "empty-string",
+      "expr": "",
+      "expectedError": "E_CRON_FIELD_COUNT",
+      "note": "空串/全空白视为字段数不足。"
+    },
+    {
+      "id": "whitespace-only",
+      "expr": "   ",
+      "expectedError": "E_CRON_FIELD_COUNT",
+      "note": "纯空白同样视为 0 个字段。"
+    },
+    {
+      "id": "four-fields",
+      "expr": "0 7 * *",
+      "expectedError": "E_CRON_FIELD_COUNT",
+      "note": "仅 4 段。"
+    },
+    {
+      "id": "six-fields",
+      "expr": "0 0 7 * * *",
+      "expectedError": "E_CRON_FIELD_COUNT",
+      "note": "6 段（多出秒字段）。"
+    },
+    {
+      "id": "seven-fields",
+      "expr": "0 0 7 * * * *",
+      "expectedError": "E_CRON_FIELD_COUNT",
+      "note": "7 段。"
+    },
+    {
+      "id": "minute-60",
+      "expr": "60 0 * * *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "分钟上限 59。"
+    },
+    {
+      "id": "hour-24",
+      "expr": "0 24 * * *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "小时上限 23。"
+    },
+    {
+      "id": "dom-0",
+      "expr": "0 0 0 * *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "DOM 下限 1。"
+    },
+    {
+      "id": "dom-32",
+      "expr": "0 0 32 * *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "DOM 上限 31。"
+    },
+    {
+      "id": "month-0",
+      "expr": "0 0 1 0 *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "月份下限 1。"
+    },
+    {
+      "id": "month-13",
+      "expr": "0 0 1 13 *",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "月份上限 12。"
+    },
+    {
+      "id": "dow-8",
+      "expr": "0 0 * * 8",
+      "expectedError": "E_CRON_OUT_OF_RANGE",
+      "note": "DOW 仅允许 0-7（0 和 7 均周日）。"
+    },
+    {
+      "id": "range-order-minute",
+      "expr": "30-10 * * * *",
+      "expectedError": "E_CRON_RANGE_ORDER",
+      "note": "分钟范围起点大于终点。"
+    },
+    {
+      "id": "range-order-hour",
+      "expr": "0 18-9 * * *",
+      "expectedError": "E_CRON_RANGE_ORDER",
+      "note": "小时范围起点大于终点。"
+    },
+    {
+      "id": "range-order-dow",
+      "expr": "0 0 * * 5-1",
+      "expectedError": "E_CRON_RANGE_ORDER",
+      "note": "DOW 范围起点大于终点。"
+    },
+    {
+      "id": "step-zero",
+      "expr": "*/0 * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "步长必须为正整数。"
+    },
+    {
+      "id": "step-negative",
+      "expr": "*/-1 * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "负步长非法。"
+    },
+    {
+      "id": "step-alpha",
+      "expr": "*/abc * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "非数字步长非法。"
+    },
+    {
+      "id": "step-left-single-int",
+      "expr": "5/15 * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "步长左侧仅允许 * 或 a-b，禁止单个整数。"
+    },
+    {
+      "id": "step-left-star-step",
+      "expr": "*/* * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "步长本身不能是 *。"
+    },
+    {
+      "id": "step-left-list",
+      "expr": "1,3/2 * * * *",
+      "expectedError": "E_CRON_STEP_INVALID",
+      "note": "步长左侧不能是列表。"
+    },
+    {
+      "id": "dow-name-mon",
+      "expr": "0 0 * * MON",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持英文星期别名。"
+    },
+    {
+      "id": "month-name-jan",
+      "expr": "0 0 * JAN *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持英文月份别名。"
+    },
+    {
+      "id": "question-mark",
+      "expr": "0 0 * * ?",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持 Quartz 的 ?。"
+    },
+    {
+      "id": "last-day-L",
+      "expr": "0 0 L * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持 L。"
+    },
+    {
+      "id": "nearest-weekday-W",
+      "expr": "0 0 1W * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持 W。"
+    },
+    {
+      "id": "nth-dow-hash",
+      "expr": "0 0 * * 1#1",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持 #。"
+    },
+    {
+      "id": "macro-at-daily",
+      "expr": "@daily",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "不支持 @ 宏（校验顺序中 @ 开头优先判 SYNTAX）。"
+    },
+    {
+      "id": "double-hyphen",
+      "expr": "1--2 * * * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "非法连字符结构。"
+    },
+    {
+      "id": "empty-list-item",
+      "expr": "1,,2 * * * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "列表中出现空项。"
+    },
+    {
+      "id": "leading-comma",
+      "expr": ",1 * * * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "列表以逗号开头。"
+    },
+    {
+      "id": "trailing-comma",
+      "expr": "1, * * * *",
+      "expectedError": "E_CRON_SYNTAX",
+      "note": "列表以逗号结尾。"
+    },
+    {
+      "id": "no-occurrence-feb31",
+      "expr": "0 0 31 2 *",
+      "expectedError": "E_CRON_NO_OCCURRENCE",
+      "note": "2 月 31 日永不存在，8 年内无命中返回 null。",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1767196800000
+    },
+    {
+      "id": "no-occurrence-feb30",
+      "expr": "0 0 30 2 *",
+      "expectedError": "E_CRON_NO_OCCURRENCE",
+      "note": "2 月 30 日永不存在，8 年内无命中返回 null。",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1767196800000
+    },
+    {
+      "id": "no-occurrence-apr31",
+      "expr": "0 0 31 4 *",
+      "expectedError": "E_CRON_NO_OCCURRENCE",
+      "note": "4 月 31 日永不存在，8 年内无命中返回 null。",
+      "timeZone": "Asia/Shanghai",
+      "afterMillis": 1767196800000
+    }
+  ]
+}

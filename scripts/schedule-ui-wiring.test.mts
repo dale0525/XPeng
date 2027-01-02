@@ -4,16 +4,24 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AGENT_MISSING_MODEL_BADGE_TEXT,
+  LEGACY_ONCE_BADGE_TEXT,
   LOG_FILTER_OPTIONS,
   POLICY_OPTIONS,
   SCHEDULE_MAX_TOTAL_WAIT_SECONDS,
   SCHEDULE_WAIT_OPTIONS,
+  TRIGGER_KIND_OPTIONS,
+  applyDraftAutoExpand,
   availableWaitOptions,
   buildScheduleAlarmInputs,
   cancelPolicyChange,
+  computeManualConfigExpanded,
   confirmPolicyChange,
+  createManualConfigExpandState,
   describeGuardReport,
   filterScheduleLogs,
+  isAgentMissingModelTask,
+  isLegacyOnceTask,
   isPendingConfirmationLogValid,
   listAvailableRuleActions,
   localizeVehicleRejectReason,
@@ -22,7 +30,18 @@ import {
   nextWaitSeconds,
   requestPolicyChange,
   setActionWait,
+  setManualConfigExpanded,
+  toggleManualConfigExpanded,
+  triggerSummary,
 } from '../apps/mobile/src/ui/schedule/schedule-ui-model.ts';
+import {
+  ScheduleStoreError,
+  __resetScheduleStoreForTest,
+  __setScheduleStoreDepsForTest,
+  listScheduleTasks,
+  saveScheduleTask,
+} from '../apps/mobile/src/core/schedule-store.ts';
+import { StorageKey } from '../apps/mobile/src/core/storage-keys.ts';
 import { SCHEDULE_PENDING_CONFIRM_TTL_MS } from '../packages/protocol/src/schedule-contracts.ts';
 import {
   SCHEDULE_AMBER_TOKENS,
@@ -102,7 +121,6 @@ test('ScheduleEditorSheet 双模式、一句话草稿、动作能力裁剪、桩
   assert.match(editor, /AI 助手/);
   assert.match(editor, /一句话生成/);
   assert.match(editor, /去配置模型密钥/);
-  assert.match(editor, /固定规则模式可 100% 离线使用/);
   assert.match(editor, /模拟试跑/);
   assert.match(editor, /模拟演练 · 未下发车辆/);
   assert.match(editor, /当前环境快照/);
@@ -147,10 +165,12 @@ test('ScheduleEditorSheet 双模式、一句话草稿、动作能力裁剪、桩
   const summaryAt = preview.indexOf('{dryRun.summary}');
   assert.ok(summaryAt > 0);
   assert.doesNotMatch(preview.slice(Math.max(0, summaryAt - 260), summaryAt), /numberOfLines/);
-  // P2-1：一句话草稿仅在规则模式渲染；AI 模式未配密钥时引导卡必须在 AI 区域可见。
-  assert.match(editor, /\{mode === 'rule' \? \([\s\S]{0,900}testID="schedule-one-sentence"/);
-  assert.match(editor, /mode === 'agent' && !hasModelKey \? \([\s\S]{0,500}schedule-agent-key-guide/);
-  assert.match(editor, /schedule-agent-key-guide[\s\S]{0,1200}去配置模型密钥/);
+  // P2-1：一句话草稿仅在已配模型且规则模式渲染；旧 agent 无 Key 时展示只读降级视图。
+  assert.match(editor, /\{mode === 'rule' && hasModelKey && !isAgentDegraded \? \([\s\S]{0,900}testID="schedule-one-sentence"/);
+  assert.match(editor, /isAgentDegraded \? \([\s\S]{0,1000}testID="schedule-agent-degraded"/);
+  assert.match(editor, /schedule-agent-prompt-readonly/);
+  assert.match(editor, /schedule-agent-config-cta[\s\S]{0,500}去配置模型密钥/);
+  assert.doesNotMatch(editor, /规则模式无需模型密钥即可手动完整编排/);
 });
 
 test('步间等待仅 5/10/15/30s，累计不超过 30s（纯逻辑 + 编辑器接线）', () => {
@@ -414,66 +434,70 @@ test('纯函数：未绑定私桩时 listAvailableRuleActions 仍暴露 pile.sta
   assert.deepEqual(listAvailableRuleActions({ vehicleTypeCode: 'DM', function: {}, boundPileMac: null }), []);
 });
 
-test('纯函数：buildScheduleAlarmInputs 仅保留启用且可计算下次触发的任务', () => {
+test('纯函数：buildScheduleAlarmInputs 仅保留启用且可计算下次触发的任务，cron 传 cronExpr，once 直接跳过', () => {
   const now = new Date(2026, 0, 5, 6, 0, 0).getTime();
   const expected = new Date(2026, 0, 5, 7, 30, 0).getTime();
+  const base = {
+    uid: 'u1',
+    vin: 'V1',
+    enabled: true,
+    mode: 'rule',
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+    externalTriggerEnabled: false,
+    createdAt: now,
+    updatedAt: now,
+    actions: [],
+  };
   const tasks = [
     {
+      ...base,
       id: 't_enabled',
-      uid: 'u1',
-      vin: 'V1',
       title: '每日',
-      enabled: true,
-      mode: 'rule',
       trigger: { kind: 'daily', time: '07:30' },
-      notifyMode: 'failure_only',
-      maxDailyRuns: 1,
-      cooldownMs: 300000,
-      externalTriggerEnabled: false,
-      createdAt: now,
-      updatedAt: now,
-      actions: [],
     },
     {
+      ...base,
       id: 't_disabled',
-      uid: 'u1',
-      vin: 'V1',
       title: '停用',
       enabled: false,
-      mode: 'rule',
       trigger: { kind: 'daily', time: '07:30' },
-      notifyMode: 'failure_only',
-      maxDailyRuns: 1,
-      cooldownMs: 300000,
-      externalTriggerEnabled: false,
-      createdAt: now,
-      updatedAt: now,
-      actions: [],
     },
     {
+      ...base,
       id: 't_once_past',
-      uid: 'u1',
-      vin: 'V1',
-      title: '已过',
-      enabled: true,
-      mode: 'rule',
+      title: '旧版一次性',
       trigger: { kind: 'once', time: '05:00' },
-      notifyMode: 'failure_only',
-      maxDailyRuns: 1,
-      cooldownMs: 300000,
-      externalTriggerEnabled: false,
-      createdAt: now,
-      updatedAt: now,
-      actions: [],
+    },
+    {
+      ...base,
+      id: 't_once_future',
+      title: '旧版一次性未来',
+      trigger: { kind: 'once', time: '23:00' },
+    },
+    {
+      ...base,
+      id: 't_cron',
+      title: '工作日 Cron',
+      trigger: { kind: 'cron', expr: '0 7 * * 1-5' },
     },
   ] as unknown as Parameters<typeof buildScheduleAlarmInputs>[0];
   const alarms = buildScheduleAlarmInputs(tasks, now);
   assert.equal(alarms.length, 2);
   assert.equal(alarms.some((item) => item.taskId === 't_disabled'), false);
+  assert.equal(alarms.some((item) => item.taskId === 't_once_past'), false);
+  assert.equal(alarms.some((item) => item.taskId === 't_once_future'), false, '旧版 once 即使未来也必须直接跳过');
   const daily = alarms.find((item) => item.taskId === 't_enabled')!;
   assert.equal(daily.taskId, 't_enabled');
   assert.equal(daily.triggerAt, expected);
   assert.equal(daily.powerSaving, false);
+  assert.equal(daily.time, '07:30');
+  const cron = alarms.find((item) => item.taskId === 't_cron')!;
+  assert.equal(cron.triggerKind, 'cron');
+  assert.equal(cron.cronExpr, '0 7 * * 1-5');
+  assert.equal(cron.time, undefined);
+  assert.ok(cron.triggerAt > now);
 });
 
 test('纯函数：nextWaitSeconds / nextTriggerAt / filterScheduleLogs / maskExternalToken / localizeVehicleRejectReason', () => {
@@ -623,4 +647,340 @@ test('暖琥珀确认弹窗双主题令牌 + 深色橙底徽章文字必须为 #
   assert.match(security, /backgroundColor: theme\.amberBg/);
   assert.match(security, /borderColor: theme\.amberBorder/);
   assert.match(security, /color: theme\.amberText/);
+});
+
+test('切 Tab 子页状态根治：受控可见态 + 切离重置 + App 消费信号清零不重开', () => {
+  const assistant = read('apps/mobile/src/ui/screens/Assistant.tsx');
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  const app = read('apps/mobile/App.tsx');
+  assert.doesNotMatch(assistant, /scheduleLogsSignal|scheduleSecuritySignal/);
+  assert.match(assistant, /const \[scheduleLogsVisible, setScheduleLogsVisible\] = useState\(false\)/);
+  assert.match(assistant, /const \[scheduleSecurityVisible, setScheduleSecurityVisible\] = useState\(false\)/);
+  assert.match(assistant, /const \[scheduleEditorVisible, setScheduleEditorVisible\] = useState\(false\)/);
+  assert.match(
+    assistant,
+    /if \(assistantTab !== 'schedule'\) \{[\s\S]{0,240}setScheduleLogsVisible\(false\);[\s\S]{0,120}setScheduleSecurityVisible\(false\);[\s\S]{0,120}setScheduleEditorVisible\(false\);/,
+  );
+  assert.match(assistant, /onConsumeOpenSignals\?\.\(\)/);
+  assert.match(assistant, /logsVisible=\{scheduleLogsVisible\}/);
+  assert.match(assistant, /securityVisible=\{scheduleSecurityVisible\}/);
+  assert.match(assistant, /editorVisible=\{scheduleEditorVisible\}/);
+  assert.doesNotMatch(tab, /openLogsSignal|openSecuritySignal/);
+  assert.doesNotMatch(tab, /if \(openLogsSignal|if \(openSecuritySignal/);
+  assert.match(tab, /onLogsVisibleChange/);
+  assert.match(tab, /onSecurityVisibleChange/);
+  assert.match(tab, /onEditorVisibleChange/);
+  assert.match(
+    app,
+    /onConsumeOpenSignals=\{\(\) => \{[\s\S]{0,160}setOpenScheduleSignal\(0\);[\s\S]{0,120}setOpenLogsSignal\(0\);/,
+  );
+});
+
+test('未配 AI 模型：隐藏一句话入口与 AI 标签，仅展示精简引导条并复用 onOpenConfig', () => {
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(editor, /配置 AI 模型后可解锁一句话生成与 AI 助手定时任务/);
+  assert.match(editor, /testID="schedule-ai-guide"/);
+  assert.match(editor, /const openModelConfig = \(\): void => \{\s*onClose\(\);\s*onOpenConfig\(\);\s*\}/);
+  assert.match(editor, /testID="schedule-ai-guide"[\s\S]{0,260}onPress=\{openModelConfig\}/);
+  assert.match(editor, /!hasModelKey && !isAgentDegraded && !isNewAgentMissingModel \? \(/);
+  assert.match(editor, /hasModelKey \|\| isAgentDegraded \? \(/);
+  assert.match(editor, /\{mode === 'rule' && hasModelKey && !isAgentDegraded \? \(/);
+  assert.doesNotMatch(editor, /规则模式无需模型密钥即可手动完整编排/);
+});
+
+test('旧 agent 清空 Key 降级保护：未配置模型徽章 + 只读视图 + 禁止无 Key 保存覆写', () => {
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(tab, /未配置模型/);
+  assert.match(tab, /isAgentMissingModelTask\(task, hasModelKey\)/);
+  assert.match(editor, /schedule-agent-degraded/);
+  assert.match(editor, /schedule-agent-prompt-readonly/);
+  assert.match(editor, /editable=\{false\}/);
+  assert.match(editor, /只读降级视图/);
+  assert.match(editor, /禁止保存修改/);
+  assert.match(editor, /也不会静默覆盖为固定规则/);
+  assert.match(
+    editor,
+    /if \(isAgentDegraded\) \{[\s\S]{0,220}setErrorText\('未配置模型密钥，当前只读降级视图禁止保存修改；请先配置模型或删除任务'\);\s*return;/,
+  );
+  const agentTask = {
+    mode: 'agent',
+    trigger: { kind: 'daily', time: '07:30' },
+  } as never;
+  const ruleTask = {
+    mode: 'rule',
+    trigger: { kind: 'daily', time: '07:30' },
+  } as never;
+  assert.equal(isAgentMissingModelTask(agentTask, false), true);
+  assert.equal(isAgentMissingModelTask(agentTask, true), false);
+  assert.equal(isAgentMissingModelTask(ruleTask, false), false);
+  assert.equal(AGENT_MISSING_MODEL_BADGE_TEXT, '未配置模型');
+});
+
+test('手动配置折叠 5 场景：默认态 helper + applyDraft 自动展开一次不覆盖用户收起', () => {
+  assert.equal(
+    computeManualConfigExpanded({ hasModelKey: true, isEditing: false, fromTemplate: false, mode: 'rule' }),
+    false,
+    '新建固定规则 + 已配模型默认折叠',
+  );
+  assert.equal(
+    computeManualConfigExpanded({ hasModelKey: true, isEditing: false, fromTemplate: true, mode: 'rule' }),
+    true,
+    '模板默认展开',
+  );
+  assert.equal(
+    computeManualConfigExpanded({ hasModelKey: true, isEditing: true, fromTemplate: false, mode: 'rule' }),
+    true,
+    '编辑已有规则默认展开',
+  );
+  assert.equal(
+    computeManualConfigExpanded({ hasModelKey: false, isEditing: false, fromTemplate: false, mode: 'rule' }),
+    true,
+    '未配模型默认展开',
+  );
+  assert.equal(
+    computeManualConfigExpanded({ hasModelKey: true, isEditing: false, fromTemplate: false, mode: 'agent' }),
+    true,
+    '新建 AI 助手默认展开',
+  );
+  const initial = createManualConfigExpandState({
+    hasModelKey: true,
+    isEditing: false,
+    fromTemplate: false,
+    mode: 'rule',
+  });
+  assert.equal(initial.expanded, false);
+  const applied = applyDraftAutoExpand(initial, 'draft-1');
+  assert.equal(applied.expanded, true, 'applyDraft 成功自动展开');
+  const collapsed = setManualConfigExpanded(applied, false);
+  assert.equal(collapsed.expanded, false, '用户可手动收起');
+  const sameDraft = applyDraftAutoExpand(collapsed, 'draft-1');
+  assert.equal(sameDraft.expanded, false, '同一草稿不重复强制展开覆盖用户收起');
+  const nextDraft = applyDraftAutoExpand(collapsed, 'draft-2');
+  assert.equal(nextDraft.expanded, true, '新一次 applyDraft 可再次展开一次');
+  assert.equal(toggleManualConfigExpanded(collapsed).expanded, true);
+
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(editor, /applyDraftAutoExpand\(prev, `draft-\$\{draftAutoKeyRef\.current\}`\)/);
+  assert.match(editor, /createManualConfigExpandState/);
+  assert.match(editor, /testID="schedule-manual-toggle"/);
+  assert.match(editor, /schedule-manual-toggle[\s\S]{0,400}min-h-\[48px\]/);
+  assert.match(editor, /testID="schedule-manual-summary"/);
+});
+
+test('Cron 触发选项与 UI：移除一次性，展示等宽输入/快捷胶囊/中文解析/最近 3 次/错误阻断', () => {
+  const labels = TRIGGER_KIND_OPTIONS.map((item) => item.label);
+  assert.deepEqual(labels, ['每天', '工作日', '周末', '自定义周几', 'Cron 表达式']);
+  assert.equal(labels.includes('一次性'), false);
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(editor, /testID="schedule-cron-input"/);
+  assert.match(editor, /fontFamily: 'monospace'/);
+  assert.match(editor, /fontVariant: \['tabular-nums'\]/);
+  assert.match(editor, /CRON_PRESETS\.map/);
+  assert.match(editor, /schedule-cron-preset-/);
+  assert.match(editor, /testID="schedule-cron-description"/);
+  assert.match(editor, /testID="schedule-cron-preview"/);
+  assert.match(editor, /最近 3 次预计运行/);
+  assert.match(editor, /testID="schedule-cron-error"/);
+  assert.match(editor, /getNextCronOccurrences/);
+  assert.match(editor, /if \(triggerKind === 'cron' && cronError\) \{[\s\S]{0,160}return;/);
+  assert.match(editor, /saveBlocked[\s\S]{0,200}cronError/);
+  assert.match(editor, /triggerKind === 'cron' \? \([\s\S]{0,1200}schedule-cron-input/);
+  const next = nextTriggerAt({ kind: 'cron', expr: '0 7 * * 1-5' }, 1772753400000);
+  assert.equal(typeof next, 'number');
+  assert.ok((next as number) > 1772753400000);
+});
+
+test('存量 once 任务：展示标注、禁用开关、编辑需改周期迁移且禁止原样保存', () => {
+  assert.equal(LEGACY_ONCE_BADGE_TEXT, '旧版一次性任务（已停用）');
+  const onceTask = { trigger: { kind: 'once', time: '07:30' } } as never;
+  assert.equal(isLegacyOnceTask(onceTask), true);
+  assert.equal(isLegacyOnceTask({ trigger: { kind: 'daily', time: '07:30' } } as never), false);
+  assert.match(triggerSummary({ kind: 'once', time: '07:30' }), /旧版一次性任务（已停用）/);
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(tab, /旧版一次性任务（已停用）/);
+  assert.match(tab, /isLegacyOnceTask\(task\)/);
+  assert.match(tab, /disabled=\{legacyOnce\}/);
+  assert.match(editor, /schedule-legacy-once-notice/);
+  assert.match(
+    editor,
+    /if \(triggerKind === 'once'\) \{[\s\S]{0,160}setErrorText\('旧版一次性任务（已停用）不能保存，请先改选新的触发周期'\);\s*return;/,
+  );
+});
+
+test('schedule-store validateTask：拒绝非法 Cron 与新建 once，存量 once 加载不崩溃', async () => {
+  __resetScheduleStoreForTest();
+  const map = new Map<string, string>();
+  const now = new Date(2026, 0, 5, 6, 0, 0).getTime();
+  __setScheduleStoreDepsForTest({
+    storageGet: async (key: string) => map.get(key) ?? null,
+    storageSet: async (key: string, value: string) => {
+      map.set(key, value);
+    },
+    storageRemove: async (key: string) => {
+      map.delete(key);
+    },
+    now: () => now,
+  });
+  const baseTask = {
+    id: 'task-cron-ok',
+    uid: 'u1',
+    vin: 'V1',
+    title: 'Cron 任务',
+    enabled: true,
+    mode: 'rule',
+    trigger: { kind: 'cron', expr: '0 7 * * 1-5' },
+    notifyMode: 'failure_only',
+    maxDailyRuns: 1,
+    cooldownMs: 300000,
+    externalTriggerEnabled: false,
+    createdAt: now,
+    updatedAt: now,
+    actions: [{ commandId: 'door.lock' }],
+  } as never;
+  try {
+    const saved = await saveScheduleTask(baseTask);
+    assert.equal(saved.id, 'task-cron-ok');
+
+    const rejects = async (task: unknown, code: string, pattern?: RegExp) => {
+      await assert.rejects(
+        () => saveScheduleTask(task as never),
+        (error: unknown) =>
+          error instanceof ScheduleStoreError &&
+          error.code === code &&
+          (!pattern || pattern.test(error.message)),
+      );
+    };
+    await rejects(
+      { ...(baseTask as object), id: 'bad-cron-range', trigger: { kind: 'cron', expr: '60 0 * * *' } },
+      'E_INVALID_CRON',
+      /E_CRON_OUT_OF_RANGE|超出/,
+    );
+    await rejects(
+      { ...(baseTask as object), id: 'bad-cron-none', trigger: { kind: 'cron', expr: '0 0 31 2 *' } },
+      'E_INVALID_CRON',
+      /E_CRON_NO_OCCURRENCE|8 年/,
+    );
+    await rejects(
+      { ...(baseTask as object), id: 'bad-cron-empty', trigger: { kind: 'cron', expr: '   ' } },
+      'E_INVALID_CRON',
+    );
+    await rejects(
+      {
+        ...(baseTask as object),
+        id: 'bad-cron-time',
+        trigger: { kind: 'cron', expr: '0 7 * * 1-5', time: '07:00' },
+      },
+      'E_INVALID_TRIGGER',
+      /time/,
+    );
+    await rejects(
+      {
+        ...(baseTask as object),
+        id: 'bad-cron-weekdays',
+        trigger: { kind: 'cron', expr: '0 7 * * 1-5', weekdays: [1] },
+      },
+      'E_INVALID_TRIGGER',
+      /weekdays/,
+    );
+    await rejects(
+      {
+        ...(baseTask as object),
+        id: 'bad-once',
+        trigger: { kind: 'once', time: '07:30' },
+      },
+      'E_INVALID_TRIGGER',
+      /once|一次性/,
+    );
+
+    // 存量 once 任务直接落盘，读取时不得崩溃/丢弃。
+    const legacyOnce = {
+      ...(baseTask as object),
+      id: 'legacy-once',
+      trigger: { kind: 'once', time: '07:30' },
+    };
+    map.set(StorageKey.scheduleTasks, JSON.stringify([legacyOnce]));
+    const loaded = await listScheduleTasks();
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0]?.id, 'legacy-once');
+    assert.equal(loaded[0]?.trigger.kind, 'once');
+  } finally {
+    __setScheduleStoreDepsForTest(null);
+    __resetScheduleStoreForTest();
+  }
+});
+
+test('P1-1：ScheduleEditorSheet 接收 hasModelKey prop，visible 打开同步初始化并异步仅兜底', () => {
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(tab, /<ScheduleEditorSheet[\s\S]{0,220}hasModelKey=\{hasModelKey\}/);
+  assert.match(editor, /hasModelKey: boolean;/);
+  assert.match(editor, /hasModelKey: hasModelKeyProp,/);
+  assert.match(editor, /const \[hasModelKey, setHasModelKey\] = useState\(hasModelKeyProp\)/);
+  assert.match(editor, /syncedOpenSessionRef[\s\S]{0,400}setHasModelKey\(hasModelKeyProp\)/);
+  assert.match(
+    editor,
+    /const \[manualExpand, setManualExpand\] = useState<ManualConfigExpandState>\(\(\) =>[\s\S]{0,220}hasModelKey: hasModelKeyProp,/,
+  );
+  assert.match(
+    editor,
+    /if \(!visible\) return;[\s\S]{0,1200}setHasModelKey\(hasModelKeyProp\);[\s\S]{0,260}createManualConfigExpandState\(\{[\s\S]{0,120}hasModelKey: hasModelKeyProp,/,
+  );
+  assert.match(editor, /const configured = summary\.configured === true;\s*if \(configured === hasModelKeyProp\) return;/);
+  assert.match(editor, /\.catch\(\(\) => \{\s*if \(cancelled\) return;[\s\S]{0,160}setHasModelKey\(hasModelKeyProp\);/);
+});
+
+test('P1-2：未配模型时 AI 模板不可用并引导配置，编辑器兜底隐藏死胡同表单与保存态', () => {
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(tab, /const missingModel = template\.mode === 'agent' && !hasModelKey;/);
+  assert.match(tab, /const disabled = !pruned\.available \|\| missingModel;/);
+  assert.match(tab, /if \(missingModel\) \{[\s\S]{0,160}需先配置 AI 模型/);
+  assert.match(tab, /testID="schedule-template-model-guide"[\s\S]{0,180}onPress=\{onOpenConfig\}/);
+  assert.match(tab, /template\.mode === 'agent' && !hasModelKey \? '需先配置 AI 模型'/);
+  assert.match(editor, /const isNewAgentMissingModel = !hasModelKey && mode === 'agent' && !initialTask;/);
+  assert.match(editor, /isNewAgentMissingModel \? \([\s\S]{0,500}testID="schedule-agent-missing-model-guide"/);
+  assert.match(editor, /testID="schedule-agent-missing-model-guide"[\s\S]{0,1600}testID="schedule-agent-missing-model-config"[\s\S]{0,260}onPress=\{openModelConfig\}/);
+  assert.match(editor, /const saveBlocked =[\s\S]{0,160}isNewAgentMissingModel/);
+  assert.match(editor, /if \(isNewAgentMissingModel\) \{[\s\S]{0,160}setErrorText\('需先配置 AI 模型后才能创建 AI 助手任务'\);\s*return;/);
+  assert.match(editor, /footerError =[\s\S]{0,160}isNewAgentMissingModel \? '需先配置 AI 模型后才能创建 AI 助手任务'/);
+});
+
+test('P1-3：旧 agent 降级视图提供 ≥48dp 停用按钮，仅改 enabled=false 且保留 agent/其余字段', () => {
+  const editor = read('apps/mobile/src/ui/screens/ScheduleEditorSheet.tsx');
+  assert.match(editor, /当前未配置模型密钥，任务以只读降级视图展示：可查看原任务描述、停用任务、删除任务或前往配置模型/);
+  assert.match(
+    editor,
+    /\{initialTask\?\.enabled === true \? \([\s\S]{0,500}testID="schedule-agent-degraded-disable"[\s\S]{0,400}className="min-h-\[48px\]/,
+  );
+  assert.match(editor, /accessibilityLabel="停用任务"[\s\S]{0,500}\{disabling \? '停用中…' : '停用任务'\}/);
+  assert.match(
+    editor,
+    /const disableDegradedTask = async \(\): Promise<void> => \{[\s\S]{0,500}const nextTask: ScheduleTask = \{\s*\.\.\.initialTask,\s*enabled: false,\s*\};/,
+  );
+  const fnStart = editor.indexOf('const disableDegradedTask');
+  const fnEnd = editor.indexOf('const deleteTask', fnStart);
+  const fnSource = editor.slice(fnStart, fnEnd);
+  assert.doesNotMatch(fnSource, /\bmode\s*:/, '不得覆写 mode，必须原样保留 agent');
+  assert.doesNotMatch(fnSource, /\bupdatedAt\s*:/, '除 enabled 外其余字段必须原封不动');
+  assert.doesNotMatch(fnSource, /\bbuildTask\(/, '不得用表单重建成新任务');
+  assert.match(fnSource, /await saveScheduleTask\(nextTask\);/);
+  assert.match(fnSource, /await syncScheduleAlarms\(\);/);
+});
+
+test('P1-6：深链日志信号独立递增 refreshSeq 并经 ScheduleTabView 透传刷新已打开抽屉', () => {
+  const assistant = read('apps/mobile/src/ui/screens/Assistant.tsx');
+  const tab = read('apps/mobile/src/ui/screens/ScheduleTabView.tsx');
+  assert.match(assistant, /const \[scheduleLogsRefreshSeq, setScheduleLogsRefreshSeq\] = useState\(0\)/);
+  assert.match(
+    assistant,
+    /if \(openLogsSignal <= 0\) return;[\s\S]{0,220}setScheduleLogsRefreshSeq\(\(prev\) => prev \+ 1\);/,
+  );
+  const seqIncrements = assistant.match(/setScheduleLogsRefreshSeq\(/g) ?? [];
+  assert.equal(seqIncrements.length, 1, '仅 openLogsSignal 分支递增一次');
+  assert.match(assistant, /logsRefreshSeq=\{scheduleLogsRefreshSeq\}/);
+  assert.match(tab, /logsRefreshSeq\?: number;/);
+  assert.match(tab, /logsRefreshSeq = 0,/);
+  assert.match(tab, /<ScheduleLogsSheet[\s\S]{0,160}refreshSignal=\{logsRefreshSeq\}/);
 });

@@ -20,6 +20,7 @@ import {
   type ScheduleTriggerKind,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
 import { createRedactor } from '@xpeng/protocol/src/diagnostic-log.ts';
+import { nextCronTriggerAt, parseCronExpression } from '../../ui/schedule/schedule-cron.ts';
 import {
   createOpenAiClient,
   type OpenAiClient,
@@ -147,7 +148,7 @@ const ALLOWED_TOP_AGENT = new Set([
   'cooldownMs',
 ]);
 const ALLOWED_ACTION_KEYS = new Set(['commandId', 'args', 'waitSeconds']);
-const ALLOWED_TRIGGER_KEYS = new Set(['kind', 'time', 'weekdays', 'windowSeconds']);
+const ALLOWED_TRIGGER_KEYS = new Set(['kind', 'time', 'expr', 'weekdays', 'windowSeconds']);
 const ALLOWED_GUARD_KEYS = new Set([
   'minBatteryPercent',
   'requireOnline',
@@ -227,8 +228,49 @@ function validateTrigger(raw: unknown): { trigger?: ScheduleTrigger; error?: str
     if (DANGEROUS_KEYS.has(key)) return { error: `trigger 含非法字段：${key}` };
   }
   const kind = raw.kind;
-  if (kind !== 'once' && kind !== 'daily' && kind !== 'workdays' && kind !== 'weekends' && kind !== 'custom') {
-    return { error: 'trigger.kind 非法（仅允许 once/daily/workdays/weekends/custom）' };
+  if (
+    kind !== 'cron' &&
+    kind !== 'daily' &&
+    kind !== 'workdays' &&
+    kind !== 'weekends' &&
+    kind !== 'custom'
+  ) {
+    return { error: 'trigger.kind 非法（仅允许 cron/daily/workdays/weekends/custom，已停用 once）' };
+  }
+  if (kind === 'cron') {
+    if (raw.time !== undefined || raw.weekdays !== undefined) {
+      return { error: 'cron 触发不能同时提供 time 或 weekdays' };
+    }
+    if (typeof raw.expr !== 'string' || !raw.expr.trim()) {
+      return { error: 'cron 触发必须提供非空 expr（标准 5 段 Cron 表达式）' };
+    }
+    const expr = raw.expr.trim();
+    const parsed = parseCronExpression(expr);
+    if (!parsed.ok) return { error: `trigger.expr 非法：${parsed.message}` };
+    if (nextCronTriggerAt(expr, Date.now()) === null) {
+      return { error: 'trigger.expr 在 8 年内没有可触发时刻' };
+    }
+    let windowSeconds: number | undefined;
+    if (raw.windowSeconds !== undefined) {
+      if (
+        typeof raw.windowSeconds !== 'number' ||
+        !Number.isInteger(raw.windowSeconds) ||
+        raw.windowSeconds < 0 ||
+        raw.windowSeconds > 3600
+      ) {
+        return { error: 'trigger.windowSeconds 必须为 0–3600 的整数' };
+      }
+      windowSeconds = raw.windowSeconds;
+    }
+    const trigger: ScheduleTrigger = {
+      kind: 'cron',
+      expr,
+      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
+    };
+    return { trigger };
+  }
+  if (raw.expr !== undefined) {
+    return { error: '仅 cron 触发允许 expr' };
   }
   if (typeof raw.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(raw.time)) {
     return { error: 'trigger.time 必须为 HH:mm（24 小时制）' };
@@ -741,6 +783,9 @@ function parseChineseTime(input: string): { time: string; hasPeriod: boolean } |
 }
 
 function parseChineseTrigger(input: string): ScheduleTrigger | null {
+  if (/(今天|今晚|明早|明天|后天|一次性|一次)/.test(input)) {
+    return null;
+  }
   const timeInfo = parseChineseTime(input);
   if (!timeInfo) return null;
   if (/工作日|周一到周五|周一至周五|周一至周五|星期一到星期五/.test(input)) {
@@ -767,9 +812,6 @@ function parseChineseTrigger(input: string): ScheduleTrigger | null {
     if (days.length > 0) {
       return { kind: 'custom', time: timeInfo.time, weekdays: [...new Set(days)] };
     }
-  }
-  if (/(今天|今晚|明早|明天|一次性|一次)/.test(input)) {
-    return { kind: 'once', time: timeInfo.time };
   }
   if (/每天|每日|每晚|每早|天天/.test(input) || timeInfo.hasPeriod || /点|时|:/.test(input)) {
     return { kind: 'daily', time: timeInfo.time };
@@ -851,7 +893,7 @@ function buildDeterministicDraft(
 ): ScheduleTaskDraft | null {
   const text = input.trim();
   if (!text) return null;
-  if (/如果|假如|当|低于|高于|小于|大于|超过|根据|天气|检测到|之后|否则|每分钟|每隔/.test(text)) {
+  if (/如果|假如|当|低于|高于|小于|大于|超过|根据|天气|检测到|之后|否则|每分钟|每隔|每月|每年|每小时|每\s*\d+\s*(?:分钟|小时|天)|\d+\s*[号日]|cron/i.test(text)) {
     return null;
   }
   const trigger = parseChineseTrigger(text);
@@ -874,8 +916,9 @@ function buildDeterministicDraft(
 const DRAFT_SYSTEM_PROMPT = [
   '你是小鹏汽车 App 的定时任务草稿生成器。只输出一个合法 JSON 对象，不要输出 Markdown 代码块或任何解释文字。',
   'JSON 只允许两种形态：',
-  '1) 固定规则：{"mode":"rule","title":"不超过80字","trigger":{"kind":"once|daily|workdays|weekends|custom","time":"HH:mm","weekdays":[0-6]?},"actions":[{"commandId":"...","args":{}?,"waitSeconds":5|10|15|30?}],"guards":{}?,"notifyMode":"every|failure_only|silent","maxDailyRuns":1,"cooldownMs":300000}',
+  '1) 固定规则：{"mode":"rule","title":"不超过80字","trigger":{"kind":"daily|workdays|weekends|custom|cron","time":"HH:mm","expr":"5段Cron表达式","weekdays":[0-6]?},"actions":[{"commandId":"...","args":{}?,"waitSeconds":5|10|15|30?}],"guards":{}?,"notifyMode":"every|failure_only|silent","maxDailyRuns":1,"cooldownMs":300000}',
   '2) AI 任务：{"mode":"agent","title":"不超过80字","trigger":{...},"prompt":"清晰的受控自然语言指令","guards":{}?,"notifyMode":"every|failure_only|silent","maxDailyRuns":1,"cooldownMs":300000}',
+  'trigger 说明：kind=daily/workdays/weekends/custom 时必填 time="HH:mm"；kind=custom 时必填 weekdays；kind=cron 时必填 expr="分 时 日 月 周"（标准 5 段 Cron，支持 * 数字 列表 范围 /步长，禁止与 time/weekdays 同时出现）。已停用的一次性触发严禁输出。',
   '允许的固定 action.commandId 仅限：door.lock/door.unlock、window.up/window.down、trunk.open/trunk.close、shade.open/shade.close、hvac.on/off/temp/quickCool/quickWarm/highTemp/defrostFront.on/off/defrostRear.on/off、seat.<zone>.<heat|vent>、mirror.heatOn/Off、steering.heatOn/Off、light.flash/light.horn、temp.park、sentinel.on/off、remote.start、pile.start/pile.stop（仅已绑定常用私桩）、notify（仅发本地通知）。',
   '严禁输出 summon.*、remoteView.*、三代蓝牙高危指令（v3 前缀）或任何未列出的 commandId。',
   'waitSeconds 只能是 5/10/15/30，且所有动作累计不超过 30 秒；guards 仅允许 minBatteryPercent、requireOnline、requirePileConnected、maxOutsideTempC、minOutsideTempC、weather{allowRain,minTempC,maxTempC}、phone{requireCharging,minBatteryPercent,requireWifi}。',

@@ -116,15 +116,38 @@ export function validateScheduleActionWaits(
 /** 通知策略：每次通知 / 仅失败或待确认通知 / 静默。 */
 export type ScheduleNotifyMode = 'every' | 'failure_only' | 'silent';
 
-/** 触发方式。 */
-export type ScheduleTriggerKind = 'once' | 'daily' | 'workdays' | 'weekends' | 'custom';
+/**
+ * 触发方式。
+ *
+ * - `'once'` 已停用：仅保留用于存量旧任务反序列化防崩溃，禁止新写入或调度。
+ * - `'cron'` 使用标准 5 段 Cron 表达式（见 `ScheduleTrigger.expr`）。
+ */
+export type ScheduleTriggerKind = 'cron' | 'daily' | 'workdays' | 'weekends' | 'custom' | 'once';
 
-/** 时间触发定义（本地时间 HH:mm）。 */
+/** 标准 5 段 Cron 统一错误码（Kotlin 侧镜像同字面量）。 */
+export const SCHEDULE_CRON_ERROR_CODES = [
+  'E_CRON_FIELD_COUNT',
+  'E_CRON_OUT_OF_RANGE',
+  'E_CRON_RANGE_ORDER',
+  'E_CRON_STEP_INVALID',
+  'E_CRON_SYNTAX',
+  'E_CRON_NO_OCCURRENCE',
+] as const;
+
+/** 标准 5 段 Cron 错误码联合类型。 */
+export type ScheduleCronErrorCode = (typeof SCHEDULE_CRON_ERROR_CODES)[number];
+
+/** 时间触发定义（本地时间 HH:mm 或标准 5 段 Cron 表达式）。 */
 export interface ScheduleTrigger {
   kind: ScheduleTriggerKind;
-  /** `HH:mm`（24 小时制）。 */
-  time: string;
-  /** `custom` 模式的星期列表（0=周日 … 6=周六）。 */
+  /** `HH:mm`（24 小时制）；非 `cron` 必填，`cron` 禁止设置。 */
+  time?: string;
+  /**
+   * 标准 5 段 Cron 表达式（`minute hour dom month dow`）。
+   * `kind === 'cron'` 时必填，与 `time` / `weekdays` 互斥。
+   */
+  expr?: string;
+  /** `custom` 模式的星期列表（0=周日 … 6=周六）；`cron` 禁止设置。 */
   weekdays?: number[];
   /** 准点宽限窗口（秒）；缺省由运行器决定。 */
   windowSeconds?: number;

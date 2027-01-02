@@ -16,6 +16,7 @@ data class ScheduleAlarmEntry(
     val weekdays: List<Int> = emptyList(),
     val powerSaving: Boolean = false,
     val enabled: Boolean = true,
+    val cronExpr: String? = null,
 )
 
 /** 外部触发本地令牌配置（对应 schedule-store.ts 的 schedule.externalTrigger）。 */
@@ -160,6 +161,7 @@ object ScheduleAlarmPlanner {
             weekdays = entry.weekdays,
             afterMillis = afterMillis,
             zone = zone,
+            cronExpr = entry.cronExpr,
         ) ?: return null
         return entry.copy(
             triggerAt = next,
