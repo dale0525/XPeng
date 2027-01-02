@@ -27,6 +27,10 @@ import {
   toKeyTypeCode,
 } from '@xpeng/protocol/src/vehicle-capability.ts';
 import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
+import {
+  describeCronExpression,
+  nextCronTriggerAt,
+} from './schedule-cron.ts';
 
 export const SCHEDULE_WAIT_OPTIONS: readonly number[] = [...SCHEDULE_ALLOWED_WAIT_SECONDS];
 export const SCHEDULE_MAX_TOTAL_WAIT_SECONDS = SCHEDULE_MAX_TOTAL_WAIT_MS / 1000;
@@ -167,21 +171,95 @@ export function policyLabel(policy: SchedulePolicy): string {
 
 // ── 触发时间 ───────────────────────────────────────────────────────────────
 
+export const LEGACY_ONCE_BADGE_TEXT = '旧版一次性任务（已停用）';
+export const AGENT_MISSING_MODEL_BADGE_TEXT = '未配置模型';
+
 export const TRIGGER_KIND_OPTIONS: ReadonlyArray<{ kind: ScheduleTriggerKind; label: string }> = [
-  { kind: 'once', label: '一次性' },
   { kind: 'daily', label: '每天' },
   { kind: 'workdays', label: '工作日' },
   { kind: 'weekends', label: '周末' },
-  { kind: 'custom', label: '自定义' },
+  { kind: 'custom', label: '自定义周几' },
+  { kind: 'cron', label: 'Cron 表达式' },
 ];
 
 export function triggerKindLabel(kind: ScheduleTriggerKind): string {
+  if (kind === 'once') return LEGACY_ONCE_BADGE_TEXT;
   return TRIGGER_KIND_OPTIONS.find((item) => item.kind === kind)?.label ?? kind;
+}
+
+export function isLegacyOnceTrigger(trigger: ScheduleTrigger | null | undefined): boolean {
+  return trigger?.kind === 'once';
+}
+
+export function isLegacyOnceTask(task: ScheduleTask | null | undefined): boolean {
+  return task?.trigger?.kind === 'once';
+}
+
+/** 存量旧 agent 任务在清空模型 Key 后进入只读降级态（禁止无 Key 保存/覆写为 rule）。 */
+export function isAgentMissingModelTask(
+  task: ScheduleTask | null | undefined,
+  hasModelKey: boolean,
+): boolean {
+  return !!task && task.mode === 'agent' && !hasModelKey;
+}
+
+export interface ManualConfigExpandInput {
+  hasModelKey: boolean;
+  isEditing: boolean;
+  fromTemplate: boolean;
+  mode?: ScheduleMode;
+}
+
+/**
+ * 手动配置区默认展开/折叠状态（5 场景）：
+ * 1. 新建固定规则 + 已配 AI 模型 → 默认折叠（false）；
+ * 2. applyDraft 成功回填 → 由 applyDraftAutoExpand 自动展开一次；
+ * 3. 套用常用模板 → 默认展开（true）；
+ * 4. 编辑已有固定规则任务 → 默认展开（true）；
+ * 5. 未配置 AI 模型 → 默认展开（true）。
+ */
+export function computeManualConfigExpanded(input: ManualConfigExpandInput): boolean {
+  if (!input.hasModelKey) return true;
+  if (input.mode === 'agent') return true;
+  if (input.isEditing) return true;
+  if (input.fromTemplate) return true;
+  return false;
+}
+
+export const defaultManualConfigExpanded = computeManualConfigExpanded;
+
+export interface ManualConfigExpandState {
+  expanded: boolean;
+  lastAutoExpandedDraftKey: string | null;
+}
+
+export function createManualConfigExpandState(input: ManualConfigExpandInput): ManualConfigExpandState {
+  return { expanded: computeManualConfigExpanded(input), lastAutoExpandedDraftKey: null };
+}
+
+/** applyDraft 成功仅触发一次自动展开；同一 draftKey 不重复覆盖用户后续手动收起。 */
+export function applyDraftAutoExpand(
+  state: ManualConfigExpandState,
+  draftKey = 'draft',
+): ManualConfigExpandState {
+  if (state.lastAutoExpandedDraftKey === draftKey) return state;
+  return { expanded: true, lastAutoExpandedDraftKey: draftKey };
+}
+
+export function setManualConfigExpanded(
+  state: ManualConfigExpandState,
+  expanded: boolean,
+): ManualConfigExpandState {
+  return { ...state, expanded };
+}
+
+export function toggleManualConfigExpanded(state: ManualConfigExpandState): ManualConfigExpandState {
+  return { ...state, expanded: !state.expanded };
 }
 
 const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 
-export function formatTimeHHmm(time: string): string {
+export function formatTimeHHmm(time: string | null | undefined): string {
   const match = /^(\d{1,2}):(\d{2})$/.exec(String(time ?? '').trim());
   if (!match) return '07:30';
   const h = Math.max(0, Math.min(23, Number(match[1])));
@@ -215,8 +293,16 @@ export function formatWeekdays(weekdays: readonly number[] | undefined): string 
 }
 
 export function triggerSummary(trigger: ScheduleTrigger): string {
-  const time = formatTimeHHmm(trigger.time);
+  if (trigger.kind === 'once') {
+    const legacyTime = typeof trigger.time === 'string' ? ` ${formatTimeHHmm(trigger.time)}` : '';
+    return `${LEGACY_ONCE_BADGE_TEXT}${legacyTime}`;
+  }
   const precision = trigger.windowSeconds && trigger.windowSeconds > 0 ? '省电窗口' : '准点模式';
+  if (trigger.kind === 'cron') {
+    const desc = describeCronExpression(trigger.expr ?? '');
+    return trigger.windowSeconds && trigger.windowSeconds > 0 ? `${desc} · ${precision}` : desc;
+  }
+  const time = formatTimeHHmm(trigger.time);
   if (trigger.kind === 'custom') {
     return `${formatWeekdays(trigger.weekdays)} ${time} · ${precision}`;
   }
@@ -225,17 +311,23 @@ export function triggerSummary(trigger: ScheduleTrigger): string {
 
 /**
  * 下一次触发时刻（严格晚于 afterMillis），语义与原生 ScheduleTime.nextTriggerAt 对齐。
- * 返回 null 表示时间/星期非法或（对 once 而言）无下一次。
+ * 返回 null 表示时间/星期非法、Cron 非法或无触发，或旧版 once 已停用。
  */
 export function nextTriggerAt(
   trigger: ScheduleTrigger,
   afterMillis: number,
   nowForOnce?: number,
 ): number | null {
+  const kind = trigger.kind;
+  if (kind === 'once') return null;
+  if (kind === 'cron') {
+    const expr = typeof trigger.expr === 'string' ? trigger.expr.trim() : '';
+    if (!expr) return null;
+    return nextCronTriggerAt(expr, afterMillis);
+  }
   const time = formatTimeHHmm(trigger.time);
   const [hour, minute] = time.split(':').map(Number);
   if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
-  const kind = trigger.kind;
   let allowedDays: Set<number> | null = null;
   if (kind === 'workdays') allowedDays = new Set([1, 2, 3, 4, 5]);
   else if (kind === 'weekends') allowedDays = new Set([0, 6]);
@@ -253,9 +345,6 @@ export function nextTriggerAt(
     if (!allowedDays.has(day.getDay())) continue;
     const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour!, minute!, 0, 0);
     if (candidate.getTime() > afterMillis) {
-      if (kind === 'once' && typeof nowForOnce === 'number' && candidate.getTime() <= nowForOnce) {
-        return null;
-      }
       return candidate.getTime();
     }
   }
@@ -296,13 +385,14 @@ export interface ScheduleAlarmInputLike {
   vin: string;
   uid: string;
   triggerKind: ScheduleTriggerKind;
-  time: string;
+  time?: string;
+  cronExpr?: string;
   weekdays?: number[];
   powerSaving: boolean;
   enabled: boolean;
 }
 
-/** 由任务列表生成原生闹钟全量同步快照（只含启用且有合法下一次触发的任务）。 */
+/** 由任务列表生成原生闹钟全量同步快照（只含启用且有合法下一次触发的任务；旧版 once 直接跳过）。 */
 export function buildScheduleAlarmInputs(
   tasks: readonly ScheduleTask[],
   now: number,
@@ -310,6 +400,7 @@ export function buildScheduleAlarmInputs(
   const out: ScheduleAlarmInputLike[] = [];
   for (const task of tasks) {
     if (!task.enabled) continue;
+    if (isLegacyOnceTask(task)) continue;
     const triggerAt = nextTriggerAt(task.trigger, now, now);
     if (triggerAt === null) continue;
     const entry: ScheduleAlarmInputLike = {
@@ -320,10 +411,15 @@ export function buildScheduleAlarmInputs(
       vin: task.vin,
       uid: task.uid,
       triggerKind: task.trigger.kind,
-      time: formatTimeHHmm(task.trigger.time),
       powerSaving: typeof task.trigger.windowSeconds === 'number' && task.trigger.windowSeconds > 0,
       enabled: true,
     };
+    if (task.trigger.kind === 'cron') {
+      const expr = typeof task.trigger.expr === 'string' ? task.trigger.expr.trim() : '';
+      if (expr) entry.cronExpr = expr;
+    } else {
+      entry.time = formatTimeHHmm(task.trigger.time);
+    }
     if (task.trigger.weekdays?.length) entry.weekdays = [...task.trigger.weekdays];
     out.push(entry);
   }

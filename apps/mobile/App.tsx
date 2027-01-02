@@ -3396,6 +3396,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             onGoControl={() => setTab('control')}
             openScheduleSignal={openScheduleSignal}
             openLogsSignal={openLogsSignal}
+            onConsumeOpenSignals={() => {
+              setOpenScheduleSignal(0);
+              setOpenLogsSignal(0);
+            }}
           />
         ) : tab === 'settings' ? (
           <SettingsScreen

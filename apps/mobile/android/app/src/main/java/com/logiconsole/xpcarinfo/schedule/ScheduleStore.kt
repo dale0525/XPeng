@@ -177,6 +177,7 @@ class ScheduleStore private constructor(ctx: Context) {
                     weekdays = weekdays,
                     powerSaving = map["powerSaving"] == true,
                     enabled = map["enabled"] != false,
+                    cronExpr = (map["cronExpr"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 ),
             )
         }
@@ -198,6 +199,7 @@ class ScheduleStore private constructor(ctx: Context) {
             map["weekdays"] = entry.weekdays
             map["powerSaving"] = entry.powerSaving
             map["enabled"] = entry.enabled
+            entry.cronExpr?.let { map["cronExpr"] = it }
             encoded.add(map)
         }
         prefs.edit().putString(KEY_ALARMS, MiniJson.stringify(encoded)).commit()

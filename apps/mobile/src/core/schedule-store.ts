@@ -31,6 +31,7 @@ import {
   type ScheduleTriggerSource,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
 import { StorageKey } from './storage-keys.ts';
+import { nextCronTriggerAt, parseCronExpression } from '../ui/schedule/schedule-cron.ts';
 
 /** 定时任务存储/校验错误（稳定 code 供 UI/日志分流）。 */
 export class ScheduleStoreError extends Error {
@@ -336,7 +337,7 @@ function parseTasks(raw: string | null): ScheduleTask[] {
   );
 }
 
-function validateTask(task: ScheduleTask): void {
+function validateTask(task: ScheduleTask, now: number): void {
   if (!task || typeof task !== 'object') {
     throw new ScheduleStoreError('E_INVALID_TASK', '定时任务数据非法');
   }
@@ -347,6 +348,7 @@ function validateTask(task: ScheduleTask): void {
   if (rawMode !== 'rule' && rawMode !== 'agent') {
     throw new ScheduleStoreError('E_INVALID_TASK', `定时任务模式非法：${String(rawMode)}`);
   }
+  validateTaskTrigger(task.trigger, now);
   if (task.mode === 'rule') {
     if (!Array.isArray(task.actions)) {
       throw new ScheduleStoreError('E_INVALID_TASK', '固定规则缺少动作列表');
@@ -373,6 +375,54 @@ function validateTask(task: ScheduleTask): void {
   }
 }
 
+function validateTaskTrigger(trigger: ScheduleTask['trigger'], now: number): void {
+  if (!trigger || typeof trigger !== 'object') {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', '定时任务缺少触发配置');
+  }
+  const kind = trigger.kind;
+  if (kind === 'once') {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', '旧版一次性任务（once）已停用，禁止新建或保存');
+  }
+  if (kind === 'cron') {
+    if (trigger.time !== undefined || trigger.weekdays !== undefined) {
+      throw new ScheduleStoreError('E_INVALID_TRIGGER', 'Cron 触发不能同时设置 time 或 weekdays');
+    }
+    const expr = typeof trigger.expr === 'string' ? trigger.expr.trim() : '';
+    if (!expr) {
+      throw new ScheduleStoreError('E_INVALID_CRON', 'Cron 表达式不能为空');
+    }
+    const parsed = parseCronExpression(expr);
+    if (!parsed.ok) {
+      throw new ScheduleStoreError('E_INVALID_CRON', `${parsed.code}：${parsed.message}`);
+    }
+    if (nextCronTriggerAt(expr, now) === null) {
+      throw new ScheduleStoreError('E_INVALID_CRON', 'E_CRON_NO_OCCURRENCE：Cron 表达式在 8 年内没有可触发时刻');
+    }
+    return;
+  }
+  if (kind !== 'daily' && kind !== 'workdays' && kind !== 'weekends' && kind !== 'custom') {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', `触发方式非法：${String(kind)}`);
+  }
+  if (trigger.expr !== undefined) {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', '仅 Cron 触发允许 expr');
+  }
+  if (typeof trigger.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(trigger.time)) {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', '触发时间必须为 HH:mm（24 小时制）');
+  }
+  if (kind === 'custom') {
+    const days = trigger.weekdays;
+    if (
+      !Array.isArray(days) ||
+      days.length === 0 ||
+      days.some((day) => !Number.isInteger(day) || day < 0 || day > 6)
+    ) {
+      throw new ScheduleStoreError('E_INVALID_TRIGGER', '自定义触发必须提供 0–6 的星期列表');
+    }
+  } else if (trigger.weekdays !== undefined) {
+    throw new ScheduleStoreError('E_INVALID_TRIGGER', '仅 custom 触发允许 weekdays');
+  }
+}
+
 /** 列出全部定时任务（按存储顺序）。 */
 export async function listScheduleTasks(): Promise<ScheduleTask[]> {
   return runExclusive(() => listScheduleTasksInner());
@@ -393,8 +443,8 @@ export async function getScheduleTask(id: string): Promise<ScheduleTask | null> 
 /** 新建/更新定时任务（校验短等待约束；非法抛 `ScheduleStoreError`）。 */
 export async function saveScheduleTask(task: ScheduleTask): Promise<ScheduleTask> {
   return runExclusive(async () => {
-    validateTask(task);
     const now = runtime().now();
+    validateTask(task, now);
     const stored = JSON.parse(JSON.stringify(task)) as ScheduleTask;
     if (!Number.isFinite(stored.createdAt)) stored.createdAt = now;
     if (!Number.isFinite(stored.updatedAt)) stored.updatedAt = now;

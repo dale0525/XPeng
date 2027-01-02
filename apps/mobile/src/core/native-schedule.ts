@@ -18,6 +18,8 @@ export interface ScheduleAlarmInput {
   uid?: string;
   triggerKind?: string;
   time?: string;
+  /** `triggerKind === 'cron'` 时必填：标准 5 段 Cron 表达式。 */
+  cronExpr?: string;
   weekdays?: number[];
   powerSaving?: boolean;
   enabled?: boolean;
@@ -207,6 +209,7 @@ function toNativeAlarm(input: ScheduleAlarmInput): Record<string, unknown> {
   if (input.uid !== undefined) out.uid = input.uid;
   if (input.triggerKind !== undefined) out.triggerKind = input.triggerKind;
   if (input.time !== undefined) out.time = input.time;
+  if (input.cronExpr !== undefined) out.cronExpr = input.cronExpr;
   if (input.weekdays !== undefined) out.weekdays = input.weekdays;
   if (input.powerSaving !== undefined) out.powerSaving = input.powerSaving;
   return out;

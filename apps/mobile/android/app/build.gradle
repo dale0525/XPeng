@@ -112,6 +112,16 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.all {
+            // 仅把跨语言共享 Cron 向量文件路径暴露给 JVM 单测，不复制向量。
+            systemProperty(
+                "xpeng.schedule.cronVectors",
+                rootProject.file("../../../packages/protocol/src/schedule-cron-vectors.json").absolutePath,
+            )
+        }
+    }
+
     defaultConfig {
         applicationId "com.logiconsole.xpcarinfo"
         minSdkVersion rootProject.ext.minSdkVersion

@@ -21,6 +21,13 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         if (taskId.isEmpty() || slot.isEmpty()) return
         val store = ScheduleStore.get(appCtx)
         val entry = store.getAlarm(taskId)
+        // 双保险：once 已停用，触发时直接跳过、移除并取消旧闹钟，不执行也不续排。
+        if (entry != null && ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
+            store.removeAlarm(taskId)
+            ScheduleAlarmScheduler.cancel(appCtx, taskId)
+            Log.w(TAG, "once alarm skipped task=$taskId")
+            return
+        }
         val task = store.findTask(taskId)
         val decision = ScheduleTriggerGate.validate(entry, slot, task)
         if (decision is ScheduleTriggerDecision.Reject) {
@@ -74,12 +81,26 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         entry: ScheduleAlarmEntry,
         now: Long,
     ) {
-        if (!ScheduleTime.isRecurring(entry.triggerKind)) {
+        val kind = ScheduleTime.normalizeKind(entry.triggerKind)
+        if (kind == ScheduleTime.KIND_ONCE) {
             store.removeAlarm(entry.taskId)
             ScheduleAlarmScheduler.cancel(ctx, entry.taskId)
             return
         }
-        val next = ScheduleAlarmPlanner.nextEntry(entry, maxOf(now, entry.triggerAt))
+        val afterMillis = maxOf(now, entry.triggerAt)
+        val next: ScheduleAlarmEntry? = if (kind == ScheduleTime.KIND_CRON) {
+            val nextMillis = ScheduleCron.nextTriggerAt(entry.cronExpr, afterMillis)
+            if (nextMillis == null) {
+                null
+            } else {
+                entry.copy(
+                    triggerAt = nextMillis,
+                    slot = ScheduleTime.formatSlot(nextMillis),
+                )
+            }
+        } else {
+            ScheduleAlarmPlanner.nextEntry(entry, afterMillis)
+        }
         if (next == null) {
             store.removeAlarm(entry.taskId)
             ScheduleAlarmScheduler.cancel(ctx, entry.taskId)

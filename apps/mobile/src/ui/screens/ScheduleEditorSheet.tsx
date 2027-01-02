@@ -53,12 +53,16 @@ import {
   actionHintFor,
   actionLabelFor,
   applyConditionPreset,
+  applyDraftAutoExpand,
   availableWaitOptions,
   buildExternalTriggerTemplate,
   buildGuardTags,
+  createManualConfigExpandState,
   describeGuardReport,
   formatMinutesAsTime,
   formatTimeHHmm,
+  isAgentMissingModelTask,
+  isLegacyOnceTask,
   isPileAction,
   listAvailableRuleActions,
   newTaskId,
@@ -66,12 +70,21 @@ import {
   parseTimeMinutes,
   removeGuardTag,
   setActionWait,
+  setManualConfigExpanded,
   summarizeGuardSnapshot,
   summarizeVehicleStatus,
+  toggleManualConfigExpanded,
   totalWaitSeconds,
   triggerSummary,
+  type ManualConfigExpandState,
   type ScheduleActionOption,
 } from '../schedule/schedule-ui-model';
+import {
+  CRON_PRESETS,
+  describeCronExpression,
+  getNextCronOccurrences,
+  parseCronExpression,
+} from '../schedule/schedule-cron';
 
 type PrecisionMode = 'exact' | 'eco';
 
@@ -126,6 +139,16 @@ function toast(message: string): void {
   }
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function formatCronOccurrence(ms: number): string {
+  const d = new Date(ms);
+  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${weekdays[d.getDay()]} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
 export interface ScheduleEditorSheetProps {
   visible: boolean;
   vehicle: Vehicle;
@@ -133,6 +156,7 @@ export interface ScheduleEditorSheetProps {
   caps?: unknown;
   trunkSupported?: boolean;
   boundPileMac: string | null;
+  hasModelKey: boolean;
   initialTask?: ScheduleTask | null;
   initialTemplateId?: string | null;
   onClose: () => void;
@@ -146,6 +170,7 @@ export function ScheduleEditorSheet({
   vehicle,
   uid,
   boundPileMac,
+  hasModelKey: hasModelKeyProp,
   initialTask,
   initialTemplateId,
   onClose,
@@ -161,6 +186,7 @@ export function ScheduleEditorSheet({
   const [title, setTitle] = useState('');
   const [triggerKind, setTriggerKind] = useState<ScheduleTriggerKind>('daily');
   const [time, setTime] = useState('07:30');
+  const [cronExpr, setCronExpr] = useState('0 7 * * *');
   const [weekdays, setWeekdays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [precision, setPrecision] = useState<PrecisionMode>('exact');
   const [externalTriggerEnabled, setExternalTriggerEnabled] = useState(false);
@@ -179,10 +205,39 @@ export function ScheduleEditorSheet({
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [needsKeyGuide, setNeedsKeyGuide] = useState(false);
-  const [hasModelKey, setHasModelKey] = useState(false);
+  const [hasModelKey, setHasModelKey] = useState(hasModelKeyProp);
+  const [manualExpand, setManualExpand] = useState<ManualConfigExpandState>(() =>
+    createManualConfigExpandState({
+      hasModelKey: hasModelKeyProp,
+      isEditing: Boolean(initialTask),
+      fromTemplate: Boolean(initialTemplateId),
+      mode: initialTask?.mode ?? 'rule',
+    }),
+  );
+  const draftAutoKeyRef = useRef(0);
+  const syncedOpenSessionRef = useRef<string | null>(null);
+  const openSessionKey = visible
+    ? `${initialTask?.id ?? ''}|${initialTemplateId ?? ''}|${initialTask ? 'edit' : initialTemplateId ? 'template' : 'new'}`
+    : '';
+  if (!visible) {
+    syncedOpenSessionRef.current = null;
+  } else if (syncedOpenSessionRef.current !== openSessionKey) {
+    // visible 打开的首帧同步对齐 prop，避免旧 agent/有 Key 状态在 effect 前闪现。
+    syncedOpenSessionRef.current = openSessionKey;
+    setHasModelKey(hasModelKeyProp);
+    setManualExpand(
+      createManualConfigExpandState({
+        hasModelKey: hasModelKeyProp,
+        isEditing: Boolean(initialTask),
+        fromTemplate: Boolean(initialTemplateId),
+        mode: initialTask?.mode ?? 'rule',
+      }),
+    );
+  }
   const [errorText, setErrorText] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [disabling, setDisabling] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [dryRunBusy, setDryRunBusy] = useState(false);
   const [dryRun, setDryRun] = useState<
@@ -213,6 +268,28 @@ export function ScheduleEditorSheet({
   const guardTags = useMemo(() => buildGuardTags(guards), [guards]);
   const totalWait = useMemo(() => totalWaitSeconds(actions), [actions]);
   const hasUnboundPile = mode === 'rule' && actions.some((action) => isPileAction(action)) && !boundPileMac;
+  const isAgentDegraded = isAgentMissingModelTask(initialTask ?? null, hasModelKey);
+  const isNewAgentMissingModel = !hasModelKey && mode === 'agent' && !initialTask;
+  const cronParse = useMemo(
+    () => (triggerKind === 'cron' ? parseCronExpression(cronExpr) : null),
+    [triggerKind, cronExpr],
+  );
+  const cronOccurrences = useMemo(() => {
+    if (triggerKind !== 'cron' || !cronParse?.ok) return [];
+    return getNextCronOccurrences(cronExpr, Date.now(), 3);
+  }, [triggerKind, cronExpr, cronParse?.ok]);
+  const cronError = useMemo(() => {
+    if (triggerKind !== 'cron' || !cronParse) return null;
+    if (!cronParse.ok) return cronParse.message;
+    if (cronOccurrences.length === 0) {
+      return 'Cron 表达式在 8 年内没有可触发时刻（E_CRON_NO_OCCURRENCE）';
+    }
+    return null;
+  }, [triggerKind, cronParse, cronOccurrences.length]);
+  const cronDescription = useMemo(
+    () => (triggerKind === 'cron' && cronParse?.ok ? describeCronExpression(cronExpr) : ''),
+    [triggerKind, cronExpr, cronParse?.ok],
+  );
 
   // 依赖值通过 ref 读取：切车/绑定变化不应重置正在编辑的表单草稿，仅在重新打开或切换任务/模板时初始化。
   const vehicleRef = useRef(vehicle);
@@ -235,14 +312,38 @@ export function ScheduleEditorSheet({
     setDryRun(null);
     setShowActionPicker(false);
     setShowConditionPicker(false);
+    setDisabling(false);
     setDraftInput('');
+    // visible 打开时先用父级 prop 同步初始化，避免旧 agent 首帧露成可编辑态或有 Key 时闪现引导条。
+    setHasModelKey(hasModelKeyProp);
+    setManualExpand(
+      createManualConfigExpandState({
+        hasModelKey: hasModelKeyProp,
+        isEditing: Boolean(initialTask),
+        fromTemplate: Boolean(initialTemplateId),
+        mode: initialTask?.mode ?? 'rule',
+      }),
+    );
     aiConfigStore
       .getConfigSummary()
       .then((summary) => {
-        if (!cancelled) setHasModelKey(summary.configured === true);
+        if (cancelled) return;
+        const configured = summary.configured === true;
+        if (configured === hasModelKeyProp) return;
+        setHasModelKey(configured);
+        setManualExpand(
+          createManualConfigExpandState({
+            hasModelKey: configured,
+            isEditing: Boolean(initialTask),
+            fromTemplate: Boolean(initialTemplateId),
+            mode: initialTask?.mode ?? 'rule',
+          }),
+        );
       })
       .catch(() => {
-        if (!cancelled) setHasModelKey(false);
+        if (cancelled) return;
+        // 异步校验失败时保留 prop 同步值，不把首帧误判为无 Key/有 Key。
+        setHasModelKey(hasModelKeyProp);
       });
     getExternalTriggerConfig()
       .then((config) => {
@@ -257,6 +358,11 @@ export function ScheduleEditorSheet({
       setTitle(initialTask.title);
       setTriggerKind(initialTask.trigger.kind);
       setTime(formatTimeHHmm(initialTask.trigger.time));
+      setCronExpr(
+        initialTask.trigger.kind === 'cron' && typeof initialTask.trigger.expr === 'string'
+          ? initialTask.trigger.expr
+          : '0 7 * * *',
+      );
       setWeekdays(
         initialTask.trigger.kind === 'custom'
           ? [...(initialTask.trigger.weekdays ?? [1, 2, 3, 4, 5])]
@@ -292,6 +398,11 @@ export function ScheduleEditorSheet({
         setTitle(pruned.title || pruned.name);
         setTriggerKind(pruned.trigger.kind);
         setTime(formatTimeHHmm(pruned.trigger.time));
+        setCronExpr(
+          pruned.trigger.kind === 'cron' && typeof pruned.trigger.expr === 'string'
+            ? pruned.trigger.expr
+            : '0 7 * * *',
+        );
         setWeekdays([...(pruned.trigger.weekdays ?? [1, 2, 3, 4, 5])]);
         setPrecision(
           typeof pruned.trigger.windowSeconds === 'number' && pruned.trigger.windowSeconds > 0
@@ -320,6 +431,7 @@ export function ScheduleEditorSheet({
       setTitle('');
       setTriggerKind('daily');
       setTime('07:30');
+      setCronExpr('0 7 * * *');
       setWeekdays([1, 2, 3, 4, 5]);
       setPrecision('exact');
       setExternalTriggerEnabled(false);
@@ -338,6 +450,11 @@ export function ScheduleEditorSheet({
   }, [visible, initialTask?.id, initialTemplateId]);
 
   const buildTrigger = (): ScheduleTrigger => {
+    if (triggerKind === 'cron') {
+      const trigger: ScheduleTrigger = { kind: 'cron', expr: cronExpr.trim() };
+      if (precision === 'eco') trigger.windowSeconds = 300;
+      return trigger;
+    }
     const trigger: ScheduleTrigger = { kind: triggerKind, time: formatTimeHHmm(time) };
     if (triggerKind === 'custom') trigger.weekdays = [...weekdays].sort((a, b) => a - b);
     if (precision === 'eco') trigger.windowSeconds = 300;
@@ -376,7 +493,11 @@ export function ScheduleEditorSheet({
     setMode(draft.mode);
     if (draft.title) setTitle(draft.title);
     setTriggerKind(draft.trigger.kind);
-    setTime(formatTimeHHmm(draft.trigger.time));
+    if (draft.trigger.kind === 'cron') {
+      setCronExpr(draft.trigger.expr ?? '');
+    } else {
+      setTime(formatTimeHHmm(draft.trigger.time));
+    }
     if (draft.trigger.kind === 'custom') setWeekdays([...(draft.trigger.weekdays ?? [1, 2, 3, 4, 5])]);
     setPrecision(
       typeof draft.trigger.windowSeconds === 'number' && draft.trigger.windowSeconds > 0 ? 'eco' : 'exact',
@@ -391,6 +512,8 @@ export function ScheduleEditorSheet({
     setNotifyMode(draft.notifyMode);
     setMaxDailyRuns(draft.maxDailyRuns);
     setCooldownMs(draft.cooldownMs);
+    draftAutoKeyRef.current += 1;
+    setManualExpand((prev) => applyDraftAutoExpand(prev, `draft-${draftAutoKeyRef.current}`));
   };
 
   const runDraft = async (): Promise<void> => {
@@ -401,7 +524,7 @@ export function ScheduleEditorSheet({
     }
     if (mode === 'agent' && !hasModelKey) {
       setNeedsKeyGuide(true);
-      setDraftError('AI 助手模式需要先配置模型密钥；固定规则可完全离线手动编排');
+      setDraftError('AI 助手模式需要先配置模型密钥');
       return;
     }
     setDraftBusy(true);
@@ -447,8 +570,31 @@ export function ScheduleEditorSheet({
     }
   };
 
+  const openModelConfig = (): void => {
+    onClose();
+    onOpenConfig();
+  };
+
   const runDryRun = async (): Promise<void> => {
     if (dryRunBusy) return;
+    if (isAgentDegraded) {
+      setNeedsKeyGuide(true);
+      setErrorText('未配置模型密钥，当前只读降级视图不支持试跑');
+      return;
+    }
+    if (isNewAgentMissingModel) {
+      setNeedsKeyGuide(true);
+      setErrorText('需先配置 AI 模型后才能创建 AI 助手任务');
+      return;
+    }
+    if (triggerKind === 'once') {
+      setErrorText('旧版一次性任务（已停用），请先改选有效触发周期后再试跑');
+      return;
+    }
+    if (triggerKind === 'cron' && cronError) {
+      setErrorText(cronError);
+      return;
+    }
     if (mode === 'rule' && actions.length === 0) {
       setErrorText('请至少添加一个执行动作后再试跑');
       return;
@@ -515,6 +661,24 @@ export function ScheduleEditorSheet({
       setErrorText('当前未登录，无法保存定时任务');
       return;
     }
+    if (isAgentDegraded) {
+      setNeedsKeyGuide(true);
+      setErrorText('未配置模型密钥，当前只读降级视图禁止保存修改；请先配置模型或删除任务');
+      return;
+    }
+    if (isNewAgentMissingModel) {
+      setNeedsKeyGuide(true);
+      setErrorText('需先配置 AI 模型后才能创建 AI 助手任务');
+      return;
+    }
+    if (triggerKind === 'once') {
+      setErrorText('旧版一次性任务（已停用）不能保存，请先改选新的触发周期');
+      return;
+    }
+    if (triggerKind === 'cron' && cronError) {
+      setErrorText(cronError);
+      return;
+    }
     if (!title.trim()) {
       setErrorText('请填写任务名称');
       return;
@@ -558,6 +722,28 @@ export function ScheduleEditorSheet({
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const disableDegradedTask = async (): Promise<void> => {
+    if (!initialTask || initialTask.enabled !== true || disabling) return;
+    setDisabling(true);
+    setErrorText(null);
+    try {
+      // 仅关闭启用开关；严格保留 agent 模式与其余全部字段原封不动。
+      const nextTask: ScheduleTask = {
+        ...initialTask,
+        enabled: false,
+      };
+      await saveScheduleTask(nextTask);
+      await syncScheduleAlarms();
+      toast('任务已停用');
+      await onSaved();
+      onClose();
+    } catch (error) {
+      setErrorText(error instanceof Error ? error.message : '停用定时任务失败，请重试');
+    } finally {
+      setDisabling(false);
     }
   };
 
@@ -625,6 +811,19 @@ export function ScheduleEditorSheet({
   };
 
   const tabBase = { minHeight: 48, minWidth: 48 } as const;
+  const saveBlocked =
+    isAgentDegraded ||
+    isNewAgentMissingModel ||
+    triggerKind === 'once' ||
+    (triggerKind === 'cron' && Boolean(cronError));
+  const manualSummary =
+    mode === 'rule'
+      ? `${triggerSummary(buildTrigger())} · 条件 ${guardTags.length} 项 · 动作 ${actions.length} 个`
+      : `${triggerSummary(buildTrigger())} · 条件 ${guardTags.length} 项 · 提示词 ${prompt.trim().length} 字`;
+  const footerError =
+    errorText ??
+    (isNewAgentMissingModel ? '需先配置 AI 模型后才能创建 AI 助手任务' : null) ??
+    (triggerKind === 'cron' && cronError ? cronError : null);
 
   return (
     <>
@@ -640,23 +839,32 @@ export function ScheduleEditorSheet({
         <View className="px-4 py-3 gap-2">
           <View
             className="w-full rounded-md px-3 py-2"
-            style={{ backgroundColor: errorText ? theme.errorBg : theme.cardAlt }}>
+            style={{ backgroundColor: footerError ? theme.errorBg : theme.cardAlt }}>
             <Text
               className="text-[12px] font-label text-center"
-              style={{ color: errorText ? theme.errorText : theme.textMuted }}
+              style={{ color: footerError ? theme.errorText : theme.textMuted }}
               numberOfLines={2}
               ellipsizeMode="tail">
-              {errorText ?? `累计步间等待 ${totalWait}s / ${SCHEDULE_MAX_TOTAL_WAIT_SECONDS}s`}
+              {footerError ??
+                (triggerKind === 'cron'
+                  ? 'Cron 合法 · 最近 3 次预计运行已实时预览'
+                  : `累计步间等待 ${totalWait}s / ${SCHEDULE_MAX_TOTAL_WAIT_SECONDS}s`)}
             </Text>
           </View>
           <View className="flex-row items-center gap-2.5">
             <Pressable
               testID="schedule-dry-run"
               onPress={() => void runDryRun()}
+              disabled={saveBlocked}
               accessibilityRole="button"
               accessibilityLabel="模拟试跑"
               className="flex-1 min-h-[48px] items-center justify-center rounded-lg"
-              style={{ borderWidth: 1, borderColor: theme.hairline, backgroundColor: theme.cardAlt }}>
+              style={{
+                borderWidth: 1,
+                borderColor: theme.hairline,
+                backgroundColor: theme.cardAlt,
+                opacity: saveBlocked ? 0.5 : 1,
+              }}>
               <Text
                 className="text-[13px] font-label font-semibold"
                 style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 12 }}>
@@ -666,6 +874,7 @@ export function ScheduleEditorSheet({
             <Pressable
               testID="schedule-save"
               onPress={() => void saveTask()}
+              disabled={saveBlocked || saving}
               accessibilityRole="button"
               accessibilityLabel="保存任务"
               className="flex-1 min-h-[48px] items-center justify-center rounded-lg"
@@ -673,7 +882,7 @@ export function ScheduleEditorSheet({
                 backgroundColor: theme.primaryAction,
                 borderBottomWidth: 3,
                 borderBottomColor: theme.hairline,
-                opacity: saving ? 0.6 : 1,
+                opacity: saving || saveBlocked ? 0.5 : 1,
               }}>
               <Text
                 className="text-[13px] font-label font-bold"
@@ -689,112 +898,326 @@ export function ScheduleEditorSheet({
         contentContainerClassName="px-4 py-4 gap-4"
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
-        {/* 模式切换 */}
-        <View
-          className="flex-row rounded-lg p-1"
-          style={{ backgroundColor: theme.cardAlt, borderWidth: 1, borderColor: theme.hairline }}>
-          {(['rule', 'agent'] as const).map((item) => {
-            const selected = mode === item;
-            return (
-              <Pressable
-                key={item}
-                onPress={() => {
-                  setMode(item);
-                  setErrorText(null);
-                  if (item === 'agent' && !hasModelKey) setNeedsKeyGuide(true);
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={item === 'rule' ? '固定规则' : 'AI 助手'}
-                className="flex-1 min-h-[48px] items-center justify-center rounded-md"
-                style={{ backgroundColor: selected ? theme.selectedBg : 'transparent' }}>
-                <Text
-                  className="text-[13px] font-label font-semibold"
-                  style={{ color: selected ? theme.selectedText : theme.textMuted, paddingVertical: 14 }}>
-                  {item === 'rule' ? '固定规则' : 'AI 助手'}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        {/* 一句话草稿：仅固定规则模式展示，AI 模式使用下方散文提示词编辑区 */}
-        {mode === 'rule' ? (
-        <View
-          className="rounded-lg p-3 gap-2.5"
-          style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
-          <Text className="text-[11px] font-label" style={{ color: theme.textMuted }}>
-            {hasModelKey
-              ? 'AI 解析就绪 · 单次最多 3 步 · 限时防烧额度 · 沿用隐私开关'
-              : '规则模式可离线编排 · 配置模型密钥后启用一句话 AI 解析'}
-          </Text>
-          <TextInput
-            testID="schedule-one-sentence"
-            value={draftInput}
-            onChangeText={setDraftInput}
-            placeholder="一句话描述，如：每天 7:30 预热车辆并锁车"
-            placeholderTextColor={theme.textMuted}
-            multiline
-            className="text-[13px] font-body rounded-md px-3 py-2.5"
-            style={{
-              minHeight: 48,
-              color: theme.text,
-              backgroundColor: theme.inputBg,
-              borderWidth: 1,
-              borderColor: theme.hairline,
-              textAlignVertical: 'top',
-            }}
-            numberOfLines={2}
-          />
-          <View className="flex-row items-center gap-2">
-            <Pressable
-              onPress={() => void runDraft()}
-              accessibilityRole="button"
-              accessibilityLabel="一句话生成"
-              className="min-h-[48px] items-center justify-center rounded-md px-3"
-              style={{ backgroundColor: theme.accent }}>
-              <Text
-                className="text-[12px] font-label font-bold"
-                style={{ color: theme.onAccent, paddingVertical: 14 }}>
-                {draftBusy ? '生成中…' : '一句话生成'}
-              </Text>
-            </Pressable>
-            {draftError ? (
-              <Text
-                className="flex-1 text-[11px] font-label"
-                style={{ color: theme.errorText }}
-                numberOfLines={2}
-                ellipsizeMode="tail">
-                {draftError}
-              </Text>
-            ) : (
-              <Text className="flex-1 text-[11px] font-label" style={{ color: theme.textMuted }}>
-                规则模式无需模型密钥即可手动完整编排
-              </Text>
-            )}
+        {/* 模式切换：仅已配模型或旧 agent 降级态可见 */}
+        {hasModelKey || isAgentDegraded ? (
+          <View
+            className="flex-row rounded-lg p-1"
+            style={{ backgroundColor: theme.cardAlt, borderWidth: 1, borderColor: theme.hairline }}>
+            {(['rule', 'agent'] as const).map((item) => {
+              const selected = mode === item;
+              return (
+                <Pressable
+                  key={item}
+                  onPress={() => {
+                    if (isAgentDegraded) return;
+                    setMode(item);
+                    setErrorText(null);
+                    if (item === 'agent') {
+                      setManualExpand((prev) => setManualConfigExpanded(prev, true));
+                      if (!hasModelKey) setNeedsKeyGuide(true);
+                    }
+                  }}
+                  disabled={isAgentDegraded}
+                  accessibilityRole="button"
+                  accessibilityLabel={item === 'rule' ? '固定规则' : 'AI 助手'}
+                  accessibilityState={{ selected, disabled: isAgentDegraded }}
+                  className="flex-1 min-h-[48px] items-center justify-center rounded-md"
+                  style={{
+                    backgroundColor: selected ? theme.selectedBg : 'transparent',
+                    opacity: isAgentDegraded && !selected ? 0.45 : 1,
+                  }}>
+                  <Text
+                    className="text-[13px] font-label font-semibold"
+                    style={{ color: selected ? theme.selectedText : theme.textMuted, paddingVertical: 14 }}>
+                    {item === 'rule' ? '固定规则' : 'AI 助手'}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
-          {needsKeyGuide ? (
-            <View
-              className="rounded-md p-3 gap-2"
-              style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
-              <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
-                这句话需要模型解析；可先配置模型密钥，或改用更明确的简单指令（如「每天 7:30 开空调」）。
-              </Text>
+        ) : null}
+
+        {/* 未配置 AI 模型（新建/规则编辑）：精简引导条，点击关闭编辑器并复用 onOpenConfig */}
+        {!hasModelKey && !isAgentDegraded && !isNewAgentMissingModel ? (
+          <Pressable
+            testID="schedule-ai-guide"
+            onPress={openModelConfig}
+            accessibilityRole="button"
+            accessibilityLabel="去配置 AI 模型"
+            className="min-h-[48px] flex-row items-center justify-between gap-2 rounded-lg px-3 py-2.5"
+            style={{
+              backgroundColor: theme.card,
+              borderWidth: 1,
+              borderColor: theme.accent,
+            }}>
+            <Text className="flex-1 text-[12px] font-body" style={{ color: theme.text }}>
+              配置 AI 模型后可解锁一句话生成与 AI 助手定时任务
+            </Text>
+            <Text className="text-[11px] font-label font-bold" style={{ color: theme.accentInk }}>
+              去配置模型
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {/* 一句话草稿：仅已配置模型且固定规则模式展示；无 Key 时完全隐藏 */}
+        {mode === 'rule' && hasModelKey && !isAgentDegraded ? (
+          <View
+            className="rounded-lg p-3 gap-2.5"
+            style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
+            <Text className="text-[11px] font-label" style={{ color: theme.textMuted }}>
+              AI 解析就绪 · 单次最多 3 步 · 限时防烧额度 · 沿用隐私开关
+            </Text>
+            <TextInput
+              testID="schedule-one-sentence"
+              value={draftInput}
+              onChangeText={setDraftInput}
+              placeholder="一句话描述，如：每天 7:30 预热车辆并锁车"
+              placeholderTextColor={theme.textMuted}
+              multiline
+              className="text-[13px] font-body rounded-md px-3 py-2.5"
+              style={{
+                minHeight: 48,
+                color: theme.text,
+                backgroundColor: theme.inputBg,
+                borderWidth: 1,
+                borderColor: theme.hairline,
+                textAlignVertical: 'top',
+              }}
+              numberOfLines={2}
+            />
+            <View className="flex-row items-center gap-2">
               <Pressable
-                onPress={onOpenConfig}
+                testID="schedule-one-sentence-generate"
+                onPress={() => void runDraft()}
                 accessibilityRole="button"
-                accessibilityLabel="去配置模型密钥"
-                className="min-h-[48px] items-center justify-center rounded-md"
-                style={{ backgroundColor: theme.amberPrimaryBg }}>
+                accessibilityLabel="一句话生成"
+                className="min-h-[48px] items-center justify-center rounded-md px-3"
+                style={{ backgroundColor: theme.accent }}>
                 <Text
                   className="text-[12px] font-label font-bold"
-                  style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
-                  去配置模型密钥
+                  style={{ color: theme.onAccent, paddingVertical: 14 }}>
+                  {draftBusy ? '生成中…' : '一句话生成'}
                 </Text>
               </Pressable>
+              {draftError ? (
+                <Text
+                  className="flex-1 text-[11px] font-label"
+                  style={{ color: theme.errorText }}
+                  numberOfLines={2}
+                  ellipsizeMode="tail">
+                  {draftError}
+                </Text>
+              ) : (
+                <Text className="flex-1 text-[11px] font-label" style={{ color: theme.textMuted }}>
+                  AI 按白名单生成可编辑草稿，保存前仍可手动调整
+                </Text>
+              )}
             </View>
-          ) : null}
-        </View>
+            {needsKeyGuide ? (
+              <View
+                className="rounded-md p-3 gap-2"
+                style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
+                <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
+                  这句话需要模型解析；请先完成模型配置，或换用更明确的简单指令。
+                </Text>
+                <Pressable
+                  testID="schedule-draft-key-guide"
+                  onPress={openModelConfig}
+                  accessibilityRole="button"
+                  accessibilityLabel="去配置模型密钥"
+                  className="min-h-[48px] items-center justify-center rounded-md"
+                  style={{ backgroundColor: theme.amberPrimaryBg }}>
+                  <Text
+                    className="text-[12px] font-label font-bold"
+                    style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
+                    去配置模型密钥
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
         ) : null}
+
+        {/* 存量旧 agent 任务清空 Key：只读降级视图，禁止无 Key 保存/静默覆写为 rule */}
+        {isAgentDegraded ? (
+          <View
+            testID="schedule-agent-degraded"
+            className="rounded-lg p-3 gap-3"
+            style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.amberBorder }}>
+            <View className="flex-row items-center gap-2 flex-wrap">
+              <View
+                className="rounded px-2 py-0.5"
+                style={{ backgroundColor: theme.aiBadgeBg }}>
+                <Text className="text-[10px] font-label font-semibold" style={{ color: theme.aiBadgeText }}>
+                  AI 助手
+                </Text>
+              </View>
+              <View
+                testID="schedule-agent-degraded-badge"
+                className="rounded px-2 py-0.5"
+                style={{
+                  backgroundColor: theme.amberBg,
+                  borderWidth: 1,
+                  borderColor: theme.amberBorder,
+                }}>
+                <Text className="text-[10px] font-label font-semibold" style={{ color: theme.amberText }}>
+                  未配置模型
+                </Text>
+              </View>
+            </View>
+            <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
+              当前未配置模型密钥，任务以只读降级视图展示：可查看原任务描述、停用任务、删除任务或前往配置模型；配置模型前禁止保存修改，也不会静默覆盖为固定规则。
+            </Text>
+            <View className="gap-1">
+              <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
+                任务名称
+              </Text>
+              <Text className="text-[14px] font-body font-semibold" style={{ color: theme.text }}>
+                {title || '未命名定时任务'}
+              </Text>
+            </View>
+            <View className="gap-1">
+              <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
+                触发计划
+              </Text>
+              <Text className="text-[12px] font-label tabular-nums" style={{ color: theme.text }}>
+                {triggerSummary(buildTrigger())}
+              </Text>
+            </View>
+            <View className="gap-1">
+              <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
+                原任务描述（只读）
+              </Text>
+              <TextInput
+                testID="schedule-agent-prompt-readonly"
+                value={prompt}
+                editable={false}
+                multiline
+                className="text-[13px] font-body rounded-md px-3 py-2.5"
+                style={{
+                  minHeight: 96,
+                  color: theme.text,
+                  backgroundColor: theme.inputBg,
+                  borderWidth: 1,
+                  borderColor: theme.hairline,
+                  textAlignVertical: 'top',
+                }}
+              />
+            </View>
+            {guardTags.length > 0 ? (
+              <View className="gap-1">
+                <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
+                  前置条件
+                </Text>
+                <Text className="text-[12px] font-label" style={{ color: theme.text }}>
+                  {guardTags.map((tag) => tag.label).join(' · ')}
+                </Text>
+              </View>
+            ) : null}
+            {initialTask?.enabled === true ? (
+              <Pressable
+                testID="schedule-agent-degraded-disable"
+                onPress={() => void disableDegradedTask()}
+                disabled={disabling}
+                accessibilityRole="button"
+                accessibilityLabel="停用任务"
+                className="min-h-[48px] items-center justify-center rounded-md px-3"
+                style={{
+                  backgroundColor: theme.cardAlt,
+                  borderWidth: 1,
+                  borderColor: theme.hairline,
+                  opacity: disabling ? 0.5 : 1,
+                }}>
+                <Text
+                  className="text-[12px] font-label font-semibold"
+                  style={{ color: theme.text, paddingVertical: 14 }}>
+                  {disabling ? '停用中…' : '停用任务'}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              testID="schedule-agent-config-cta"
+              onPress={openModelConfig}
+              accessibilityRole="button"
+              accessibilityLabel="去配置模型密钥"
+              className="min-h-[48px] items-center justify-center rounded-md"
+              style={{ backgroundColor: theme.amberPrimaryBg }}>
+              <Text
+                className="text-[12px] font-label font-bold"
+                style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
+                去配置模型密钥
+              </Text>
+            </Pressable>
+          </View>
+        ) : isNewAgentMissingModel ? (
+          <View
+            testID="schedule-agent-missing-model-guide"
+            className="rounded-lg p-3 gap-3"
+            style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.amberBorder }}>
+            <View className="flex-row items-center gap-2 flex-wrap">
+              <View className="rounded px-2 py-0.5" style={{ backgroundColor: theme.aiBadgeBg }}>
+                <Text className="text-[10px] font-label font-semibold" style={{ color: theme.aiBadgeText }}>
+                  AI 助手
+                </Text>
+              </View>
+              <View className="rounded px-2 py-0.5" style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
+                <Text className="text-[10px] font-label font-semibold" style={{ color: theme.amberText }}>
+                  未配置模型
+                </Text>
+              </View>
+            </View>
+            <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
+              该模板为 AI 助手任务，需先配置 AI 模型后才能创建；请先完成模型配置，或关闭后选择固定规则模板。
+            </Text>
+            <Pressable
+              testID="schedule-agent-missing-model-config"
+              onPress={openModelConfig}
+              accessibilityRole="button"
+              accessibilityLabel="去配置 AI 模型"
+              className="min-h-[48px] items-center justify-center rounded-md px-3"
+              style={{ backgroundColor: theme.amberPrimaryBg }}>
+              <Text
+                className="text-[12px] font-label font-bold"
+                style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
+                去配置模型
+              </Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            {/* 手动配置折叠栏：实时精简摘要 + ≥48dp 触控热区 */}
+            <Pressable
+              testID="schedule-manual-toggle"
+              onPress={() => setManualExpand((prev) => toggleManualConfigExpanded(prev))}
+              accessibilityRole="button"
+              accessibilityLabel="展开或收起手动配置"
+              accessibilityState={{ expanded: manualExpand.expanded }}
+              className="min-h-[48px] flex-row items-center justify-between gap-2 rounded-lg px-3 py-2.5"
+              style={{
+                backgroundColor: theme.card,
+                borderWidth: 1,
+                borderColor: theme.hairline,
+              }}>
+              <View className="flex-1 min-w-0">
+                <Text className="text-[11px] font-label" style={{ color: theme.accentInk }}>
+                  手动配置
+                </Text>
+                <Text
+                  testID="schedule-manual-summary"
+                  className="text-[11px] font-label tabular-nums"
+                  style={{ color: theme.textMuted }}
+                  numberOfLines={2}
+                  ellipsizeMode="tail">
+                  {manualSummary}
+                </Text>
+              </View>
+              <Text className="text-[18px] font-icon" style={{ color: theme.text }}>
+                {manualExpand.expanded ? Icon.expand_less : Icon.expand_more}
+              </Text>
+            </Pressable>
+
+            {manualExpand.expanded ? (
+              <>
 
         {/* 01 触发方式 */}
         <View className="gap-2.5">
@@ -821,16 +1244,32 @@ export function ScheduleEditorSheet({
               borderColor: theme.hairline,
             }}
           />
-          <View className="flex-row gap-1">
+          {triggerKind === 'once' ? (
+            <View
+              testID="schedule-legacy-once-notice"
+              className="rounded-md px-3 py-2.5"
+              style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
+              <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
+                旧版一次性任务（已停用），请改选新的触发周期后保存迁移，或直接删除任务。
+              </Text>
+            </View>
+          ) : null}
+          <View className="flex-row flex-wrap gap-1">
             {TRIGGER_KIND_OPTIONS.map((option) => {
               const selected = triggerKind === option.kind;
               return (
                 <Pressable
                   key={option.kind}
-                  onPress={() => setTriggerKind(option.kind)}
+                  testID={`schedule-trigger-kind-${option.kind}`}
+                  onPress={() => {
+                    setTriggerKind(option.kind);
+                    if (option.kind === 'cron' && !cronExpr.trim()) setCronExpr('0 7 * * *');
+                    setErrorText(null);
+                  }}
                   accessibilityRole="button"
                   accessibilityLabel={option.label}
-                  className="flex-1 min-h-[48px] items-center justify-center rounded-md"
+                  accessibilityState={{ selected }}
+                  className="min-w-[88px] flex-1 min-h-[48px] items-center justify-center rounded-md"
                   style={{
                     backgroundColor: selected ? theme.selectedBg : theme.cardAlt,
                     borderWidth: 1,
@@ -838,7 +1277,7 @@ export function ScheduleEditorSheet({
                   }}>
                   <Text
                     className="text-[11px] font-label"
-                    style={{ color: selected ? theme.selectedText : theme.text, paddingVertical: 14 }}>
+                    style={{ color: selected ? theme.selectedText : theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
                     {option.label}
                   </Text>
                 </Pressable>
@@ -871,89 +1310,198 @@ export function ScheduleEditorSheet({
               })}
             </View>
           ) : null}
-          <View
-            className="flex-row items-center justify-between rounded-md px-2"
-            style={{ minHeight: 56, backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
-            <Pressable
-              onPress={() => adjustTime(-15)}
-              accessibilityRole="button"
-              accessibilityLabel="提前 15 分钟"
-              className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
-              style={{ backgroundColor: theme.cardAlt }}>
-              <Text
-                className="text-[10px] font-label"
-                style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
-                -15m
+          {triggerKind === 'cron' ? (
+            <View testID="schedule-cron-panel" className="gap-2">
+              <View className="flex-row gap-1">
+                {['分', '时', '日', '月', '周'].map((label) => (
+                  <View key={label} className="flex-1 items-center">
+                    <Text
+                      className="text-[11px] font-label tabular-nums"
+                      style={{ color: theme.textMuted }}>
+                      {label}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+              <TextInput
+                testID="schedule-cron-input"
+                value={cronExpr}
+                onChangeText={(text) => {
+                  setCronExpr(text);
+                  setErrorText(null);
+                }}
+                placeholder="0 7 * * 1-5"
+                placeholderTextColor={theme.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                className="text-[14px] font-body rounded-md px-3"
+                style={{
+                  minHeight: 48,
+                  color: theme.text,
+                  backgroundColor: theme.inputBg,
+                  borderWidth: 1,
+                  borderColor: cronError ? theme.errorText : theme.inputBorder,
+                  fontFamily: 'monospace',
+                  fontVariant: ['tabular-nums'],
+                }}
+              />
+              <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
+                字段顺序：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-7，0/7 为周日) · 本地时区
               </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => adjustTime(-1)}
-              accessibilityRole="button"
-              accessibilityLabel="提前 1 分钟"
-              className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
-              style={{ backgroundColor: theme.cardAlt }}>
-              <Text
-                className="text-[10px] font-label"
-                style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
-                -1m
-              </Text>
-            </Pressable>
-            <Text
-              testID="schedule-time"
-              className="text-[24px] font-headline font-bold tabular-nums"
-              style={{ color: theme.text }}>
-              {formatTimeHHmm(time)}
-            </Text>
-            <Pressable
-              onPress={() => adjustTime(1)}
-              accessibilityRole="button"
-              accessibilityLabel="延后 1 分钟"
-              className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
-              style={{ backgroundColor: theme.cardAlt }}>
-              <Text
-                className="text-[10px] font-label"
-                style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
-                +1m
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => adjustTime(15)}
-              accessibilityRole="button"
-              accessibilityLabel="延后 15 分钟"
-              className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
-              style={{ backgroundColor: theme.cardAlt }}>
-              <Text
-                className="text-[10px] font-label"
-                style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
-                +15m
-              </Text>
-            </Pressable>
-          </View>
-          <View className="flex-row gap-2">
-            {(['exact', 'eco'] as const).map((item) => {
-              const selected = precision === item;
-              return (
-                <Pressable
-                  key={item}
-                  onPress={() => setPrecision(item)}
-                  accessibilityRole="button"
-                  accessibilityLabel={item === 'exact' ? '准点模式' : '省电窗口'}
-                  className="flex-1 min-h-[48px] items-center justify-center rounded-md"
-                  style={{
-                    backgroundColor: selected ? theme.selectedBg : theme.cardAlt,
-                    borderWidth: 1,
-                    borderColor: selected ? theme.accent : theme.hairline,
-                    borderBottomWidth: selected ? 3 : 1,
-                  }}>
+              <View className="flex-row flex-wrap gap-1.5">
+                {CRON_PRESETS.map((preset) => {
+                  const selected = cronExpr.trim() === preset.expr;
+                  return (
+                    <Pressable
+                      key={preset.id}
+                      testID={`schedule-cron-preset-${preset.id}`}
+                      onPress={() => {
+                        setCronExpr(preset.expr);
+                        setErrorText(null);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`快捷示例 ${preset.label}`}
+                      className="min-h-[48px] items-center justify-center rounded-full px-3"
+                      style={{
+                        backgroundColor: selected ? theme.selectedBg : theme.cardAlt,
+                        borderWidth: 1,
+                        borderColor: selected ? theme.accent : theme.hairline,
+                      }}>
+                      <Text
+                        className="text-[11px] font-label tabular-nums"
+                        style={{
+                          color: selected ? theme.selectedText : theme.text,
+                          paddingVertical: 12,
+                        }}>
+                        {preset.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {cronError ? (
+                <View
+                  testID="schedule-cron-error"
+                  className="rounded-md px-3 py-2.5"
+                  style={{ backgroundColor: theme.errorBg, borderWidth: 1, borderColor: theme.errorText }}>
+                  <Text className="text-[12px] font-body" style={{ color: theme.errorText }}>
+                    {cronError}
+                  </Text>
+                </View>
+              ) : (
+                <>
                   <Text
-                    className="text-[12px] font-label"
-                    style={{ color: selected ? theme.selectedText : theme.text, paddingVertical: 14 }}>
-                    {item === 'exact' ? '准点模式' : '省电窗口'}
+                    testID="schedule-cron-description"
+                    className="text-[12px] font-body"
+                    style={{ color: theme.text }}>
+                    {`解析：${cronDescription}`}
+                  </Text>
+                  <View
+                    testID="schedule-cron-preview"
+                    className="rounded-md p-2.5 gap-1"
+                    style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
+                    <Text className="text-[11px] font-label" style={{ color: theme.accentInk }}>
+                      最近 3 次预计运行（本地时区）
+                    </Text>
+                    {cronOccurrences.map((ms, index) => (
+                      <Text
+                        key={`${ms}-${index}`}
+                        className="text-[12px] font-label tabular-nums"
+                        style={{ color: theme.text }}>
+                        {`${index + 1}. ${formatCronOccurrence(ms)}`}
+                      </Text>
+                    ))}
+                  </View>
+                </>
+              )}
+            </View>
+          ) : (
+            <>
+              <View
+                className="flex-row items-center justify-between rounded-md px-2"
+                style={{ minHeight: 56, backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
+                <Pressable
+                  onPress={() => adjustTime(-15)}
+                  accessibilityRole="button"
+                  accessibilityLabel="提前 15 分钟"
+                  className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
+                  style={{ backgroundColor: theme.cardAlt }}>
+                  <Text
+                    className="text-[10px] font-label"
+                    style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
+                    -15m
                   </Text>
                 </Pressable>
-              );
-            })}
-          </View>
+                <Pressable
+                  onPress={() => adjustTime(-1)}
+                  accessibilityRole="button"
+                  accessibilityLabel="提前 1 分钟"
+                  className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
+                  style={{ backgroundColor: theme.cardAlt }}>
+                  <Text
+                    className="text-[10px] font-label"
+                    style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
+                    -1m
+                  </Text>
+                </Pressable>
+                <Text
+                  testID="schedule-time"
+                  className="text-[24px] font-headline font-bold tabular-nums"
+                  style={{ color: theme.text }}>
+                  {formatTimeHHmm(time)}
+                </Text>
+                <Pressable
+                  onPress={() => adjustTime(1)}
+                  accessibilityRole="button"
+                  accessibilityLabel="延后 1 分钟"
+                  className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
+                  style={{ backgroundColor: theme.cardAlt }}>
+                  <Text
+                    className="text-[10px] font-label"
+                    style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
+                    +1m
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => adjustTime(15)}
+                  accessibilityRole="button"
+                  accessibilityLabel="延后 15 分钟"
+                  className="min-w-[48px] min-h-[48px] items-center justify-center rounded-md"
+                  style={{ backgroundColor: theme.cardAlt }}>
+                  <Text
+                    className="text-[10px] font-label"
+                    style={{ color: theme.text, paddingVertical: 14, paddingHorizontal: 4 }}>
+                    +15m
+                  </Text>
+                </Pressable>
+              </View>
+              <View className="flex-row gap-2">
+                {(['exact', 'eco'] as const).map((item) => {
+                  const selected = precision === item;
+                  return (
+                    <Pressable
+                      key={item}
+                      onPress={() => setPrecision(item)}
+                      accessibilityRole="button"
+                      accessibilityLabel={item === 'exact' ? '准点模式' : '省电窗口'}
+                      className="flex-1 min-h-[48px] items-center justify-center rounded-md"
+                      style={{
+                        backgroundColor: selected ? theme.selectedBg : theme.cardAlt,
+                        borderWidth: 1,
+                        borderColor: selected ? theme.accent : theme.hairline,
+                        borderBottomWidth: selected ? 3 : 1,
+                      }}>
+                      <Text
+                        className="text-[12px] font-label"
+                        style={{ color: selected ? theme.selectedText : theme.text, paddingVertical: 14 }}>
+                        {item === 'exact' ? '准点模式' : '省电窗口'}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          )}
           <View
             className="flex-row items-center justify-between rounded-md px-3 py-2 gap-2"
             style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
@@ -1316,28 +1864,6 @@ export function ScheduleEditorSheet({
             </>
           ) : (
             <>
-              {mode === 'agent' && !hasModelKey ? (
-                <View
-                  testID="schedule-agent-key-guide"
-                  className="rounded-md p-3 gap-2"
-                  style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
-                  <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
-                    AI 助手模式需要先配置模型密钥；固定规则模式可 100% 离线使用，不受影响。
-                  </Text>
-                  <Pressable
-                    onPress={onOpenConfig}
-                    accessibilityRole="button"
-                    accessibilityLabel="去配置模型密钥"
-                    className="min-h-[48px] items-center justify-center rounded-md"
-                    style={{ backgroundColor: theme.amberPrimaryBg }}>
-                    <Text
-                      className="text-[12px] font-label font-bold"
-                      style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
-                      去配置模型密钥
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : null}
               <TextInput
                 testID="schedule-agent-prompt"
                 value={prompt}
@@ -1351,7 +1877,7 @@ export function ScheduleEditorSheet({
                   color: theme.text,
                   backgroundColor: theme.inputBg,
                   borderWidth: 1,
-                  borderColor: hasModelKey ? theme.hairline : theme.amberBorder,
+                  borderColor: theme.hairline,
                   textAlignVertical: 'top',
                 }}
               />
@@ -1361,6 +1887,11 @@ export function ScheduleEditorSheet({
             </>
           )}
         </View>
+
+              </>
+            ) : null}
+          </>
+        )}
 
         {initialTask ? (
           <Pressable

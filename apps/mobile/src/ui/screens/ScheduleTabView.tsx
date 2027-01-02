@@ -34,6 +34,9 @@ import { scheduleTheme } from '../schedule/schedule-theme';
 import {
   formatLogTime,
   formatRunStatusLabel,
+  formatTimeHHmm,
+  isAgentMissingModelTask,
+  isLegacyOnceTask,
   logSummaryText,
   nextRunText,
   triggerSummary,
@@ -84,19 +87,31 @@ export interface ScheduleTabViewProps {
   vehicle: Vehicle;
   bottomInset: number;
   bottomOverlayInset: number;
+  hasModelKey: boolean;
   onGoControl: () => void;
   onOpenConfig: () => void;
-  openLogsSignal?: number;
-  openSecuritySignal?: number;
+  logsVisible?: boolean;
+  onLogsVisibleChange?: (visible: boolean) => void;
+  logsRefreshSeq?: number;
+  securityVisible?: boolean;
+  onSecurityVisibleChange?: (visible: boolean) => void;
+  editorVisible?: boolean;
+  onEditorVisibleChange?: (visible: boolean) => void;
 }
 
 export function ScheduleTabView({
   vehicle,
   bottomOverlayInset,
+  hasModelKey,
   onGoControl,
   onOpenConfig,
-  openLogsSignal = 0,
-  openSecuritySignal = 0,
+  logsVisible,
+  onLogsVisibleChange,
+  logsRefreshSeq = 0,
+  securityVisible,
+  onSecurityVisibleChange,
+  editorVisible,
+  onEditorVisibleChange,
 }: ScheduleTabViewProps): React.JSX.Element {
   const scheme = useScheme();
   const theme = scheduleTheme(scheme);
@@ -108,12 +123,19 @@ export function ScheduleTabView({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [editorVisible, setEditorVisible] = useState(false);
+  const [localEditorVisible, setLocalEditorVisible] = useState(false);
   const [editorTask, setEditorTask] = useState<ScheduleTask | null>(null);
   const [editorTemplateId, setEditorTemplateId] = useState<string | null>(null);
-  const [logsVisible, setLogsVisible] = useState(false);
-  const [securityVisible, setSecurityVisible] = useState(false);
+  const [localLogsVisible, setLocalLogsVisible] = useState(false);
+  const [localSecurityVisible, setLocalSecurityVisible] = useState(false);
   const reloadSeqRef = useRef(0);
+
+  const editorOpen = editorVisible ?? localEditorVisible;
+  const setEditorOpen = onEditorVisibleChange ?? setLocalEditorVisible;
+  const logsOpen = logsVisible ?? localLogsVisible;
+  const setLogsOpen = onLogsVisibleChange ?? setLocalLogsVisible;
+  const securityOpen = securityVisible ?? localSecurityVisible;
+  const setSecurityOpen = onSecurityVisibleChange ?? setLocalSecurityVisible;
 
   const uid = sessionStore.current.kind === 'active' ? String(sessionStore.current.session.uid) : '';
 
@@ -152,18 +174,6 @@ export function ScheduleTabView({
       sub.remove();
     };
   }, [reload]);
-
-  useEffect(() => {
-    if (openLogsSignal <= 0) return;
-    setLogsVisible(true);
-    void reload();
-  }, [openLogsSignal, reload]);
-
-  useEffect(() => {
-    if (openSecuritySignal <= 0) return;
-    setSecurityVisible(true);
-    void reload();
-  }, [openSecuritySignal, reload]);
 
   const latestLogByTask = useMemo(() => {
     const map = new Map<string, ScheduleRunLog>();
@@ -205,6 +215,7 @@ export function ScheduleTabView({
   };
 
   const toggleTask = async (task: ScheduleTask): Promise<void> => {
+    if (isLegacyOnceTask(task)) return;
     try {
       await saveScheduleTask({ ...task, enabled: !task.enabled, updatedAt: Date.now() });
       await reload();
@@ -217,13 +228,13 @@ export function ScheduleTabView({
   const openNew = (templateId: string | null = null): void => {
     setEditorTask(null);
     setEditorTemplateId(templateId);
-    setEditorVisible(true);
+    setEditorOpen(true);
   };
 
   const openEdit = (task: ScheduleTask): void => {
     setEditorTask(task);
     setEditorTemplateId(null);
-    setEditorVisible(true);
+    setEditorOpen(true);
   };
 
   const handleSaved = async (): Promise<void> => {
@@ -353,6 +364,8 @@ export function ScheduleTabView({
           const modeLabel = task.mode === 'rule' ? '固定规则' : 'AI 助手';
           const modeBg = task.mode === 'rule' ? theme.fixedBadgeBg : theme.aiBadgeBg;
           const modeText = task.mode === 'rule' ? theme.fixedBadgeText : theme.aiBadgeText;
+          const legacyOnce = isLegacyOnceTask(task);
+          const agentMissingModel = isAgentMissingModelTask(task, hasModelKey);
           return (
             <View
               key={task.id}
@@ -376,6 +389,38 @@ export function ScheduleTabView({
                         {modeLabel}
                       </Text>
                     </View>
+                    {legacyOnce ? (
+                      <View
+                        testID={`schedule-task-legacy-once-${task.id}`}
+                        className="rounded px-2 py-0.5"
+                        style={{
+                          backgroundColor: theme.amberBg,
+                          borderWidth: 1,
+                          borderColor: theme.amberBorder,
+                        }}>
+                        <Text
+                          className="text-[10px] font-label font-semibold"
+                          style={{ color: theme.amberText }}>
+                          旧版一次性任务（已停用）
+                        </Text>
+                      </View>
+                    ) : null}
+                    {agentMissingModel ? (
+                      <View
+                        testID={`schedule-task-missing-model-${task.id}`}
+                        className="rounded px-2 py-0.5"
+                        style={{
+                          backgroundColor: theme.amberBg,
+                          borderWidth: 1,
+                          borderColor: theme.amberBorder,
+                        }}>
+                        <Text
+                          className="text-[10px] font-label font-semibold"
+                          style={{ color: theme.amberText }}>
+                          未配置模型
+                        </Text>
+                      </View>
+                    ) : null}
                     {lastLog ? (
                       <View
                         className="flex-row items-center gap-1 rounded px-2 py-0.5"
@@ -422,14 +467,20 @@ export function ScheduleTabView({
                     style={{ color: theme.textMuted }}
                     numberOfLines={2}
                     ellipsizeMode="tail">
-                    {triggerSummary(task.trigger)}
+                    {legacyOnce
+                      ? `原定一次性触发 ${formatTimeHHmm(task.trigger.time)}`
+                      : triggerSummary(task.trigger)}
                   </Text>
                   <Text
                     className="text-[12px] font-label tabular-nums"
-                    style={{ color: task.enabled ? theme.accentInk : theme.textMuted }}
+                    style={{ color: task.enabled && !legacyOnce ? theme.accentInk : theme.textMuted }}
                     numberOfLines={2}
                     ellipsizeMode="tail">
-                    {task.enabled ? nextRunText(task.trigger, now) : '已暂停 · 不会自动运行'}
+                    {legacyOnce
+                      ? '旧版一次性任务已停用 · 不会自动运行'
+                      : task.enabled
+                        ? nextRunText(task.trigger, now)
+                        : '已暂停 · 不会自动运行'}
                   </Text>
                   <Text
                     className="text-[11px] font-label tabular-nums"
@@ -443,11 +494,13 @@ export function ScheduleTabView({
                 </Pressable>
                 <Pressable
                   testID={`schedule-task-switch-${task.id}`}
+                  className="min-w-[48px] min-h-[48px] items-center justify-center"
                   onPress={() => void toggleTask(task)}
+                  disabled={legacyOnce}
                   accessibilityRole="switch"
-                  accessibilityState={{ checked: task.enabled }}
+                  accessibilityState={{ checked: task.enabled, disabled: legacyOnce }}
                   accessibilityLabel={`${task.enabled ? '暂停' : '启用'}任务 ${task.title}`}
-                  className="min-w-[48px] min-h-[48px] items-center justify-center">
+                  style={{ opacity: legacyOnce ? 0.45 : 1 }}>
                   <View
                     className="w-12 h-7 rounded-full p-0.5 flex-row items-center"
                     style={{
@@ -489,13 +542,18 @@ export function ScheduleTabView({
           </View>
           <View className="flex-row flex-wrap gap-2">
             {templates.map(({ template, pruned }) => {
-              const disabled = !pruned.available;
+              const missingModel = template.mode === 'agent' && !hasModelKey;
+              const disabled = !pruned.available || missingModel;
               return (
                 <Pressable
                   key={template.id}
                   testID={`schedule-template-${template.id}`}
                   onPress={() => {
-                    if (disabled) {
+                    if (missingModel) {
+                      setNotice('该模板为 AI 助手任务，需先配置 AI 模型');
+                      return;
+                    }
+                    if (!pruned.available) {
                       setNotice(pruned.skipReason ?? '当前车型或绑桩状态不满足该模板要求');
                       return;
                     }
@@ -524,13 +582,28 @@ export function ScheduleTabView({
               );
             })}
           </View>
-          {templates.some(({ pruned }) => !pruned.available) ? (
+          {templates.some(({ template, pruned }) => !pruned.available || (template.mode === 'agent' && !hasModelKey)) ? (
             <Text className="text-[10px] font-label" style={{ color: theme.textMuted }}>
-              {`部分模板依赖车型能力或常用私桩绑定：${templates
-                .filter(({ pruned }) => !pruned.available)
-                .map(({ template, pruned }) => `${template.name}（${pruned.skipReason ?? '不可用'}）`)
+              {`部分模板不可用：${templates
+                .filter(({ template, pruned }) => !pruned.available || (template.mode === 'agent' && !hasModelKey))
+                .map(({ template, pruned }) => `${template.name}（${template.mode === 'agent' && !hasModelKey ? '需先配置 AI 模型' : pruned.skipReason ?? '不可用'}）`)
                 .join('；')}`}
             </Text>
+          ) : null}
+          {templates.some(({ template }) => template.mode === 'agent' && !hasModelKey) ? (
+            <Pressable
+              testID="schedule-template-model-guide"
+              onPress={onOpenConfig}
+              accessibilityRole="button"
+              accessibilityLabel="去配置 AI 模型"
+              className="min-h-[48px] items-center justify-center rounded-md px-3"
+              style={{ backgroundColor: theme.amberPrimaryBg }}>
+              <Text
+                className="text-[12px] font-label font-bold"
+                style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
+                去配置模型
+              </Text>
+            </Pressable>
           ) : null}
         </View>
 
@@ -569,32 +642,33 @@ export function ScheduleTabView({
       </View>
 
       <ScheduleEditorSheet
-        visible={editorVisible}
+        visible={editorOpen}
         vehicle={vehicle}
         uid={uid}
         boundPileMac={boundPileMac}
+        hasModelKey={hasModelKey}
         initialTask={editorTask}
         initialTemplateId={editorTemplateId}
-        onClose={() => setEditorVisible(false)}
+        onClose={() => setEditorOpen(false)}
         onSaved={handleSaved}
         onOpenConfig={() => {
-          setEditorVisible(false);
+          setEditorOpen(false);
           onOpenConfig();
         }}
         onGoControl={() => {
-          setEditorVisible(false);
+          setEditorOpen(false);
           onGoControl();
         }}
       />
       <ScheduleLogsSheet
-        visible={logsVisible}
-        onClose={() => setLogsVisible(false)}
+        visible={logsOpen}
+        refreshSignal={logsRefreshSeq}
+        onClose={() => setLogsOpen(false)}
         onChanged={reload}
-        refreshSignal={openLogsSignal}
       />
       <ScheduleSecuritySheet
-        visible={securityVisible}
-        onClose={() => setSecurityVisible(false)}
+        visible={securityOpen}
+        onClose={() => setSecurityOpen(false)}
         onChanged={reload}
       />
     </View>
