@@ -53,6 +53,10 @@ export interface ScheduleGuardDeps extends ContextToolDeps {
     | Promise<ScheduleVehicleSnapshot | null>;
   isVehicleOnline?: () => boolean | null | Promise<boolean | null>;
   isPileConnected?: () => boolean | null | Promise<boolean | null>;
+  /** 蓝牙近车判定（可选注入；缺省回退 ContextToolDeps.getBleInfo.connected）。 */
+  isBleNearCar?: () => boolean | null | Promise<boolean | null>;
+  /** 人车距离（米，可选注入；缺省走 allowLocation 门控的定位上下文）。 */
+  getDistanceToCarM?: () => number | null | Promise<number | null>;
 }
 
 export interface ScheduleGuardViolation {

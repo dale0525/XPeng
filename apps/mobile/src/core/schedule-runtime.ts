@@ -13,6 +13,10 @@ import type { ToolEngineDeps, AiRuntimeConfigInput } from './ai/tool-engine.ts';
 import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
 import {
+  ScheduleTriggerExprEvaluator,
+  type ScheduleTriggerEvent,
+} from './schedule-trigger-expr.ts';
+import {
   createScheduleRuleEngine,
   executeConfirmedPendingAction,
   resolveScheduleEngineStore,
@@ -100,6 +104,11 @@ export interface ScheduleRuntimeDeps {
   /** 可选覆盖 rule/agent 子执行器依赖（测试/特殊装配用）。 */
   ruleDeps?: Partial<ScheduleRuleEngineDeps>;
   agentDeps?: Partial<ScheduleAgentRunnerDeps>;
+  /**
+   * 是否自动安装 BLE 自动化钩子；缺省仅在 React Native 运行时启用，
+   * Node 单测可显式传 true 并配合 loader mock 验证接线。
+   */
+  enableBleHooks?: boolean;
 }
 
 export interface ScheduleExternalTriggerInput {
@@ -165,6 +174,17 @@ function createDefaultNotifier(): ScheduleNotifier {
   };
 }
 
+function triggerExprContainsType(node: unknown, type: string): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const rec = node as Record<string, unknown>;
+  if (rec.type === type) return true;
+  if (Array.isArray(rec.children)) {
+    return rec.children.some((child) => triggerExprContainsType(child, type));
+  }
+  if (rec.child !== undefined) return triggerExprContainsType(rec.child, type);
+  return false;
+}
+
 export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleRuntime {
   const store = resolveScheduleEngineStore(
     deps.store ?? deps.ruleDeps?.store ?? deps.agentDeps?.store,
@@ -195,6 +215,68 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     release() {
       sharedLocked = false;
     },
+  };
+
+  const triggerEvaluators = new Map<
+    string,
+    { signature: string; evaluator: ScheduleTriggerExprEvaluator }
+  >();
+  const getTaskTriggerEvaluator = (task: ScheduleTask): ScheduleTriggerExprEvaluator | null => {
+    const expr = task.triggerExpr;
+    if (expr === undefined || expr === null) return null;
+    let signature = '';
+    try {
+      signature = JSON.stringify(expr);
+    } catch {
+      signature = '';
+    }
+    const existing = triggerEvaluators.get(task.id);
+    if (existing && existing.signature === signature) return existing.evaluator;
+    const evaluator = new ScheduleTriggerExprEvaluator(expr);
+    triggerEvaluators.set(task.id, { signature, evaluator });
+    return evaluator;
+  };
+
+  const evaluateExternalTriggerEvent = async (
+    task: ScheduleTask,
+    now: number,
+  ): Promise<
+    | { ok: true; triggerId?: string }
+    | { ok: false; result: ScheduleTaskRunResult }
+  > => {
+    if (!triggerExprContainsType(task.triggerExpr, 'external')) return { ok: true };
+    const evaluator = getTaskTriggerEvaluator(task);
+    if (!evaluator) return { ok: true };
+    const evaluated = evaluator.evaluate({ type: 'external', occurredAt: now });
+    if (!evaluated.ok) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: evaluated.errorCode ?? 'E_TRIGGER_EXPR',
+          message: '触发表达式非法，已拒绝执行',
+        },
+      };
+    }
+    if (!evaluated.triggered) {
+      const message = evaluated.suppressed
+        ? '触发表达式处于静默抑制期，已跳过本次外部触发'
+        : '触发表达式未满足，已跳过本次外部触发';
+      return {
+        ok: false,
+        result: {
+          ok: true,
+          status: 'skipped',
+          errorCode: 'E_TRIGGER_NOT_MATCHED',
+          message,
+        },
+      };
+    }
+    return {
+      ok: true,
+      ...(evaluated.triggerId ? { triggerId: evaluated.triggerId } : {}),
+    };
   };
 
   const ruleDeps: ScheduleRuleEngineDeps = {
@@ -704,6 +786,9 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     const options = {
       slot: payload.slot || `alarm:${now}`,
       triggerSource: payload.triggerSource,
+      ...(typeof payload.triggerId === 'string' && payload.triggerId.trim()
+        ? { triggerId: payload.triggerId.trim() }
+        : {}),
       uid,
       vin,
       now,
@@ -742,6 +827,17 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
           message: '外部触发令牌校验失败，已拒绝执行',
         };
       }
+      const externalNow =
+        typeof payload.enqueuedAt === 'number' && Number.isFinite(payload.enqueuedAt)
+          ? payload.enqueuedAt
+          : clock();
+      const matched = await evaluateExternalTriggerEvent(task, externalNow);
+      if (!matched.ok) return matched.result;
+      const enriched: ScheduleHeadlessPayload = {
+        ...payload,
+        ...(matched.triggerId && !payload.triggerId ? { triggerId: matched.triggerId } : {}),
+      };
+      return dispatchResolvedTask(task, enriched, externalNow);
     }
     return dispatchResolvedTask(task, payload);
   };
@@ -776,12 +872,15 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       };
     }
     const now = input.now ?? clock();
+    const matched = await evaluateExternalTriggerEvent(task, now);
+    if (!matched.ok) return matched.result;
     return dispatchResolvedTask(
       task,
       {
         taskId: task.id,
         slot: input.slot ?? `external:${now}`,
         triggerSource: 'external',
+        ...(matched.triggerId ? { triggerId: matched.triggerId } : {}),
         vin: task.vin,
         uid: task.uid,
         ...(input.token ? { token: input.token } : {}),
@@ -824,6 +923,62 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     );
   };
 
+  let disposed = false;
+  let disposeBleHooks: (() => void) | null = null;
+  const handleBleTriggerEvent = async (triggerEvent: ScheduleTriggerEvent): Promise<void> => {
+    let tasks: ScheduleTask[] = [];
+    try {
+      if (typeof store.listTasks === 'function') tasks = await store.listTasks();
+    } catch {
+      tasks = [];
+    }
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
+    for (const task of tasks) {
+      if (!task || task.enabled === false) continue;
+      if (!task.triggerExpr) continue;
+      const evaluator = getTaskTriggerEvaluator(task);
+      if (!evaluator) continue;
+      const evaluated = evaluator.evaluate(triggerEvent);
+      if (!evaluated.ok || !evaluated.triggered) continue;
+      const occurredAt = triggerEvent.occurredAt;
+      const triggerId = evaluated.triggerId;
+      try {
+        await dispatchResolvedTask(
+          task,
+          {
+            taskId: task.id,
+            slot: `ble:${triggerId ?? 'default'}:${occurredAt}`,
+            triggerSource: 'ble',
+            ...(triggerId ? { triggerId } : {}),
+            vin: task.vin,
+            uid: task.uid,
+            enqueuedAt: occurredAt,
+          },
+          occurredAt,
+        );
+      } catch {
+        // 单个任务执行失败不得阻断其余匹配任务的 BLE 分发。
+      }
+    }
+  };
+  const installBleHooks = async (): Promise<void> => {
+    try {
+      const hooks = await import('./schedule-ble-hooks.ts');
+      if (disposed) return;
+      disposeBleHooks = hooks.installScheduleBleHooks({
+        pluginName: 'schedule-ble-runtime',
+        onEvent: (_event, info) => handleBleTriggerEvent(info.triggerEvent),
+      });
+    } catch {
+      // Node/非 RN 环境或 BLE 模块不可用时静默降级，不影响主运行时。
+    }
+  };
+  const nav = (globalThis as { navigator?: { product?: string } }).navigator;
+  const isReactNative = nav?.product === 'ReactNative';
+  if (deps.enableBleHooks === true || (deps.enableBleHooks !== false && isReactNative)) {
+    void installBleHooks();
+  }
+
   let unregisterHandle: (() => void) | null = null;
   const shouldRegister = deps.autoRegister !== false && deps.registerRunner !== false;
   if (shouldRegister) {
@@ -855,7 +1010,16 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     agentEngine,
     unregister,
     dispose() {
+      disposed = true;
       unregister();
+      const disposeHooks = disposeBleHooks;
+      disposeBleHooks = null;
+      try {
+        disposeHooks?.();
+      } catch {
+        // 卸载失败静默忽略
+      }
+      triggerEvaluators.clear();
     },
   };
 }

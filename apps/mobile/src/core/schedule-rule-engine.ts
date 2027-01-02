@@ -11,7 +11,6 @@
  */
 import {
   SCHEDULE_BUDGET_MS,
-  SCHEDULE_DEFAULT_COOLDOWN_MS,
   normalizePileMac,
   normalizeSchedulePolicy,
   sanitizeSchedulePendingArgs,
@@ -51,6 +50,11 @@ import {
   type ScheduleGuardDeps,
   type ScheduleGuardReport,
 } from './schedule-guards.ts';
+import { evaluateScheduleConditionExprWithDeps } from './schedule-condition-expr.ts';
+import {
+  checkScheduleCooldownAndQuota as checkCooldownQuotaFromLogs,
+  normalizeScheduleTriggerId,
+} from './schedule-cooldown.ts';
 import {
   appendScheduleLog,
   claimScheduleSlot,
@@ -60,6 +64,7 @@ import {
   getScheduleTask,
   isScheduleSlotClaimed,
   listScheduleLogs,
+  listScheduleTasks,
   updateScheduleLog,
   verifyExternalTriggerToken,
 } from './schedule-store.ts';
@@ -122,6 +127,7 @@ export interface ScheduleEngineStore {
   isSlotClaimed(input: { taskId: string; slot: string; vin: string }): Promise<boolean>;
   appendLog(input: ScheduleRunLog): Promise<ScheduleRunLog>;
   listLogs(): Promise<ScheduleRunLog[]>;
+  listTasks?(): Promise<ScheduleTask[]>;
   updateLog?(id: string, patch: {
     status?: ScheduleRunStatus;
     steps?: ScheduleRunStep[];
@@ -176,6 +182,13 @@ export function createDefaultScheduleEngineStore(): ScheduleEngineStore {
     async listLogs() {
       try {
         return await listScheduleLogs();
+      } catch {
+        return [];
+      }
+    },
+    async listTasks() {
+      try {
+        return await listScheduleTasks();
       } catch {
         return [];
       }
@@ -280,6 +293,8 @@ export interface ScheduleRuleEngineDeps {
 export interface ScheduleRuleRunOptions {
   slot?: string;
   triggerSource?: ScheduleTriggerSource;
+  /** 精确触发器 id（多触发器日志归因与触发器级冷却）。 */
+  triggerId?: string;
   uid?: string;
   vin?: string;
   now?: number;
@@ -475,6 +490,7 @@ export interface BuildScheduleLogInput {
   task: Pick<ScheduleTask, 'id' | 'title' | 'mode'>;
   triggerSource: ScheduleTriggerSource;
   slot: string;
+  triggerId?: string;
   status: ScheduleRunStatus;
   skippedReason?: string;
   errorCode?: string;
@@ -495,6 +511,10 @@ export function buildScheduleRunLog(input: BuildScheduleLogInput): ScheduleRunLo
     mode: input.task.mode,
     triggerSource: input.triggerSource,
     slot: input.slot,
+    triggerId:
+      input.triggerId && input.triggerId.trim()
+        ? redactor.text(input.triggerId.trim()).slice(0, 128)
+        : 'default',
     status: input.status,
     steps: input.steps.map((step) => ({
       commandId: step.commandId,
@@ -693,11 +713,6 @@ export async function ensureScheduleSession(
   return { ok: true };
 }
 
-function localDateKey(ms: number): string {
-  const date = new Date(ms);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-
 export interface ScheduleQuotaDecision {
   skip: boolean;
   reason?: string;
@@ -706,11 +721,13 @@ export interface ScheduleQuotaDecision {
 
 /**
  * 冷却与日配额判定（只读日志，不修改任何状态；dry-run 也可安全调用）。
+ * 触发器级冷却按精确 triggerId 独立结算；日配额为任务级共享。
  */
 export async function checkScheduleCooldownAndQuota(
   store: ScheduleEngineStore,
   task: Pick<ScheduleTask, 'id' | 'cooldownMs' | 'maxDailyRuns'>,
   now: number,
+  triggerId?: string | null,
 ): Promise<ScheduleQuotaDecision> {
   let logs: ScheduleRunLog[] = [];
   try {
@@ -719,50 +736,37 @@ export async function checkScheduleCooldownAndQuota(
     logs = [];
   }
   if (!Array.isArray(logs)) logs = [];
-  const executed = logs.filter(
-    (log) => log && log.taskId === task.id && log.status !== 'skipped',
+  const decision = checkCooldownQuotaFromLogs(
+    logs,
+    task,
+    now,
+    normalizeScheduleTriggerId(triggerId),
   );
-  const cooldownMs =
-    typeof task.cooldownMs === 'number' && Number.isFinite(task.cooldownMs) && task.cooldownMs > 0
-      ? task.cooldownMs
-      : SCHEDULE_DEFAULT_COOLDOWN_MS;
-  let lastAt = -Infinity;
-  for (const log of executed) {
-    if (typeof log.createdAt === 'number' && Number.isFinite(log.createdAt) && log.createdAt > lastAt) {
-      lastAt = log.createdAt;
-    }
+  if (!decision.skip) return { skip: false };
+  const remainingSec =
+    typeof decision.remainingMs === 'number'
+      ? Math.max(1, Math.ceil(decision.remainingMs / 1000))
+      : null;
+  const reason =
+    decision.errorCode === 'E_COOLDOWN' && remainingSec !== null
+      ? `距上次执行不足冷却时间（还需 ${remainingSec} 秒），已跳过本定时任务`
+      : decision.reason ?? '冷却中或今日配额已用尽，已跳过本定时任务';
+  return {
+    skip: true,
+    reason,
+    errorCode: decision.errorCode ?? 'E_QUOTA',
+  };
+}
+
+async function evaluateRuleTaskGuards(
+  task: RuleScheduleTask,
+  guardsDeps: ScheduleGuardDeps,
+  now: number,
+): Promise<ScheduleGuardReport> {
+  if (task.conditionExpr !== undefined && task.conditionExpr !== null) {
+    return evaluateScheduleConditionExprWithDeps(task.conditionExpr, guardsDeps, { now });
   }
-  if (lastAt > -Infinity && now >= lastAt && now - lastAt < cooldownMs) {
-    const remainingSec = Math.ceil((cooldownMs - (now - lastAt)) / 1000);
-    return {
-      skip: true,
-      errorCode: 'E_COOLDOWN',
-      reason: `距上次执行不足冷却时间（还需 ${remainingSec} 秒），已跳过本定时任务`,
-    };
-  }
-  const maxDailyRuns =
-    typeof task.maxDailyRuns === 'number' && Number.isFinite(task.maxDailyRuns)
-      ? Math.floor(task.maxDailyRuns)
-      : 1;
-  if (maxDailyRuns <= 0) {
-    return {
-      skip: true,
-      errorCode: 'E_QUOTA',
-      reason: '今日执行次数已达上限（0），已跳过本定时任务',
-    };
-  }
-  const today = localDateKey(now);
-  const count = executed.filter(
-    (log) => typeof log.createdAt === 'number' && localDateKey(log.createdAt) === today,
-  ).length;
-  if (count >= maxDailyRuns) {
-    return {
-      skip: true,
-      errorCode: 'E_QUOTA',
-      reason: `今日执行次数已达上限（${maxDailyRuns}），已跳过本定时任务`,
-    };
-  }
-  return { skip: false };
+  return evaluateScheduleGuards(task.guards, guardsDeps);
 }
 
 // ── 规则执行实现 ──────────────────────────────────────────────────────────
@@ -932,6 +936,10 @@ async function executeRuleTaskInternal(
   const startedAt = now;
   const slot = typeof options.slot === 'string' && options.slot.trim() ? options.slot.trim() : `manual:${now}`;
   const triggerSource: ScheduleTriggerSource = options.triggerSource ?? 'alarm';
+  const triggerId =
+    typeof options.triggerId === 'string' && options.triggerId.trim()
+      ? options.triggerId.trim()
+      : undefined;
   let policy: SchedulePolicy = 'deny';
   try {
     policy = normalizeSchedulePolicy(await store.getPolicy());
@@ -979,6 +987,7 @@ async function executeRuleTaskInternal(
         task,
         triggerSource,
         slot,
+        ...(triggerId ? { triggerId } : {}),
         status,
         steps,
         durationMs,
@@ -1029,7 +1038,7 @@ async function executeRuleTaskInternal(
         taskId: task.id,
         slot,
         wouldRun: false,
-        guards: await evaluateScheduleGuards(task.guards, guardsDeps),
+        guards: await evaluateRuleTaskGuards(task, guardsDeps, now),
         actions: [],
         plannedCommands: [],
         errorCode: 'E_INVALID_WAIT',
@@ -1060,7 +1069,7 @@ async function executeRuleTaskInternal(
   let guardReport: ScheduleGuardReport;
   try {
     guardReport = await retrySchedulePreWrite(
-      async () => evaluateScheduleGuards(task.guards, guardsDeps),
+      async () => evaluateRuleTaskGuards(task, guardsDeps, now),
       deps,
     );
   } catch (error) {
@@ -1145,7 +1154,7 @@ async function executeRuleTaskInternal(
     };
   }
 
-  const quota = await checkScheduleCooldownAndQuota(store, task, now);
+  const quota = await checkScheduleCooldownAndQuota(store, task, now, triggerId);
   if (quota.skip) {
     const reason = quota.reason ?? '冷却中或今日配额已用尽，已跳过本定时任务';
     return finish('skipped', reason, {
@@ -1715,6 +1724,9 @@ export function createScheduleRuleEngine(
         task,
         triggerSource: options.triggerSource ?? 'alarm',
         slot,
+        ...(typeof options.triggerId === 'string' && options.triggerId.trim()
+          ? { triggerId: options.triggerId.trim() }
+          : {}),
         status: 'skipped',
         skippedReason: message,
         steps: [],
@@ -1805,6 +1817,7 @@ export function createScheduleRuleEngine(
     return executeTask(task, {
       slot,
       triggerSource: payload.triggerSource,
+      ...(payload.triggerId ? { triggerId: payload.triggerId } : {}),
       uid: payload.uid,
       vin: payload.vin,
       now,
