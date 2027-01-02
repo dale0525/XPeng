@@ -5,19 +5,27 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 
-/** 监听系统开机广播：从 `ScheduleStore` 重载所有启用任务并重新注册闹钟。 */
+/** 监听系统开机/覆盖安装广播：重载闹钟并通知自动化启动协调器。 */
 class ScheduleBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent.action
+        if (
+            action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            return
+        }
+        val appCtx = context.applicationContext ?: context
         try {
-            val summary = ScheduleAlarmScheduler.rescheduleAll(context.applicationContext ?: context)
+            AutomationBootCoordinator.onBootEvent(appCtx, action)
+            val summary = ScheduleAlarmScheduler.rescheduleAll(appCtx)
             Log.i(
                 TAG,
-                "boot reschedule total=${summary.total} exact=${summary.exact} " +
+                "boot reschedule action=$action total=${summary.total} exact=${summary.exact} " +
                     "inexact=${summary.inexact} failed=${summary.failed} skipped=${summary.skipped}",
             )
         } catch (e: Exception) {
-            Log.w(TAG, "boot reschedule failed: ${e.javaClass.simpleName} ${e.message}")
+            Log.w(TAG, "boot reschedule failed action=$action: ${e.javaClass.simpleName} ${e.message}")
         }
     }
 

@@ -17,24 +17,27 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         if (intent.action != ScheduleAlarmScheduler.ACTION_TRIGGER) return
         val appCtx = context.applicationContext ?: context
         val taskId = intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_TASK_ID)?.trim().orEmpty()
+        val triggerId = ScheduleAlarmKeys.normalizeTriggerId(
+            intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_TRIGGER_ID),
+        )
         val slot = intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_SLOT)?.trim().orEmpty()
         if (taskId.isEmpty() || slot.isEmpty()) return
         val store = ScheduleStore.get(appCtx)
-        val entry = store.getAlarm(taskId)
+        val entry = store.getAlarm(taskId, triggerId)
         // 双保险：once 已停用，触发时直接跳过、移除并取消旧闹钟，不执行也不续排。
         if (entry != null && ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
-            store.removeAlarm(taskId)
-            ScheduleAlarmScheduler.cancel(appCtx, taskId)
-            Log.w(TAG, "once alarm skipped task=$taskId")
+            store.removeAlarm(taskId, triggerId)
+            ScheduleAlarmScheduler.cancel(appCtx, taskId, triggerId)
+            Log.w(TAG, "once alarm skipped task=$taskId trigger=$triggerId")
             return
         }
         val task = store.findTask(taskId)
-        val decision = ScheduleTriggerGate.validate(entry, slot, task)
+        val decision = ScheduleTriggerGate.validate(entry, slot, task, triggerId)
         if (decision is ScheduleTriggerDecision.Reject) {
-            Log.w(TAG, "alarm dropped task=$taskId reason=${decision.reason}")
+            Log.w(TAG, "alarm dropped task=$taskId trigger=$triggerId reason=${decision.reason}")
             if (decision.reason == "missing_task" || decision.reason == "task_disabled" || decision.reason == "invalid_task") {
-                store.removeAlarm(taskId)
-                ScheduleAlarmScheduler.cancel(appCtx, taskId)
+                store.removeAlarm(taskId, triggerId)
+                ScheduleAlarmScheduler.cancel(appCtx, taskId, triggerId)
             }
             return
         }
@@ -43,8 +46,8 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         val now = System.currentTimeMillis()
         val vin = info.vin.ifBlank { alarm.vin }
         val uid = info.uid.ifBlank { alarm.uid }
-        if (!store.claimSlot(taskId, slot, vin, now)) {
-            Log.i(TAG, "alarm duplicate slot ignored task=$taskId slot=$slot")
+        if (!store.claimSlot(taskId, slot, vin, triggerId, now)) {
+            Log.i(TAG, "alarm duplicate slot ignored task=$taskId trigger=$triggerId slot=$slot")
             // 重复槽位不重复执行，但周期任务在到达/超过原定触发时刻后仍须推进下一次，
             // 否则提前触发或时钟回拨会永久打断周期链。
             if (now >= alarm.triggerAt && ScheduleTime.isRecurring(alarm.triggerKind)) {
@@ -60,6 +63,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             uid = uid,
             token = null,
             enqueuedAt = now,
+            triggerId = triggerId,
         )
         val started = ScheduleHeadlessService.start(appCtx, payload)
         if (started) {
@@ -83,8 +87,8 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
     ) {
         val kind = ScheduleTime.normalizeKind(entry.triggerKind)
         if (kind == ScheduleTime.KIND_ONCE) {
-            store.removeAlarm(entry.taskId)
-            ScheduleAlarmScheduler.cancel(ctx, entry.taskId)
+            store.removeAlarm(entry.taskId, entry.triggerId)
+            ScheduleAlarmScheduler.cancel(ctx, entry.taskId, entry.triggerId)
             return
         }
         val afterMillis = maxOf(now, entry.triggerAt)
@@ -102,8 +106,8 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             ScheduleAlarmPlanner.nextEntry(entry, afterMillis)
         }
         if (next == null) {
-            store.removeAlarm(entry.taskId)
-            ScheduleAlarmScheduler.cancel(ctx, entry.taskId)
+            store.removeAlarm(entry.taskId, entry.triggerId)
+            ScheduleAlarmScheduler.cancel(ctx, entry.taskId, entry.triggerId)
             return
         }
         store.upsertAlarm(next)

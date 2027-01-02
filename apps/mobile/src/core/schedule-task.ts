@@ -16,6 +16,7 @@ import { AppRegistry } from 'react-native';
 import type { ScheduleHeadlessPayload, ScheduleTaskRunResult } from '@xpeng/protocol';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-control-gate.ts';
 import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
+import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location.ts';
 import { xpLog, native, readSelectedVin } from './native';
 import { ScheduleTaskRegistryError, runScheduleTask } from './schedule-task-registry.ts';
 import {
@@ -27,7 +28,12 @@ import {
 } from './native-schedule.ts';
 import { createScheduleRuntime, type ScheduleRuntime } from './schedule-runtime.ts';
 import { listScheduleTasks, getBoundPileMac, getScheduleTask } from './schedule-store.ts';
-import { normalizePileMac, type ScheduleTask } from '@xpeng/protocol/src/schedule-contracts.ts';
+import {
+  SCHEDULE_TRIGGER_SOURCES,
+  normalizePileMac,
+  type ScheduleTask,
+  type ScheduleTriggerSource,
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 import { carLink } from './car';
 import { bleLink } from './ble';
 import { sessionStore } from './session';
@@ -39,6 +45,7 @@ import type { ContextToolDeps } from './ai/context-tools.ts';
 import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
 import { buildScheduleAlarmInputs } from '../ui/schedule/schedule-ui-model.ts';
+import { installSchedulePlugins } from './schedule-plugins.ts';
 
 /** 比原生 shortService 90s 硬超时早 5s 收尾，留出清理与日志时间。 */
 const HEADLESS_TIMEOUT_GUARD_MS = 85_000;
@@ -175,6 +182,16 @@ const scheduleContextTools: ContextToolDeps = {
     } catch {
       return null;
     }
+  },
+  // 车位置来自当前车况状态帧；先过隐私开关，关闭时绝不读取/暴露坐标。
+  getVehicleLocation: async () => {
+    try {
+      const privacy = await aiConfigStore.getPrivacySettings();
+      if (privacy?.allowLocation !== true) return null;
+    } catch {
+      return null;
+    }
+    return vehicleLocationFromStatus(currentStatus());
   },
   locationPermission: async () => {
     try {
@@ -321,6 +338,7 @@ let runtime: ScheduleRuntime | null = null;
 /** 惰性装配并注册定时任务运行时（headless 冷启动与前台共用同一份）。 */
 export function ensureScheduleRuntime(): ScheduleRuntime {
   if (runtime) return runtime;
+  installSchedulePlugins();
   const sender = makeScheduleSender();
   runtime = createScheduleRuntime({
     sessionStore: {
@@ -429,8 +447,9 @@ function normalizePayload(data: unknown): ScheduleHeadlessPayload | null {
   const slot = typeof raw.slot === 'string' ? raw.slot.trim() : '';
   if (!taskId || !slot) return null;
   const triggerSource =
-    raw.triggerSource === 'external' || raw.triggerSource === 'manual' || raw.triggerSource === 'alarm'
-      ? raw.triggerSource
+    typeof raw.triggerSource === 'string' &&
+    (SCHEDULE_TRIGGER_SOURCES as readonly string[]).includes(raw.triggerSource)
+      ? (raw.triggerSource as ScheduleTriggerSource)
       : 'alarm';
   const payload: ScheduleHeadlessPayload = {
     taskId,
@@ -439,6 +458,12 @@ function normalizePayload(data: unknown): ScheduleHeadlessPayload | null {
     vin: typeof raw.vin === 'string' ? raw.vin.trim() : '',
     uid: typeof raw.uid === 'string' ? raw.uid.trim() : '',
   };
+  if (typeof raw.triggerId === 'string' && raw.triggerId.trim()) {
+    payload.triggerId = raw.triggerId.trim();
+  }
+  if (typeof raw.eventId === 'string' && raw.eventId.trim()) {
+    payload.eventId = raw.eventId.trim();
+  }
   if (typeof raw.token === 'string' && raw.token.trim()) payload.token = raw.token.trim();
   if (typeof raw.enqueuedAt === 'number' && Number.isFinite(raw.enqueuedAt)) {
     payload.enqueuedAt = raw.enqueuedAt;
