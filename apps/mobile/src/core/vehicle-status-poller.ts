@@ -3,7 +3,7 @@
  *
  * 纯函数 + 可注入时钟/读取器/任务门控，供 Headless/runtime 在后台按 15 / 30 / 60 分钟档位
  * 复用 `carLink.readStatus()` 拉取 `VehicleStatus` 并做白名单快照 diff：
- * - 首次拉取仅建立基线，绝不产出变化事件（防误触）；
+ * - 首次拉取仅建立基线，绝不产出变化事件（防误触）；支持 initialState/onStateChange 跨冷启动恢复；
  * - 仅比较 `SCHEDULE_POLLABLE_VEHICLE_FIELDS` 的 18 个云端可轮询字段，非白名单字段
  *   （如 `vehicle.online` / `vehicle.pileConnected`）与缺失态不触发伪变化；
  * - 最小间隔节流（至少 15 分钟）+ 连续失败指数退避（带上限，成功后清零）；
@@ -14,11 +14,13 @@ import {
   SCHEDULE_EVENT_HISTORY_SCHEMA,
   SCHEDULE_POLL_DEFAULT_INTERVAL_MINUTES,
   SCHEDULE_POLL_INTERVAL_MINUTES,
-  SCHEDULE_POLLABLE_VEHICLE_FIELDS,
   type ScheduleEventHistoryEntry,
   type SchedulePollIntervalMinutes,
+} from '@xpeng/protocol/src/schedule-contracts.ts';
+import {
+  SCHEDULE_POLLABLE_VEHICLE_FIELDS,
   type ScheduleVehiclePollField,
-} from '@xpeng/protocol';
+} from '@xpeng/protocol/src/schedule-expr.ts';
 import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
 
 export const VEHICLE_POLL_INTERVAL_MINUTES = SCHEDULE_POLL_INTERVAL_MINUTES;
@@ -27,7 +29,7 @@ export const VEHICLE_POLL_MIN_INTERVAL_MS = 15 * 60_000;
 export const VEHICLE_POLL_DEFAULT_BACKOFF_BASE_MS = 15 * 60_000;
 export const VEHICLE_POLL_DEFAULT_BACKOFF_MAX_MS = 4 * 60 * 60_000;
 
-export type VehicleStatusPollValue = boolean | number | string;
+export type VehicleStatusPollValue = boolean | number;
 export type VehicleStatusSnapshot = Partial<
   Record<ScheduleVehiclePollField, VehicleStatusPollValue>
 >;
@@ -45,7 +47,9 @@ export interface VehicleStatusPollResult {
     | 'no_enabled_tasks'
     | 'throttled'
     | 'backoff'
-    | 'read_failed';
+    | 'read_failed'
+    | 'gate_unavailable'
+    | 'epoch_stale';
   error?: string;
   baselineEstablished: boolean;
   /** 本次仅建立基线，未产出任何变化事件。 */
@@ -78,6 +82,10 @@ export interface VehicleStatusPollerOptions {
   vin?: string;
   createEventId?: () => string;
   appendEvent?: (entry: ScheduleEventHistoryEntry) => boolean | Promise<boolean>;
+  /** 冷启动恢复的持久化状态；非法/损坏字段按白名单与合法区间过滤。 */
+  initialState?: Partial<VehicleStatusPollerState>;
+  /** 状态变更后的持久化回调；同步或异步异常均被隔离，不破坏轮询主流程。 */
+  onStateChange?: (state: VehicleStatusPollerState) => void | Promise<void>;
 }
 
 export interface VehicleStatusPollerState {
@@ -120,6 +128,16 @@ function at(source: unknown, path: readonly string[]): unknown {
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** SOC 仅接受 0..100 有限数值；`-1`（未同步哨兵）与越界值一律返回 null。 */
+export function batteryPercentFromSoc(value: unknown): number | null {
+  return typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 100
+    ? value
+    : null;
 }
 
 /** 严格三态：0 → false，1 → true，其它/缺失 → null（未知，不伪造成 false）。 */
@@ -179,7 +197,7 @@ const POLL_FIELD_READERS: Record<
   'vehicle.remoteStartActive': (status) =>
     tri(at(status, ['instant', 'power', 'remote_start_status'])),
   'vehicle.batteryPercent': (status) =>
-    finiteNumber(at(status, ['instant', 'charge', 'battery_soc'])),
+    batteryPercentFromSoc(at(status, ['instant', 'charge', 'battery_soc'])),
   'vehicle.charging': (status) =>
     chargeFromRemainingMinutes(at(status, ['instant', 'charge', 'time_to_complete_charge_min'])),
   'vehicle.scheduledCharging': (status) =>
@@ -222,9 +240,7 @@ export function resolvePollIntervalMinutes(
 }
 
 /** 从 VehicleStatus 读取白名单 18 项字段；缺失/未知字段不写入快照。 */
-export function extractVehicleStatusSnapshot(
-  status: VehicleStatus | null | undefined,
-): VehicleStatusSnapshot {
+export function extractVehicleStatusSnapshot(status: unknown): VehicleStatusSnapshot {
   const out: VehicleStatusSnapshot = {};
   if (!isPlainObject(status)) return out;
   for (const field of SCHEDULE_POLLABLE_VEHICLE_FIELDS) {
@@ -264,6 +280,25 @@ function mergeSnapshot(
     if (value !== undefined) merged[field] = value;
   }
   return merged;
+}
+
+function sanitizePersistedSnapshot(raw: unknown): VehicleStatusSnapshot {
+  const out: VehicleStatusSnapshot = {};
+  if (!isPlainObject(raw)) return out;
+  for (const field of SCHEDULE_POLLABLE_VEHICLE_FIELDS) {
+    const value = raw[field];
+    if (field === 'vehicle.batteryPercent') {
+      const soc = batteryPercentFromSoc(value);
+      if (soc !== null) out[field] = soc;
+    } else if (typeof value === 'boolean') {
+      out[field] = value;
+    }
+  }
+  return out;
+}
+
+function timestampOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 let fallbackEventSeq = 0;
@@ -337,17 +372,31 @@ export function createVehicleStatusPoller(
   );
   const intervalMs = intervalMinutes * 60_000;
   const backoffBaseMs =
-    positiveFinite(options.backoffBaseMs) ?? VEHICLE_POLL_DEFAULT_BACKOFF_BASE_MS;
+    positiveFinite(options.backoffBaseMs) ??
+    Math.max(intervalMs, VEHICLE_POLL_DEFAULT_BACKOFF_BASE_MS);
   const backoffMaxMs = Math.max(
     backoffBaseMs,
     positiveFinite(options.backoffMaxMs) ?? VEHICLE_POLL_DEFAULT_BACKOFF_MAX_MS,
   );
 
-  let baseline: VehicleStatusSnapshot | null = null;
-  let baselineEstablished = false;
-  let consecutiveFailures = 0;
-  let lastAttemptAt: number | null = null;
-  let lastSuccessAt: number | null = null;
+  const initial = options.initialState;
+  const restoredSnapshot = sanitizePersistedSnapshot(initial?.snapshot);
+  const restoredBaselineEstablished =
+    initial?.baselineEstablished === true && Object.keys(restoredSnapshot).length > 0;
+  let baseline: VehicleStatusSnapshot | null = restoredBaselineEstablished
+    ? restoredSnapshot
+    : null;
+  let baselineEstablished = restoredBaselineEstablished;
+  let consecutiveFailures =
+    typeof initial?.consecutiveFailures === 'number' &&
+    Number.isInteger(initial.consecutiveFailures) &&
+    initial.consecutiveFailures >= 0
+      ? initial.consecutiveFailures
+      : 0;
+  let lastAttemptAt = timestampOrNull(initial?.lastAttemptAt);
+  let lastSuccessAt = timestampOrNull(initial?.lastSuccessAt);
+  let inFlight = false;
+  let epoch = 0;
 
   function requiredDelayMs(): number {
     const throttle = Math.max(intervalMs, minIntervalMs);
@@ -366,12 +415,42 @@ export function createVehicleStatusPoller(
     return baseline ? { ...baseline } : null;
   }
 
-  function reset(): void {
+  function getState(): VehicleStatusPollerState {
+    return {
+      baselineEstablished,
+      snapshot: snapshotCopy(),
+      consecutiveFailures,
+      lastAttemptAt,
+      lastSuccessAt,
+      nextAllowedAt: nextAllowedAt(),
+    };
+  }
+
+  async function notifyStateChange(): Promise<void> {
+    if (!options.onStateChange) return;
+    try {
+      await options.onStateChange(getState());
+    } catch {
+      // 持久化回调异常不破坏轮询主流程。
+    }
+  }
+
+  function resetStateValues(): void {
     baseline = null;
     baselineEstablished = false;
     consecutiveFailures = 0;
     lastAttemptAt = null;
     lastSuccessAt = null;
+  }
+
+  function resetInternal(): void {
+    epoch += 1;
+    resetStateValues();
+  }
+
+  function reset(): void {
+    resetInternal();
+    void notifyStateChange();
   }
 
   function resultBase(): VehicleStatusPollResult {
@@ -388,98 +467,124 @@ export function createVehicleStatusPoller(
     };
   }
 
-  async function poll(): Promise<VehicleStatusPollResult> {
-    const now = clock();
-    let enabled = false;
-    try {
-      enabled = (await options.hasEnabledPollTasks()) === true;
-    } catch {
-      enabled = false;
-    }
-    if (!enabled) {
-      reset();
-      return {
-        ...resultBase(),
-        skipped: true,
-        reason: 'no_enabled_tasks',
-      };
-    }
+  function skippedResult(reason: VehicleStatusPollResult['reason']): VehicleStatusPollResult {
+    return { ...resultBase(), ok: false, skipped: true, reason };
+  }
 
-    if (lastAttemptAt !== null) {
-      const allowedAt = nextAllowedAt();
-      if (now < lastAttemptAt || (allowedAt !== null && now < allowedAt)) {
+  async function recordFailure(message: string): Promise<VehicleStatusPollResult> {
+    consecutiveFailures += 1;
+    await notifyStateChange();
+    return {
+      ...resultBase(),
+      ok: false,
+      reason: 'read_failed',
+      error: message,
+    };
+  }
+
+  async function poll(): Promise<VehicleStatusPollResult> {
+    if (inFlight) {
+      return skippedResult('throttled');
+    }
+    inFlight = true;
+    const startEpoch = epoch;
+    try {
+      let gateValue: unknown;
+      try {
+        gateValue = await options.hasEnabledPollTasks();
+      } catch {
+        // 门控读取异常 fail-closed 跳过，绝不清空已有基线/节流/退避状态。
+        return skippedResult('gate_unavailable');
+      }
+      if (startEpoch !== epoch) return skippedResult('epoch_stale');
+      if (gateValue === false) {
+        resetInternal();
+        await notifyStateChange();
+        return skippedResult('no_enabled_tasks');
+      }
+      if (gateValue !== true) {
+        return skippedResult('gate_unavailable');
+      }
+
+      const now = clock();
+      // 时钟回拨（now < lastAttemptAt）时清除旧节流锚点，避免在回拨窗口内永久自锁。
+      if (lastAttemptAt !== null && now < lastAttemptAt) {
+        lastAttemptAt = null;
+      }
+      if (lastAttemptAt !== null) {
+        const allowedAt = nextAllowedAt();
+        if (allowedAt !== null && now < allowedAt) {
+          return skippedResult(consecutiveFailures > 0 ? 'backoff' : 'throttled');
+        }
+      }
+
+      lastAttemptAt = now;
+      await notifyStateChange();
+      if (startEpoch !== epoch) return skippedResult('epoch_stale');
+
+      let rawStatus: unknown;
+      let errorMessage: string | undefined;
+      try {
+        rawStatus = await options.readStatus();
+      } catch (error) {
+        rawStatus = null;
+        errorMessage = error instanceof Error ? error.message : String(error);
+      }
+      if (startEpoch !== epoch) {
+        // 在途期间外部 reset()/停用已推进 epoch：旧响应不得写基线或发事件。
+        return skippedResult('epoch_stale');
+      }
+      if (!isPlainObject(rawStatus)) {
+        return await recordFailure(errorMessage ?? 'invalid_status');
+      }
+
+      const snapshot = extractVehicleStatusSnapshot(rawStatus);
+      if (Object.keys(snapshot).length === 0) {
+        // 如 `{}` 确认帧/无 instant 帧：按读失败处理，不覆盖基线、不清零退避。
+        return await recordFailure('empty_pollable_snapshot');
+      }
+
+      consecutiveFailures = 0;
+      lastSuccessAt = now;
+
+      if (!baselineEstablished || baseline === null) {
+        baseline = snapshot;
+        baselineEstablished = true;
+        await notifyStateChange();
         return {
           ...resultBase(),
-          skipped: true,
-          reason: consecutiveFailures > 0 ? 'backoff' : 'throttled',
+          ok: true,
+          baselineEstablished: true,
+          baselineOnly: true,
+          snapshot: snapshotCopy(),
         };
       }
-    }
 
-    lastAttemptAt = now;
-    let rawStatus: VehicleStatus | null | undefined;
-    let errorMessage: string | undefined;
-    try {
-      rawStatus = await options.readStatus();
-    } catch (error) {
-      rawStatus = null;
-      errorMessage = error instanceof Error ? error.message : String(error);
-    }
-    if (!rawStatus || typeof rawStatus !== 'object') {
-      consecutiveFailures += 1;
-      const failure = resultBase();
-      failure.reason = 'read_failed';
-      failure.error = errorMessage ?? 'read_status_unavailable';
-      return failure;
-    }
-
-    const snapshot = extractVehicleStatusSnapshot(rawStatus);
-    consecutiveFailures = 0;
-    lastSuccessAt = now;
-
-    if (!baselineEstablished || baseline === null) {
-      baseline = snapshot;
-      baselineEstablished = true;
-      return {
-        ...resultBase(),
-        ok: true,
-        baselineEstablished: true,
-        baselineOnly: true,
-        snapshot: snapshotCopy(),
-      };
-    }
-
-    const changes = diffVehicleStatusSnapshots(baseline, snapshot);
-    baseline = mergeSnapshot(baseline, snapshot);
-    const events: ScheduleEventHistoryEntry[] = [];
-    for (const change of changes) {
-      const entry = buildPollEventEntry(change, now, options);
-      events.push(entry);
-      if (options.appendEvent) {
+      const changes = diffVehicleStatusSnapshots(baseline, snapshot);
+      baseline = mergeSnapshot(baseline, snapshot);
+      const events: ScheduleEventHistoryEntry[] = [];
+      for (const change of changes) {
+        events.push(buildPollEventEntry(change, now, options));
+      }
+      for (const entry of events) {
+        if (!options.appendEvent) break;
         try {
           await options.appendEvent(entry);
         } catch {
           // 事件落盘失败不影响轮询结果与后续节流。
         }
       }
+      if (startEpoch !== epoch) return skippedResult('epoch_stale');
+      await notifyStateChange();
+      return {
+        ...resultBase(),
+        ok: true,
+        changes,
+        events,
+      };
+    } finally {
+      inFlight = false;
     }
-    return {
-      ...resultBase(),
-      ok: true,
-      changes,
-      events,
-    };
-  }
-
-  function getState(): VehicleStatusPollerState {
-    return {
-      baselineEstablished,
-      snapshot: snapshotCopy(),
-      consecutiveFailures,
-      lastAttemptAt,
-      lastSuccessAt,
-      nextAllowedAt: nextAllowedAt(),
-    };
   }
 
   return { poll, reset, getState };

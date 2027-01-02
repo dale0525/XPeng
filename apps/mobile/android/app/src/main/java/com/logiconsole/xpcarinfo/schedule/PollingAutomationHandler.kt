@@ -24,15 +24,142 @@ internal data class PollState(
     val nextPollAt: Long? = null,
 )
 
-/** 从 JS `schedule.tasks` 读取的任务门控元信息。 */
+/** 从 JS `schedule.tasks` 读取的任务元信息（用于分发 payload 归因）。 */
 internal data class PollTaskMeta(
     val taskId: String,
     val vin: String = "",
     val uid: String = "",
-    val title: String = "",
-    val enabled: Boolean = true,
-    val hasPollTrigger: Boolean = false,
 )
+
+/** 纯 JVM 可测：轮询状态 JSON 编解码与字段/键白名单收敛。 */
+internal object PollStateCodec {
+    fun encode(state: PollState): String {
+        val tasks = state.tasks.map { task ->
+            linkedMapOf<String, Any?>(
+                "taskId" to task.taskId,
+                "triggerId" to task.triggerId,
+                "intervalMinutes" to task.intervalMinutes,
+                "fields" to task.fields,
+                "nextPollAt" to task.nextPollAt,
+            )
+        }
+        return MiniJson.stringify(
+            linkedMapOf<String, Any?>(
+                "tasks" to tasks,
+                "lastPolledAt" to state.lastPolledAt,
+                "nextPollAt" to state.nextPollAt,
+            ),
+        )
+    }
+
+    /** 返回 null 表示整体 JSON 损坏；非法任务项/字段按白名单过滤并对复合键去重。 */
+    fun decodeState(raw: String?): PollState? {
+        if (raw == null) return PollState()
+        val root = runCatching { MiniJson.parse(raw) }.getOrNull() as? Map<*, *> ?: return null
+        val out = LinkedHashMap<String, PollTaskState>()
+        val rawTasks = root["tasks"] as? List<*> ?: emptyList<Any?>()
+        for (item in rawTasks) {
+            val map = item as? Map<*, *> ?: continue
+            val taskId = (map["taskId"] as? String)?.trim().orEmpty()
+            val interval = asLong(map["intervalMinutes"])?.toInt() ?: continue
+            if (!ScheduleAlarmKeys.isValidLegacyTaskId(taskId)) continue
+            if (interval !in PollingAutomationHandler.SUPPORTED_INTERVAL_MINUTES) continue
+            val fields = (map["fields"] as? List<*>)
+                ?.mapNotNull { (it as? String)?.trim()?.takeIf { value -> value.isNotEmpty() } }
+                ?.filter { it in PollingAutomationHandler.SUPPORTED_POLL_FIELDS }
+                ?.distinct()
+                ?: emptyList()
+            val triggerId = (map["triggerId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val key = compositeKey(taskId, triggerId)
+            out[key] = PollTaskState(
+                taskId = taskId,
+                triggerId = triggerId,
+                intervalMinutes = interval,
+                fields = fields,
+                nextPollAt = asLong(map["nextPollAt"]) ?: 0L,
+            )
+        }
+        return PollState(
+            tasks = out.values.toList(),
+            lastPolledAt = asLong(root["lastPolledAt"]),
+            nextPollAt = asLong(root["nextPollAt"]),
+        )
+    }
+
+    private fun compositeKey(taskId: String, triggerId: String?): String =
+        taskId + "\u0000" + triggerId.orEmpty()
+
+    private fun asLong(value: Any?): Long? = when (value) {
+        is Long -> value
+        is Int -> value.toLong()
+        is Double -> if (value.isFinite()) value.toLong() else null
+        is MiniJson.JsonNumber -> value.raw.toLongOrNull() ?: value.raw.toDoubleOrNull()?.toLong()
+        is String -> value.trim().toLongOrNull()
+        else -> null
+    }
+}
+
+/** 纯 JVM 可测：`schedule.tasks` 的 `vehicle.poll` 触发树解析与任务门控提取。 */
+internal object PollTaskTriggerParser {
+    fun containsVehiclePoll(node: Any?): Boolean {
+        return when (node) {
+            is Map<*, *> -> {
+                if (node["type"] == "vehicle.poll") {
+                    true
+                } else {
+                    val children = node["children"]
+                    val child = node["child"]
+                    (children is List<*> && children.any { containsVehiclePoll(it) }) ||
+                        (child != null && containsVehiclePoll(child))
+                }
+            }
+            is List<*> -> node.any { containsVehiclePoll(it) }
+            else -> false
+        }
+    }
+
+    fun enabledPollTaskIds(raw: String?): Set<String> {
+        val list = parseTaskList(raw) ?: return emptySet()
+        val out = LinkedHashSet<String>()
+        for (map in list) {
+            val id = (map["id"] as? String)?.trim().orEmpty()
+            if (id.isEmpty() || map["enabled"] != true) continue
+            if (!containsVehiclePoll(map["triggerExpr"])) continue
+            out.add(id)
+        }
+        return out
+    }
+
+    fun taskMeta(raw: String?, taskId: String): PollTaskMeta? {
+        val list = parseTaskList(raw) ?: return null
+        for (map in list) {
+            val id = (map["id"] as? String)?.trim().orEmpty()
+            if (id == taskId) {
+                return PollTaskMeta(
+                    taskId = id,
+                    vin = (map["vin"] as? String)?.trim().orEmpty(),
+                    uid = (map["uid"] as? String)?.trim().orEmpty(),
+                )
+            }
+        }
+        return null
+    }
+
+    private fun parseTaskList(raw: String?): List<Map<String, Any?>>? {
+        if (raw.isNullOrBlank()) return null
+        val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? List<*> ?: return null
+        val out = ArrayList<Map<String, Any?>>()
+        for (item in parsed) {
+            val map = item as? Map<*, *> ?: continue
+            val typed = LinkedHashMap<String, Any?>()
+            for ((key, value) in map) {
+                if (key is String) typed[key] = value
+            }
+            out.add(typed)
+        }
+        return out
+    }
+}
 
 /**
  * 可注入后端：生产走 AlarmManager + SharedPreferences + AutomationTriggerDispatcher，
@@ -43,7 +170,7 @@ internal interface PollingBackend {
     fun loadState(): PollState
     fun saveState(state: PollState): Boolean
 
-    /** 当前已启用且含 `vehicle.poll` 触发器的任务 id 集合；null 表示无法判断（测试/旧数据）。 */
+    /** 当前已启用且含 `vehicle.poll` 触发器的任务 id 集合；null 表示测试显式跳过门控。 */
     fun enabledPollTaskIds(): Set<String>?
 
     fun taskMeta(taskId: String): PollTaskMeta?
@@ -60,25 +187,44 @@ internal interface PollingBackend {
  * 低频车况轮询自动化处理器（Issue #77 / T3a）。
  *
  * - 仅支持 15 / 30（默认）/ 60 分钟档位，严格拒绝 `< 15` 与其它非法档位；
- * - 无启用轮询任务时立即取消唯一闹钟并清空状态（零唤醒/零流量）；
- * - 单闹钟走 `AlarmManager.setAndAllowWhileIdle`（省电优先、不占精确闹钟配额），
- *   重复调度前先取消旧单闹钟避免多重闹钟；
- * - `onPoll` 通过 `AutomationTriggerDispatcher.dispatch("poll", ...)` 分发并安排下一次
- *   单闹钟（无剩余任务时不再重排）；
- * - `onBoot` / `onUpgrade` 仅在有启用轮询任务时重排单闹钟；
- * - 未绑定 Context/backend 时如实返回失败或 `supported=false`，绝不假装已成功排闹钟。
+ * - 无启用轮询任务时立即取消唯一闹钟并清空状态（零唤醒/零流量）；门控异常 fail-closed；
+ * - 单闹钟走 `AlarmManager.setAndAllowWhileIdle`，重排前先取消旧闹钟；
+ * - 所有状态读写与闹钟编排经同一把锁串行；`onPoll` 先在锁内落盘与重排，
+ *   再在锁外调用 `AutomationTriggerDispatcher.dispatch("poll", ...)` 防重入覆写。
  */
 object PollingAutomationHandler {
     const val DEFAULT_INTERVAL_MINUTES = 30
     val SUPPORTED_INTERVAL_MINUTES = setOf(15, 30, 60)
+    val SUPPORTED_POLL_FIELDS = setOf(
+        "vehicle.locked",
+        "vehicle.doorFrontLeftOpen",
+        "vehicle.doorFrontRightOpen",
+        "vehicle.doorRearLeftOpen",
+        "vehicle.doorRearRightOpen",
+        "vehicle.trunkOpen",
+        "vehicle.sentryEnabled",
+        "vehicle.abnormalVibration",
+        "vehicle.remoteStartActive",
+        "vehicle.batteryPercent",
+        "vehicle.charging",
+        "vehicle.scheduledCharging",
+        "vehicle.tirePressureWarning",
+        "vehicle.climateOn",
+        "vehicle.climateAuto",
+        "vehicle.defrostOn",
+        "vehicle.rapidTempControlOn",
+        "vehicle.highTempSterilizationOn",
+    )
     const val ACTION_POLL_TRIGGER = "com.logiconsole.xpcarinfo.schedule.ACTION_POLL_TRIGGER"
     const val KEY_POLL_STATE = "poll.v1"
 
     private const val TAG = "XPSchedule"
     private const val POLL_URI = "xpeng-internal://polling"
-    private const val REQUEST_CODE = 0x504f4c4c // "POLL"
+    private const val REQUEST_CODE = 0x504f4c4c
     private const val INTERVAL_MS_PER_MINUTE = 60_000L
     private const val TASK_KEY_SEPARATOR = "\u0000"
+
+    private val lock = Any()
 
     @Volatile
     private var testBackend: PollingBackend? = null
@@ -86,20 +232,28 @@ object PollingAutomationHandler {
     @Volatile
     private var cachedContext: Context? = null
 
+    private class PreparedPoll(
+        val backend: PollingBackend?,
+        val dispatchPayload: Map<String, Any?>?,
+        val result: Boolean,
+    )
+
     /** 仅测试用：注入内存后端；传 null 还原生产解析。 */
     internal fun setBackendForTest(backend: PollingBackend?) {
-        testBackend = backend
+        synchronized(lock) { testBackend = backend }
     }
 
     internal fun resetForTest() {
-        testBackend = null
-        cachedContext = null
+        synchronized(lock) {
+            testBackend = null
+            cachedContext = null
+        }
     }
 
-    /** 绑定应用 Context（PollingAlarmReceiver / 测试可调用）。 */
+    /** 绑定应用 Context（PollingAlarmReceiver / 后续显式接线可调用）。 */
     internal fun attachContext(context: Context) {
         val appCtx = context.applicationContext ?: context
-        cachedContext = appCtx
+        synchronized(lock) { cachedContext = appCtx }
     }
 
     fun schedulePoll(
@@ -107,102 +261,145 @@ object PollingAutomationHandler {
         triggerId: String?,
         intervalMinutes: Int = DEFAULT_INTERVAL_MINUTES,
         fields: List<String> = emptyList(),
-    ): Boolean {
-        val backend = resolveBackend() ?: return false
-        val id = normalizeTaskId(taskId) ?: return false
-        if (intervalMinutes !in SUPPORTED_INTERVAL_MINUTES) return false
-        val normalizedTriggerId = normalizeTriggerId(triggerId)
-        val normalizedFields = fields
-            .mapNotNull { it.trim().takeIf { value -> value.isNotEmpty() } }
-            .distinct()
-
-        val gate = runCatching { backend.enabledPollTaskIds() }.getOrNull()
-        if (gate != null && id !in gate) {
-            // 任务未启用或已不含轮询触发器：绝不为它排闹钟；若整体已无任务立即收摊。
-            if (gate.isEmpty()) cancelAllInternal(backend)
-            return false
+    ): Boolean = synchronized(lock) {
+        val backend = resolveBackend() ?: return@synchronized false
+        val id = normalizeTaskId(taskId) ?: return@synchronized false
+        if (intervalMinutes !in SUPPORTED_INTERVAL_MINUTES) return@synchronized false
+        val normalizedFields = fields.map { it.trim() }
+        if (normalizedFields.any { it !in SUPPORTED_POLL_FIELDS }) {
+            return@synchronized false
         }
+        val distinctFields = normalizedFields.distinct()
+        val normalizedTriggerId = normalizeTriggerId(triggerId)
+
+        val gateResult = runCatching { backend.enabledPollTaskIds() }
+        if (gateResult.isFailure) return@synchronized false
+        val gate = gateResult.getOrNull()
 
         val now = backend.now()
         val current = runCatching { backend.loadState() }.getOrDefault(PollState())
+        if (gate != null && id !in gate) {
+            // 目标未启用：剔除其旧条目，剩余任务重排单闹钟或全部收摊。
+            val remaining = filterByGate(current.tasks.filterNot { it.taskId == id }, gate)
+            if (remaining.isEmpty()) {
+                cancelAllInternal(backend)
+            } else {
+                applySchedule(backend, current.copy(tasks = remaining))
+            }
+            return@synchronized false
+        }
+
         val retained = filterByGate(current.tasks, gate)
         val key = taskKey(id, normalizedTriggerId)
         val nextTask = PollTaskState(
             taskId = id,
             triggerId = normalizedTriggerId,
             intervalMinutes = intervalMinutes,
-            fields = normalizedFields,
+            fields = distinctFields,
             nextPollAt = now + intervalMinutes * INTERVAL_MS_PER_MINUTE,
         )
         val updatedTasks = retained.filterNot { taskKey(it.taskId, it.triggerId) == key } + nextTask
-        val candidate = current.copy(tasks = updatedTasks)
-        return applySchedule(backend, candidate)
+        applySchedule(backend, current.copy(tasks = updatedTasks))
     }
 
-    fun cancelPoll(taskId: String? = null): Boolean {
-        val backend = resolveBackend() ?: return false
+    fun cancelPoll(taskId: String? = null): Boolean = synchronized(lock) {
+        val backend = resolveBackend() ?: return@synchronized false
         val current = runCatching { backend.loadState() }.getOrDefault(PollState())
         val id = taskId?.trim()?.takeIf { it.isNotEmpty() }
-        if (id == null) {
-            val hadState = current.tasks.isNotEmpty() || current.nextPollAt != null
-            cancelAllInternal(backend)
-            return hadState
-        }
+        if (id == null) return@synchronized cancelAllInternal(backend)
+
         val remainingRaw = current.tasks.filterNot { it.taskId == id }
-        if (remainingRaw.size == current.tasks.size) return false
-        val gate = runCatching { backend.enabledPollTaskIds() }.getOrNull()
-        val remaining = filterByGate(remainingRaw, gate)
-        if (remaining.isEmpty()) {
-            cancelAllInternal(backend)
-            return true
+        if (remainingRaw.size == current.tasks.size) return@synchronized false
+        val gateResult = runCatching { backend.enabledPollTaskIds() }
+        val remaining = if (gateResult.isFailure) {
+            emptyList()
+        } else {
+            filterByGate(remainingRaw, gateResult.getOrNull())
         }
-        val updated = current.copy(tasks = remaining)
-        applySchedule(backend, updated)
-        return true
+        if (remaining.isEmpty()) {
+            return@synchronized cancelAllInternal(backend)
+        }
+        applySchedule(backend, current.copy(tasks = remaining))
     }
 
-    fun getPollStatus(): Map<String, Any?> {
-        val backend = resolveBackend() ?: return unsupportedStatus()
+    fun getPollStatus(): Map<String, Any?> = synchronized(lock) {
+        val backend = resolveBackend() ?: return@synchronized unsupportedStatus()
         val current = runCatching { backend.loadState() }.getOrDefault(PollState())
-        val gate = runCatching { backend.enabledPollTaskIds() }.getOrNull()
-        val active = filterByGate(current.tasks, gate)
-        val scheduled = active.isNotEmpty() && current.nextPollAt != null
-        val interval = active.minOfOrNull { it.intervalMinutes }
-        return linkedMapOf(
+        val gateResult = runCatching { backend.enabledPollTaskIds() }
+        if (gateResult.isFailure) {
+            return@synchronized linkedMapOf<String, Any?>(
+                "supported" to true,
+                "scheduled" to false,
+                "taskIds" to emptyList<String>(),
+                "intervalMinutes" to null,
+                "lastPolledAt" to current.lastPolledAt,
+                "nextPollAt" to null,
+            )
+        }
+        val active = filterByGate(current.tasks, gateResult.getOrNull())
+        val activeNext = active.map { it.nextPollAt }.filter { it > 0L }.minOrNull()
+        val scheduled = active.isNotEmpty() && activeNext != null && current.nextPollAt != null
+        linkedMapOf(
             "supported" to true,
             "scheduled" to scheduled,
             "taskIds" to active.map { it.taskId }.distinct(),
-            "intervalMinutes" to interval,
+            "intervalMinutes" to active.minOfOrNull { it.intervalMinutes },
             "lastPolledAt" to current.lastPolledAt,
-            "nextPollAt" to if (scheduled) current.nextPollAt else null,
+            "nextPollAt" to if (scheduled) activeNext else null,
         )
     }
 
     fun onPoll(taskId: String, triggerId: String? = null): Boolean {
-        val backend = resolveBackend() ?: return false
-        val id = normalizeTaskId(taskId) ?: return false
+        val prepared = synchronized(lock) { preparePollLocked(taskId, triggerId) }
+        val payload = prepared.dispatchPayload
+        if (payload != null && prepared.backend != null) {
+            runCatching { prepared.backend.dispatch("poll", payload) }
+        }
+        return prepared.result
+    }
+
+    fun onBoot(context: Context? = null): Boolean = synchronized(lock) {
+        context?.let { cachedContext = it.applicationContext ?: it }
+        rescheduleFromPersistedLocked()
+    }
+
+    fun onUpgrade(context: Context? = null): Boolean = synchronized(lock) {
+        context?.let { cachedContext = it.applicationContext ?: it }
+        rescheduleFromPersistedLocked()
+    }
+
+    fun onBootCompleted(context: Context): Boolean = onBoot(context)
+
+    fun onPackageReplaced(context: Context): Boolean = onUpgrade(context)
+
+    private fun preparePollLocked(taskId: String, triggerId: String?): PreparedPoll {
+        val backend = resolveBackend() ?: return PreparedPoll(null, null, false)
+        val id = normalizeTaskId(taskId) ?: return PreparedPoll(backend, null, false)
         val normalizedTriggerId = normalizeTriggerId(triggerId)
         val now = backend.now()
         val current = runCatching { backend.loadState() }.getOrDefault(PollState())
-        val gate = runCatching { backend.enabledPollTaskIds() }.getOrNull()
-        val active = filterByGate(current.tasks, gate)
+        val gateResult = runCatching { backend.enabledPollTaskIds() }
+        if (gateResult.isFailure) {
+            runCatching { backend.cancelAlarm() }
+            return PreparedPoll(backend, null, false)
+        }
+        val active = filterByGate(current.tasks, gateResult.getOrNull())
         if (active.isEmpty()) {
             cancelAllInternal(backend)
-            return false
+            return PreparedPoll(backend, null, false)
         }
-        if (gate != null && id !in gate) {
-            val remaining = active.filterNot { it.taskId == id }
-            if (remaining.isEmpty()) cancelAllInternal(backend) else applySchedule(backend, current.copy(tasks = remaining))
-            return false
+
+        val matched = if (normalizedTriggerId == null) {
+            active.firstOrNull { it.taskId == id }
+        } else {
+            active.firstOrNull { it.taskId == id && it.triggerId == normalizedTriggerId }
         }
-        val matched = active.firstOrNull {
-            it.taskId == id && (normalizedTriggerId == null || it.triggerId == normalizedTriggerId)
-        } ?: active.firstOrNull { it.taskId == id }
         if (matched == null) {
-            // 闹钟携带的任务已被取消/禁用：清理旧状态并重排剩余任务（或收摊）。
-            if (active.isEmpty()) cancelAllInternal(backend) else applySchedule(backend, current.copy(tasks = active))
-            return false
+            // 陈旧/失配触发器闹钟：不推进其它触发器，只按当前有效任务收敛单闹钟。
+            applySchedule(backend, current.copy(tasks = active))
+            return PreparedPoll(backend, null, false)
         }
+
         val updatedTask = matched.copy(
             nextPollAt = now + matched.intervalMinutes * INTERVAL_MS_PER_MINUTE,
         )
@@ -222,92 +419,75 @@ object PollingAutomationHandler {
             "fields" to matched.fields,
         )
         if (matched.triggerId != null) payload["triggerId"] = matched.triggerId
-        if (!meta?.vin.isNullOrEmpty()) payload["vin"] = meta?.vin
-        if (!meta?.uid.isNullOrEmpty()) payload["uid"] = meta?.uid
-        val dispatched = runCatching {
-            backend.dispatch("poll", payload)
-        }.getOrDefault(false)
-        val updatedState = current.copy(
-            tasks = updatedTasks,
-            lastPolledAt = now,
+        meta?.vin?.takeIf { it.isNotEmpty() }?.let { payload["vin"] = it }
+        meta?.uid?.takeIf { it.isNotEmpty() }?.let { payload["uid"] = it }
+
+        val rescheduled = applySchedule(
+            backend,
+            current.copy(tasks = updatedTasks, lastPolledAt = now),
         )
-        val rescheduled = applySchedule(backend, updatedState)
-        return dispatched || rescheduled
+        return PreparedPoll(backend, payload, rescheduled)
     }
 
-    /** 开机恢复：仅存在启用轮询任务时重排唯一闹钟；无任务立即取消。 */
-    fun onBoot(context: Context? = null): Boolean {
-        context?.let { attachContext(it) }
-        return rescheduleFromPersisted()
-    }
-
-    /** 覆盖安装恢复：与开机恢复同语义。 */
-    fun onUpgrade(context: Context? = null): Boolean {
-        context?.let { attachContext(it) }
-        return rescheduleFromPersisted()
-    }
-
-    fun onBootCompleted(context: Context): Boolean = onBoot(context)
-
-    fun onPackageReplaced(context: Context): Boolean = onUpgrade(context)
-
-    private fun rescheduleFromPersisted(): Boolean {
+    private fun rescheduleFromPersistedLocked(): Boolean {
         val backend = resolveBackend() ?: return false
         val current = runCatching { backend.loadState() }.getOrDefault(PollState())
-        val gate = runCatching { backend.enabledPollTaskIds() }.getOrNull()
-        val active = filterByGate(current.tasks, gate)
-            .filter { it.intervalMinutes in SUPPORTED_INTERVAL_MINUTES }
+        val gateResult = runCatching { backend.enabledPollTaskIds() }
+        if (gateResult.isFailure) {
+            runCatching { backend.cancelAlarm() }
+            return false
+        }
+        val active = filterByGate(current.tasks, gateResult.getOrNull())
         if (active.isEmpty()) {
             cancelAllInternal(backend)
             return false
         }
         val now = backend.now()
         val normalized = active.map { task ->
-            val next = if (task.nextPollAt > now) {
+            val maxNext = now + task.intervalMinutes * INTERVAL_MS_PER_MINUTE
+            val next = if (task.nextPollAt > now && task.nextPollAt <= maxNext) {
                 task.nextPollAt
             } else {
-                now + task.intervalMinutes * INTERVAL_MS_PER_MINUTE
+                maxNext
             }
             task.copy(nextPollAt = next)
         }
         return applySchedule(backend, current.copy(tasks = normalized))
     }
 
-    /** 计算全局最近到期任务 → 先取消旧单闹钟 → 再以 setAndAllowWhileIdle 注册唯一新闹钟。 */
+    /** 计算全局最近到期任务 → 取消旧单闹钟 → 注册唯一新闹钟 → 落盘（失败回滚孤儿闹钟）。 */
     private fun applySchedule(backend: PollingBackend, state: PollState): Boolean {
-        if (state.tasks.isEmpty()) {
-            cancelAllInternal(backend)
-            return false
-        }
+        if (state.tasks.isEmpty()) return cancelAllInternal(backend)
         val nextTask = state.tasks.minWithOrNull(
             compareBy<PollTaskState> { it.nextPollAt }
                 .thenBy { it.taskId }
                 .thenBy { it.triggerId.orEmpty() },
-        ) ?: run {
-            cancelAllInternal(backend)
-            return false
-        }
+        ) ?: return cancelAllInternal(backend)
         val now = backend.now()
         val triggerAt = if (nextTask.nextPollAt > now) nextTask.nextPollAt else now
-        backend.cancelAlarm()
+
+        runCatching { backend.cancelAlarm() }
         val scheduled = runCatching {
             backend.scheduleAlarm(triggerAt, nextTask.taskId, nextTask.triggerId)
         }.getOrDefault(false)
         if (!scheduled) {
-            runCatching {
-                backend.saveState(state.copy(nextPollAt = null))
-            }
+            runCatching { backend.saveState(state.copy(nextPollAt = null)) }
             return false
         }
         val saved = runCatching {
             backend.saveState(state.copy(nextPollAt = triggerAt))
         }.getOrDefault(false)
-        return saved
+        if (!saved) {
+            runCatching { backend.cancelAlarm() }
+            return false
+        }
+        return true
     }
 
-    private fun cancelAllInternal(backend: PollingBackend) {
-        runCatching { backend.cancelAlarm() }
-        runCatching { backend.saveState(PollState()) }
+    private fun cancelAllInternal(backend: PollingBackend): Boolean {
+        val cancelOk = runCatching { backend.cancelAlarm() }.getOrDefault(false)
+        val saveOk = runCatching { backend.saveState(PollState()) }.getOrDefault(false)
+        return cancelOk && saveOk
     }
 
     private fun filterByGate(tasks: List<PollTaskState>, gate: Set<String>?): List<PollTaskState> {
@@ -326,7 +506,7 @@ object PollingAutomationHandler {
         raw?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun taskKey(taskId: String, triggerId: String?): String =
-        taskId + TASK_KEY_SEPARATOR + (triggerId.orEmpty())
+        taskId + TASK_KEY_SEPARATOR + triggerId.orEmpty()
 
     private fun unsupportedStatus(): Map<String, Any?> = linkedMapOf(
         "supported" to false,
@@ -336,6 +516,10 @@ object PollingAutomationHandler {
         "lastPolledAt" to null,
         "nextPollAt" to null,
     )
+
+    private fun safeLogW(message: String) {
+        runCatching { Log.w(TAG, message) }
+    }
 
     private fun resolveBackend(): PollingBackend? {
         testBackend?.let { return it }
@@ -363,48 +547,28 @@ object PollingAutomationHandler {
         override fun now(): Long = System.currentTimeMillis()
 
         override fun loadState(): PollState {
-            val raw = runCatching { prefs.getString(KEY_POLL_STATE, null) }.getOrNull() ?: return PollState()
-            return decodeState(raw)
+            val raw = runCatching { prefs.getString(KEY_POLL_STATE, null) }.getOrNull()
+                ?: return PollState()
+            val decoded = PollStateCodec.decodeState(raw)
+            if (decoded == null) {
+                safeLogW("corrupt poll.v1 state discarded")
+                return PollState()
+            }
+            return decoded
         }
 
         override fun saveState(state: PollState): Boolean = runCatching {
-            prefs.edit().putString(KEY_POLL_STATE, encodeState(state)).commit()
+            prefs.edit().putString(KEY_POLL_STATE, PollStateCodec.encode(state)).commit()
         }.getOrDefault(false)
 
-        override fun enabledPollTaskIds(): Set<String>? {
-            val raw = runCatching { jsPrefs.getString(ScheduleStore.KEY_JS_TASKS, null) }.getOrNull()
-                ?: return emptySet()
-            val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? List<*> ?: return emptySet()
-            val out = LinkedHashSet<String>()
-            for (item in parsed) {
-                val map = item as? Map<*, *> ?: continue
-                val id = (map["id"] as? String)?.trim().orEmpty()
-                if (id.isEmpty()) continue
-                if (map["enabled"] != true) continue
-                if (!containsVehiclePoll(map["triggerExpr"])) continue
-                out.add(id)
-            }
-            return out
+        override fun enabledPollTaskIds(): Set<String> {
+            val raw = jsPrefs.getString(ScheduleStore.KEY_JS_TASKS, null)
+            return PollTaskTriggerParser.enabledPollTaskIds(raw)
         }
 
         override fun taskMeta(taskId: String): PollTaskMeta? {
-            val raw = runCatching { jsPrefs.getString(ScheduleStore.KEY_JS_TASKS, null) }.getOrNull()
-                ?: return null
-            val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? List<*> ?: return null
-            for (item in parsed) {
-                val map = item as? Map<*, *> ?: continue
-                val id = (map["id"] as? String)?.trim().orEmpty()
-                if (id != taskId) continue
-                return PollTaskMeta(
-                    taskId = id,
-                    vin = (map["vin"] as? String)?.trim().orEmpty(),
-                    uid = (map["uid"] as? String)?.trim().orEmpty(),
-                    title = (map["title"] as? String)?.trim().orEmpty(),
-                    enabled = map["enabled"] == true,
-                    hasPollTrigger = containsVehiclePoll(map["triggerExpr"]),
-                )
-            }
-            return null
+            val raw = jsPrefs.getString(ScheduleStore.KEY_JS_TASKS, null)
+            return PollTaskTriggerParser.taskMeta(raw, taskId)
         }
 
         override fun scheduleAlarm(triggerAt: Long, taskId: String, triggerId: String?): Boolean = try {
@@ -427,7 +591,7 @@ object PollingAutomationHandler {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
             true
         } catch (e: Exception) {
-            Log.w(TAG, "poll alarm schedule failed: ${e.javaClass.simpleName} ${e.message}")
+            runCatching { Log.w(TAG, "poll alarm schedule failed: ${e.javaClass.simpleName}") }
             false
         }
 
@@ -446,89 +610,14 @@ object PollingAutomationHandler {
             if (pi != null) {
                 am.cancel(pi)
                 pi.cancel()
-                true
-            } else {
-                false
             }
+            true
         } catch (e: Exception) {
-            Log.w(TAG, "poll alarm cancel failed: ${e.javaClass.simpleName} ${e.message}")
+            runCatching { Log.w(TAG, "poll alarm cancel failed: ${e.javaClass.simpleName}") }
             false
         }
 
         override fun dispatch(eventType: String, payload: Map<String, Any?>): Boolean =
             AutomationTriggerDispatcher.dispatch(eventType, payload)
-
-        private fun containsVehiclePoll(node: Any?): Boolean {
-            return when (node) {
-                is Map<*, *> -> {
-                    if (node["type"] == "vehicle.poll") {
-                        true
-                    } else {
-                        val children = node["children"]
-                        val child = node["child"]
-                        (children is List<*> && children.any { containsVehiclePoll(it) }) ||
-                            (child != null && containsVehiclePoll(child))
-                    }
-                }
-                is List<*> -> node.any { containsVehiclePoll(it) }
-                else -> false
-            }
-        }
-
-        private fun encodeState(state: PollState): String {
-            val tasks = state.tasks.map { task ->
-                linkedMapOf<String, Any?>(
-                    "taskId" to task.taskId,
-                    "triggerId" to task.triggerId,
-                    "intervalMinutes" to task.intervalMinutes,
-                    "fields" to task.fields,
-                    "nextPollAt" to task.nextPollAt,
-                )
-            }
-            val root = linkedMapOf<String, Any?>(
-                "tasks" to tasks,
-                "lastPolledAt" to state.lastPolledAt,
-                "nextPollAt" to state.nextPollAt,
-            )
-            return MiniJson.stringify(root)
-        }
-
-        private fun decodeState(raw: String): PollState {
-            val root = runCatching { MiniJson.parse(raw) }.getOrNull() as? Map<*, *> ?: return PollState()
-            val tasks = ArrayList<PollTaskState>()
-            val rawTasks = root["tasks"] as? List<*> ?: emptyList<Any?>()
-            for (item in rawTasks) {
-                val map = item as? Map<*, *> ?: continue
-                val taskId = (map["taskId"] as? String)?.trim().orEmpty()
-                val interval = asLong(map["intervalMinutes"])?.toInt() ?: continue
-                if (taskId.isEmpty() || interval !in SUPPORTED_INTERVAL_MINUTES) continue
-                val fields = (map["fields"] as? List<*>)
-                    ?.mapNotNull { (it as? String)?.trim()?.takeIf { value -> value.isNotEmpty() } }
-                    ?: emptyList()
-                tasks.add(
-                    PollTaskState(
-                        taskId = taskId,
-                        triggerId = (map["triggerId"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
-                        intervalMinutes = interval,
-                        fields = fields,
-                        nextPollAt = asLong(map["nextPollAt"]) ?: 0L,
-                    ),
-                )
-            }
-            return PollState(
-                tasks = tasks,
-                lastPolledAt = asLong(root["lastPolledAt"]),
-                nextPollAt = asLong(root["nextPollAt"]),
-            )
-        }
-
-        private fun asLong(value: Any?): Long? = when (value) {
-            is Long -> value
-            is Int -> value.toLong()
-            is Double -> if (value.isFinite()) value.toLong() else null
-            is MiniJson.JsonNumber -> value.raw.toLongOrNull() ?: value.raw.toDoubleOrNull()?.toLong()
-            is String -> value.trim().toLongOrNull()
-            else -> null
-        }
     }
 }

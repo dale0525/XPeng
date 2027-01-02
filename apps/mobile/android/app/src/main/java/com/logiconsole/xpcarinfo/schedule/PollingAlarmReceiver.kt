@@ -13,6 +13,7 @@ import android.util.Log
  */
 class PollingAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != PollingAutomationHandler.ACTION_POLL_TRIGGER) return
         val appCtx = context.applicationContext ?: context
         PollingAutomationHandler.attachContext(appCtx)
         val taskId = intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_TASK_ID)?.trim().orEmpty()
@@ -32,5 +33,9 @@ class PollingAlarmReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "XPSchedule"
+
+        /** 纯 JVM 可测的 action 门控判定（与 onReceive 首行精确一致）。 */
+        internal fun isSupportedAction(action: String?): Boolean =
+            action == PollingAutomationHandler.ACTION_POLL_TRIGGER
     }
 }
