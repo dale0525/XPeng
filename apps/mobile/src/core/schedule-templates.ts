@@ -430,4 +430,3 @@ export function templateActionsForRisk(
 ): readonly ScheduleTemplateAction[] {
   return template.actions ?? [];
 }
-
