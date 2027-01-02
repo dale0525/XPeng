@@ -22,6 +22,7 @@ LogBox.ignoreLogs([/ImageBackground is deprecated/]);
 
 require('./global.css');
 
+require('./src/core/schedule-task');
 const App = require('./App').default;
 const appName = require('./app.json').name;
 

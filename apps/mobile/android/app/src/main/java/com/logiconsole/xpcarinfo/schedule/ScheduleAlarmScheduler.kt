@@ -1,0 +1,221 @@
+package com.logiconsole.xpcarinfo.schedule
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
+
+/**
+ * 闹钟注册/取消/重启恢复与系统权限探测（精确闹钟、电池优化、通知设置）。
+ *
+ * 准点模式优先 `setExactAndAllowWhileIdle`；未授精确闹钟权限（Android 12+/14+
+ * `canScheduleExactAlarms()` 为 false）、选择省电窗口或系统拒绝时平滑降级
+ * `setAndAllowWhileIdle`，绝不抛 `SecurityException` 崩溃。
+ */
+object ScheduleAlarmScheduler {
+    const val ACTION_TRIGGER = "com.logiconsole.xpcarinfo.schedule.ACTION_TRIGGER"
+    const val MODE_EXACT = "exact"
+    const val MODE_INEXACT = "inexact"
+    const val MODE_FAILED = "failed"
+    const val EXTRA_TASK_ID = "xpeng.schedule.taskId"
+    const val EXTRA_SLOT = "xpeng.schedule.slot"
+    const val EXTRA_TRIGGER_AT = "xpeng.schedule.triggerAt"
+    private const val TAG = "XPSchedule"
+
+    data class RescheduleSummary(
+        val total: Int,
+        val exact: Int,
+        val inexact: Int,
+        val failed: Int,
+        val skipped: Int,
+    )
+
+    fun canScheduleExactAlarms(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return try {
+            am.canScheduleExactAlarms()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun schedule(ctx: Context, entry: ScheduleAlarmEntry): ScheduleScheduleResult {
+        val appCtx = ctx.applicationContext ?: ctx
+        val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            ?: return ScheduleScheduleResult(false, MODE_FAILED, "no_alarm_manager")
+        val pi = triggerPendingIntent(appCtx, entry)
+        val exactAllowed = canScheduleExactAlarms(appCtx)
+        if (!entry.powerSaving && exactAllowed) {
+            try {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.triggerAt, pi)
+                return ScheduleScheduleResult(true, MODE_EXACT)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "exact alarm denied, fallback inexact: ${e.javaClass.simpleName}")
+            } catch (e: Exception) {
+                Log.w(TAG, "exact alarm failed, fallback inexact: ${e.javaClass.simpleName}")
+            }
+        }
+        return try {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, entry.triggerAt, pi)
+            ScheduleScheduleResult(true, MODE_INEXACT)
+        } catch (e: Exception) {
+            Log.w(TAG, "inexact alarm failed: ${e.javaClass.simpleName} ${e.message}")
+            ScheduleScheduleResult(false, MODE_FAILED, e.javaClass.simpleName)
+        }
+    }
+
+    fun cancel(ctx: Context, taskId: String) {
+        val appCtx = ctx.applicationContext ?: ctx
+        val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val intent = Intent(appCtx, ScheduleAlarmReceiver::class.java).apply {
+            action = ACTION_TRIGGER
+            data = alarmUri(taskId)
+        }
+        val pi = PendingIntent.getBroadcast(
+            appCtx,
+            requestCode(taskId),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (pi != null) {
+            am.cancel(pi)
+            pi.cancel()
+        }
+    }
+
+    /** 重启后重载所有启用任务；已过期的一次性任务跳过，周期任务推进到下一次。 */
+    fun rescheduleAll(ctx: Context): RescheduleSummary {
+        val appCtx = ctx.applicationContext ?: ctx
+        val store = ScheduleStore.get(appCtx)
+        val now = System.currentTimeMillis()
+        var exact = 0
+        var inexact = 0
+        var failed = 0
+        var skipped = 0
+        for (entry in store.listAlarms()) {
+            if (!entry.enabled) {
+                skipped += 1
+                continue
+            }
+            val target: ScheduleAlarmEntry = if (entry.triggerAt <= now) {
+                if (ScheduleTime.isRecurring(entry.triggerKind)) {
+                    val next = ScheduleAlarmPlanner.nextEntry(entry, now)
+                    if (next == null) {
+                        store.removeAlarm(entry.taskId)
+                        skipped += 1
+                        continue
+                    }
+                    store.upsertAlarm(next)
+                    next
+                } else {
+                    store.removeAlarm(entry.taskId)
+                    skipped += 1
+                    continue
+                }
+            } else {
+                entry
+            }
+            val result = schedule(appCtx, target)
+            when (result.mode) {
+                MODE_EXACT -> exact += 1
+                MODE_INEXACT -> inexact += 1
+                else -> failed += 1
+            }
+        }
+        return RescheduleSummary(
+            total = exact + inexact + failed,
+            exact = exact,
+            inexact = inexact,
+            failed = failed,
+            skipped = skipped,
+        )
+    }
+
+    fun isIgnoringBatteryOptimizations(ctx: Context): Boolean {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return try {
+            pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun openExactAlarmSettings(ctx: Context): Boolean {
+        val appCtx = ctx.applicationContext ?: ctx
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                data = Uri.parse("package:${appCtx.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (startSafely(appCtx, intent)) return true
+        }
+        return openAppDetailsSettings(appCtx)
+    }
+
+    fun openBatterySettings(ctx: Context): Boolean {
+        val appCtx = ctx.applicationContext ?: ctx
+        val request = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${appCtx.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (startSafely(appCtx, request)) return true
+        val list = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (startSafely(appCtx, list)) return true
+        return openAppDetailsSettings(appCtx)
+    }
+
+    fun openNotificationSettings(ctx: Context): Boolean {
+        val appCtx = ctx.applicationContext ?: ctx
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, appCtx.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (startSafely(appCtx, intent)) return true
+        return openAppDetailsSettings(appCtx)
+    }
+
+    private fun openAppDetailsSettings(ctx: Context): Boolean {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${ctx.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return startSafely(ctx, intent)
+    }
+
+    private fun startSafely(ctx: Context, intent: Intent): Boolean = try {
+        ctx.startActivity(intent)
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "open settings failed action=${intent.action} ${e.javaClass.simpleName}")
+        false
+    }
+
+    private fun triggerPendingIntent(ctx: Context, entry: ScheduleAlarmEntry): PendingIntent {
+        val intent = Intent(ctx, ScheduleAlarmReceiver::class.java).apply {
+            action = ACTION_TRIGGER
+            data = alarmUri(entry.taskId)
+            putExtra(EXTRA_TASK_ID, entry.taskId)
+            putExtra(EXTRA_SLOT, entry.slot)
+            putExtra(EXTRA_TRIGGER_AT, entry.triggerAt)
+        }
+        return PendingIntent.getBroadcast(
+            ctx,
+            requestCode(entry.taskId),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** 唯一 data URI：彻底避免 taskId.hashCode() 碰撞导致两个闹钟互相覆盖。 */
+    private fun alarmUri(taskId: String): Uri = Uri.parse("xpeng-internal://alarm/${Uri.encode(taskId)}")
+
+    private fun requestCode(taskId: String): Int = (taskId.hashCode() xor 0x5300) and 0x7fffffff
+}

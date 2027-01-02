@@ -7,11 +7,13 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="xpeng_ai.xml" />
+        <exclude domain="sharedpref" path="xpeng_schedule.xml" />
         <exclude domain="file" path="ble_materials" />
         <exclude domain="file" path="ble_materials/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="xpeng_ai.xml" />
+        <exclude domain="sharedpref" path="xpeng_schedule.xml" />
         <exclude domain="file" path="ble_materials" />
         <exclude domain="file" path="ble_materials/" />
     </device-transfer>
