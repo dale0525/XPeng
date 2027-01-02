@@ -101,9 +101,7 @@ export function checkScheduleCooldownAndQuota(
 
   // 第二层：任务级日配额（所有触发器共享）。
   const maxDailyRuns =
-    typeof task.maxDailyRuns === 'number' &&
-    Number.isFinite(task.maxDailyRuns) &&
-    task.maxDailyRuns >= 0
+    typeof task.maxDailyRuns === 'number' && Number.isFinite(task.maxDailyRuns)
       ? Math.floor(task.maxDailyRuns)
       : 1;
   const today = scheduleLocalDateKey(now);

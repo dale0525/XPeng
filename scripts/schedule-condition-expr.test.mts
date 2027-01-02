@@ -484,3 +484,139 @@ test('AI 助手执行路径忽略遗留 conditionExpr，直接进入 AI 决策�
   assert.equal(result.wouldRun, true);
   assert.equal(result.guards.evaluated.includes('vehicle.batteryPercent'), false);
 });
+
+test('反例 P1-4：定位有有效坐标但未命中常用地点时 favoritePlace 为空集，eq=false、neq/NOT(eq)=true', async () => {
+  const deps = makeDeps({
+    currentLocation: async () => ({ lat: 31.5, lon: 121.5 }),
+    getVehicleLocation: async () => null,
+    getFrequentPlaces: async () => [
+      { id: 'far', name: '远处家', lat: 30.0, lon: 120.0, radiusM: 50 },
+    ],
+  });
+  const context = await collectScheduleConditionContext(deps, {
+    fields: ['location.favoritePlace'],
+    now: NOW,
+  });
+  assert.deepEqual(context.fields['location.favoritePlace'], []);
+
+  const eq = { type: 'condition' as const, field: 'location.favoritePlace' as const, op: 'eq' as const, value: { name: '家', source: 'phone' as const } };
+  const eqRes = evaluateConditionExpr(eq, context);
+  assert.equal(eqRes.status, 'false');
+  assert.equal(eqRes.ok, false);
+
+  const neq = evaluateConditionExpr({ ...eq, op: 'neq' }, context);
+  assert.equal(neq.status, 'true', '已知空集 neq 应为 true，而不是 unknown');
+  const notEq = evaluateConditionExpr({ type: 'not', child: eq }, context);
+  assert.equal(notEq.status, 'true');
+
+  // 两个原始坐标均 null 且无 matchedPlace 时才按 unknown fail-closed。
+  const noCoordContext = await collectScheduleConditionContext(
+    makeDeps({
+      currentLocation: async () => null as never,
+      getVehicleLocation: async () => null,
+    }),
+    { fields: ['location.favoritePlace'], now: NOW },
+  );
+  assert.equal(noCoordContext.fields['location.favoritePlace'], undefined);
+  const neqUnknown = evaluateConditionExpr({ ...eq, op: 'neq' }, noCoordContext);
+  assert.equal(neqUnknown.status, 'unknown');
+  assert.equal(neqUnknown.ok, false);
+});
+
+test('P2-3：favoritePlace 按 phone / vehicle 坐标分源匹配，不混用来源', async () => {
+  const deps = makeDeps({
+    currentLocation: async () => ({ lat: 31.2304, lon: 121.4737 }),
+    // 车辆坐标在 80km 外（GCJ-02 转 WGS 后仍远离常用地点），仅手机命中“家”。
+    getVehicleLocation: async () => ({ lat: 32.2, lon: 121.4737 }),
+    getFrequentPlaces: async () => [
+      { id: 'p1', name: '家', lat: 31.2304, lon: 121.4737, radiusM: 100 },
+    ],
+  });
+  const context = await collectScheduleConditionContext(deps, {
+    fields: ['location.favoritePlace'],
+    now: NOW,
+  });
+  assert.deepEqual(context.fields['location.favoritePlace'], [
+    { name: '家', source: 'phone' },
+  ]);
+  const base = { type: 'condition' as const, field: 'location.favoritePlace' as const };
+  assert.equal(
+    evaluateConditionExpr({ ...base, op: 'eq', value: { name: '家', source: 'phone' } }, context).ok,
+    true,
+  );
+  assert.equal(
+    evaluateConditionExpr({ ...base, op: 'eq', value: { name: '家', source: 'parking' } }, context).ok,
+    false,
+    '只有 phone 坐标命中时 parking 来源不得命中',
+  );
+});
+
+test('P2-3：weather.data.ok=false 不采信部分数值，bleNearCar 距离兜底受 allowLocation 门控', async () => {
+  let distanceCalls = 0;
+  const weatherDeps = makeDeps({
+    weatherClient: {
+      getWeather: async () => ({
+        temperatureC: 18,
+        apparentTemperatureC: 18,
+        weatherCode: 0,
+        weatherText: '晴',
+        humidityPercent: 50,
+        precipitationProbabilityPercent: 0,
+        windSpeedKmh: 0,
+        observedAt: null,
+        approximateLocation: { lat: 31.23, lon: 121.47 },
+        source: 'bad-partial',
+        ok: false,
+        unavailableReason: 'unavailable',
+      }),
+    },
+    getPrivacySettings: async () => ({ allowLocation: true, allowWifi: false }),
+    isBleNearCar: undefined,
+    getBleInfo: undefined,
+    getDistanceToCarM: async () => {
+      distanceCalls += 1;
+      return 3;
+    },
+  });
+  // 先关闭 allowLocation 验证 bleNearCar 的 getDistanceToCarM 兜底不读取距离。
+  const noLocDeps: ScheduleConditionDeps = {
+    ...weatherDeps,
+    getPrivacySettings: async () => ({ allowLocation: false, allowWifi: false }),
+  };
+  const nearCtx = await collectScheduleConditionContext(noLocDeps, {
+    fields: ['location.bleNearCar'],
+    now: NOW,
+  });
+  assert.equal(distanceCalls, 0, 'allowLocation=false 时不得调用 getDistanceToCarM 兜底');
+  assert.equal(nearCtx.fields['location.bleNearCar'], undefined);
+
+  const weatherRes = await evaluateScheduleConditionExprWithDeps(
+    { type: 'condition', field: 'weather.outsideTempC', op: 'eq', value: 18 },
+    weatherDeps,
+    { now: NOW },
+  );
+  assert.equal(weatherRes.ok, false, 'weather.data.ok=false 时即使携带 temperatureC 也不得判真');
+});
+
+test('反例 P2-3：组合节点仅向上传播失败/未知分支 violations，已通过分支不污染 skippedReason', () => {
+  const falseLeaf = { type: 'condition' as const, field: 'vehicle.locked' as const, op: 'eq' as const, value: false };
+  const trueLeaf = { type: 'condition' as const, field: 'vehicle.locked' as const, op: 'eq' as const, value: true };
+  const unknownLeaf = { type: 'condition' as const, field: 'vehicle.batteryPercent' as const, op: 'gte' as const, value: 999 };
+
+  const batteryMissing = {
+    fields: { 'vehicle.locked': true },
+  };
+  const expr = {
+    type: 'and' as const,
+    children: [
+      { type: 'or' as const, children: [falseLeaf, trueLeaf] },
+      { ...unknownLeaf, field: 'vehicle.sentryEnabled' as const, op: 'eq' as const, value: true },
+    ],
+  };
+  const result = evaluateConditionExpr(expr, batteryMissing);
+  assert.equal(result.status, 'unknown');
+  assert.deepEqual(result.unknownFields, ['vehicle.sentryEnabled']);
+  assert.equal(result.violations.some((item) => item.code === 'condition_failed'), false);
+  assert.doesNotMatch(result.skippedReason ?? '', /vehicle\.locked.*条件不满足/);
+  assert.match(result.skippedReason ?? '', /vehicle\.sentryEnabled/);
+});

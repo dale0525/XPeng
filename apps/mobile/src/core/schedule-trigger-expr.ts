@@ -57,6 +57,8 @@ export interface ScheduleTriggerEvent {
   deviceName?: string;
   distanceM?: number;
   windowSeconds?: number;
+  /** 触发车辆 VIN（BLE 事件携带，用于多车隔离）。 */
+  vin?: string;
 }
 
 export interface TriggerExprEvaluationOptions {
@@ -79,6 +81,11 @@ interface Occurrence {
   eventId: string;
   occurredAt: number;
   triggerId?: string;
+}
+
+interface SuppressionInterval {
+  start: number;
+  end: number;
 }
 
 interface ProcessResult {
@@ -159,7 +166,6 @@ function leafMatchesEvent(node: TriggerExpr, event: ScheduleTriggerEvent): boole
   const leafTriggerId = normalizeText((node as { triggerId?: string }).triggerId);
   const eventTriggerId = normalizeText(event.triggerId);
   if (leafTriggerId && eventTriggerId && leafTriggerId !== eventTriggerId) return false;
-  if (leafTriggerId && eventTriggerId && leafTriggerId === eventTriggerId) return true;
 
   switch (node.type) {
     case 'time': {
@@ -188,7 +194,7 @@ function leafMatchesEvent(node: TriggerExpr, event: ScheduleTriggerEvent): boole
     case 'vehicle.ble':
       return event.event === node.event;
     case 'vehicle.poll': {
-      if (event.field && event.field !== node.field) return false;
+      if (!normalizeText(event.field) || event.field !== node.field) return false;
       const actual =
         event.value !== undefined && event.value !== null
           ? event.value
@@ -271,7 +277,8 @@ export class ScheduleTriggerExprEvaluator {
   private readonly notSuppressionMs: number;
   private readonly maxWindowMs: number;
   private readonly occurrences = new Map<string, Occurrence[]>();
-  private readonly suppressedUntil = new Map<string, number>();
+  private readonly suppressedIntervals = new Map<string, SuppressionInterval[]>();
+  private readonly seenEventIds = new Map<string, number>();
   private eventSeq = 0;
   private maxSeenAt = -Infinity;
 
@@ -305,7 +312,8 @@ export class ScheduleTriggerExprEvaluator {
   /** 清空滑动窗、消费记录与抑制状态（任务重载/测试用）。 */
   reset(): void {
     this.occurrences.clear();
-    this.suppressedUntil.clear();
+    this.suppressedIntervals.clear();
+    this.seenEventIds.clear();
     this.eventSeq = 0;
     this.maxSeenAt = -Infinity;
   }
@@ -343,12 +351,23 @@ export class ScheduleTriggerExprEvaluator {
       };
     }
     const occurredAt = event.occurredAt;
+    const explicitEventId = normalizeText(event.eventId);
+    if (explicitEventId && this.seenEventIds.has(explicitEventId)) {
+      return {
+        ok: true,
+        triggered: false,
+        suppressed: false,
+        matched: false,
+        reason: '重复 eventId 已忽略',
+      };
+    }
     this.maxSeenAt = Math.max(this.maxSeenAt, occurredAt);
+    if (explicitEventId) this.seenEventIds.set(explicitEventId, occurredAt);
     this.pruneOccurrences();
 
     this.eventSeq += 1;
     const eventId =
-      normalizeText(event.eventId) || `evt_${occurredAt.toString(36)}_${this.eventSeq.toString(36)}`;
+      explicitEventId || `evt_${occurredAt.toString(36)}_${this.eventSeq.toString(36)}`;
 
     const result = this.processNode(this.expr, '$', event, eventId);
     const triggered = result.triggered;
@@ -370,7 +389,22 @@ export class ScheduleTriggerExprEvaluator {
       if (kept.length === 0) this.occurrences.delete(path);
       else this.occurrences.set(path, kept);
     }
-    // 记录总数上限保护。
+    for (const [id, at] of this.seenEventIds) {
+      if (at < cutoff) this.seenEventIds.delete(id);
+    }
+    if (this.seenEventIds.size > SCHEDULE_TRIGGER_MAX_RECORDS) {
+      const oldestFirst = [...this.seenEventIds.entries()].sort((a, b) => a[1] - b[1]);
+      const removeCount = this.seenEventIds.size - SCHEDULE_TRIGGER_MAX_RECORDS;
+      for (let index = 0; index < removeCount; index += 1) {
+        this.seenEventIds.delete(oldestFirst[index]![0]);
+      }
+    }
+    for (const [path, intervals] of this.suppressedIntervals) {
+      const kept = intervals.filter((item) => item.end >= cutoff);
+      if (kept.length === 0) this.suppressedIntervals.delete(path);
+      else this.suppressedIntervals.set(path, kept);
+    }
+    // 记录总数上限保护：按对象引用精确删除全局最旧记录，避免乱序插入时误删新记录。
     let total = 0;
     for (const list of this.occurrences.values()) total += list.length;
     if (total <= SCHEDULE_TRIGGER_MAX_RECORDS) return;
@@ -380,18 +414,38 @@ export class ScheduleTriggerExprEvaluator {
     }
     all.sort((a, b) => a.occurrence.occurredAt - b.occurrence.occurredAt);
     const drop = total - SCHEDULE_TRIGGER_MAX_RECORDS;
-    const dropCount = new Map<string, number>();
+    const dropSet = new Set<Occurrence>();
     for (let index = 0; index < drop; index += 1) {
-      const item = all[index]!;
-      dropCount.set(item.path, (dropCount.get(item.path) ?? 0) + 1);
+      dropSet.add(all[index]!.occurrence);
     }
-    for (const [path, count] of dropCount) {
-      const list = this.occurrences.get(path);
-      if (!list) continue;
-      const next = list.slice(count);
+    for (const [path, list] of this.occurrences) {
+      const next = list.filter((item) => !dropSet.has(item));
       if (next.length === 0) this.occurrences.delete(path);
       else this.occurrences.set(path, next);
     }
+  }
+
+  private recordSuppression(path: string, start: number): void {
+    const incoming: SuppressionInterval = { start, end: start + this.notSuppressionMs };
+    const sorted = [...(this.suppressedIntervals.get(path) ?? []), incoming].sort(
+      (a, b) => a.start - b.start,
+    );
+    const merged: SuppressionInterval[] = [];
+    for (const item of sorted) {
+      const last = merged[merged.length - 1];
+      if (last && item.start <= last.end) {
+        last.end = Math.max(last.end, item.end);
+      } else {
+        merged.push({ ...item });
+      }
+    }
+    this.suppressedIntervals.set(path, merged);
+  }
+
+  private isInSuppression(path: string, occurredAt: number): boolean {
+    return (this.suppressedIntervals.get(path) ?? []).some(
+      (item) => occurredAt >= item.start && occurredAt <= item.end,
+    );
   }
 
   private addOccurrence(path: string, occurrence: Occurrence): void {
@@ -522,16 +576,9 @@ export class ScheduleTriggerExprEvaluator {
       const notNode = item.child;
       if (notNode.type !== 'not') continue;
       if (eventMatchesNode(notNode.child, event)) {
-        const until = event.occurredAt + this.notSuppressionMs;
-        const previous = this.suppressedUntil.get(item.path) ?? -Infinity;
-        if (until > previous) this.suppressedUntil.set(item.path, until);
+        this.recordSuppression(item.path, event.occurredAt);
       }
-      const until = this.suppressedUntil.get(item.path);
-      if (
-        until !== undefined &&
-        event.occurredAt <= until &&
-        event.occurredAt >= until - this.notSuppressionMs
-      ) {
+      if (this.isInSuppression(item.path, event.occurredAt)) {
         locallySuppressed = true;
       }
     }

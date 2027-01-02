@@ -577,7 +577,12 @@ async function executeAgentTaskInternal(
   }
   let claimed = false;
   try {
-    claimed = await store.claimSlot({ taskId: task.id, slot, vin: task.vin });
+    claimed = await store.claimSlot({
+      taskId: task.id,
+      slot,
+      vin: task.vin,
+      ...(triggerId ? { triggerId } : {}),
+    });
   } catch (error) {
     return finish('failed', `认领执行槽位失败：${sanitizeScheduleDetail(error)}`, {
       guards: guardReport,

@@ -256,3 +256,129 @@ test('触发表达式：深度超过 T0 两层上限的 NOT 组合 fail-closed',
   assert.equal(result.triggered, false);
   assert.equal(result.errorCode, 'E_EXPR_DEPTH_EXCEEDED');
 });
+
+test('反例 P1-1：携带匹配 triggerId 但谓词不满足时一律不命中（5 类叶子）', () => {
+  const cases: Array<{ expr: Record<string, unknown>; event: Record<string, unknown> }> = [
+    {
+      expr: { type: 'vehicle.poll', triggerId: 'same', field: 'vehicle.locked', op: 'eq', value: true },
+      event: { type: 'vehicle.poll', triggerId: 'same', field: 'vehicle.locked', value: false },
+    },
+    {
+      expr: { type: 'vehicle.lock', triggerId: 'same', event: 'lock' },
+      event: { type: 'vehicle.lock', triggerId: 'same', event: 'unlock' },
+    },
+    {
+      expr: { type: 'phone.battery', triggerId: 'same', direction: 'below', thresholdPercent: 20 },
+      event: { type: 'phone.battery', triggerId: 'same', percent: 60 },
+    },
+    {
+      expr: { type: 'phone.wifi', triggerId: 'same', event: 'connected', ssid: 'HomeWiFi' },
+      event: { type: 'phone.wifi', triggerId: 'same', event: 'connected', ssid: 'OfficeWiFi' },
+    },
+    {
+      expr: { type: 'vehicle.proximity', triggerId: 'same', event: 'near', maxDistanceM: 50 },
+      event: { type: 'vehicle.proximity', triggerId: 'same', event: 'near', distanceM: 150 },
+    },
+  ];
+  for (const item of cases) {
+    const evaluator = new ScheduleTriggerExprEvaluator(item.expr);
+    assert.equal(evaluator.valid, true);
+    const result = evaluator.evaluate({ ...item.event, occurredAt: 1_000 } as never);
+    assert.equal(result.triggered, false, `${String(item.expr.type)} 谓词不满足不得因 triggerId 相同而触发`);
+    assert.equal(result.matched, false);
+  }
+});
+
+test('反例 P2-1：乱序超过 512 条驱逐按对象精确删除最旧 occurrence，不误删新记录', () => {
+  const evaluator = new ScheduleTriggerExprEvaluator({
+    type: 'vehicle.lock',
+    triggerId: 'lock',
+    event: 'lock',
+  });
+  const base = 1_000_000_000;
+  // 逆序（从新到旧）插入同一叶子路径，list 头部是最大时间戳，尾部才是全局最旧。
+  for (let index = 513; index >= 1; index -= 1) {
+    evaluator.evaluate({
+      type: 'vehicle.lock',
+      event: 'lock',
+      occurredAt: base + index * 1_000,
+    });
+  }
+  // prune 在下一次 evaluate 入口执行；用不匹配的事件触发一次裁剪。
+  evaluator.evaluate({ type: 'external', occurredAt: base + 514_000 });
+  const internal = evaluator as unknown as {
+    occurrences: Map<string, Array<{ occurredAt: number }>>;
+  };
+  const remaining = internal.occurrences.get('$') ?? [];
+  const times = remaining.map((item) => item.occurredAt);
+  assert.equal(times.length, 512);
+  assert.equal(Math.min(...times), base + 2_000, '最旧的 base+1000 被驱逐');
+  assert.equal(times.includes(base + 513_000), true, '最新且最早插入的记录不得被误删');
+});
+
+test('反例 P2-2：显式 eventId 有界去重，重放不重复触发也不重新入窗', () => {
+  const expr = {
+    type: 'and',
+    windowMinutes: 10,
+    children: [
+      { type: 'vehicle.lock', triggerId: 'l', event: 'lock' },
+      { type: 'vehicle.ble', triggerId: 'b', event: 'connected' },
+    ],
+  };
+  const evaluator = new ScheduleTriggerExprEvaluator(expr);
+  assert.equal(
+    evaluator.evaluate({ type: 'vehicle.lock', event: 'lock', eventId: 'evt-A', occurredAt: 10_000 }).triggered,
+    false,
+  );
+  assert.equal(
+    evaluator.evaluate({ type: 'vehicle.ble', event: 'connected', eventId: 'evt-B', occurredAt: 11_000 }).triggered,
+    true,
+  );
+  // 消费后重放旧 eventId 不得再次入窗；新 ble 单独到来时无可用 A 记录。
+  for (const [eventId, type, ev, at] of [
+    ['evt-A', 'vehicle.lock', 'lock', 12_000],
+    ['evt-B', 'vehicle.ble', 'connected', 12_100],
+  ] as const) {
+    const result = evaluator.evaluate({ type, event: ev, eventId, occurredAt: at } as never);
+    assert.equal(result.triggered, false, `重放 ${eventId} 不应触发`);
+  }
+  const freshBle = evaluator.evaluate({
+    type: 'vehicle.ble',
+    event: 'connected',
+    eventId: 'evt-B2',
+    occurredAt: 13_000,
+  });
+  assert.equal(freshBle.triggered, false, '旧重放 A 若重新入窗，这里会错误触发 AND');
+});
+
+test('反例 P2-2：vehicle.poll 缺少 field fail-closed，NOT 区间延长保留最早 start', () => {
+  const poll = new ScheduleTriggerExprEvaluator({
+    type: 'vehicle.poll',
+    triggerId: 'p',
+    field: 'vehicle.locked',
+    op: 'eq',
+    value: true,
+  });
+  assert.equal(poll.evaluate({ type: 'vehicle.poll', value: true, occurredAt: 1_000 }).triggered, false);
+
+  const withNot = new ScheduleTriggerExprEvaluator(
+    {
+      type: 'and',
+      windowMinutes: 10,
+      children: [
+        { type: 'external', triggerId: 'go' },
+        { type: 'not', child: { type: 'vehicle.lock', triggerId: 'quiet', event: 'lock' } },
+      ],
+    },
+    { notSuppressionMs: 10_000 },
+  );
+  // t=100s 开始抑制 [100s,110s]；t=108s 再次命中延长到 118s，最早 start 仍是 100s。
+  withNot.evaluate({ type: 'vehicle.lock', event: 'lock', occurredAt: 100_000 });
+  withNot.evaluate({ type: 'vehicle.lock', event: 'lock', occurredAt: 108_000 });
+  // 乱序事件 occurredAt=103s 若被错算成 [108s,118s] 就会逃逸。
+  const late = withNot.evaluate({ type: 'external', occurredAt: 103_000 });
+  assert.equal(late.triggered, false, '乱序事件不得因区间延长丢失最早 start 而逃逸抑制');
+  assert.equal(late.suppressed, true);
+  // 抑制期结束后可正常触发。
+  assert.equal(withNot.evaluate({ type: 'external', occurredAt: 119_000 }).triggered, true);
+});

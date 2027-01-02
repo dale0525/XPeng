@@ -33,6 +33,8 @@ object BleAutomationHandler {
     @Volatile
     private var storeOverride: AutomationEventHistoryStore? = null
 
+    private val commitLock = Any()
+
     /** 绑定应用 Context（供宿主/测试显式注入；正常进程也可由反射自动解析）。 */
     fun bindContext(context: Context) {
         val appCtx = context.applicationContext ?: context
@@ -70,10 +72,6 @@ object BleAutomationHandler {
         val providedEventId = (payload["eventId"] as? String)?.trim().orEmpty()
         val eventId = providedEventId.ifEmpty { "evt_ble_${ScheduleCrypto.generateToken()}" }
 
-        // 幂等：同 eventId 已落盘则视为已处理，不重复触发自动化。
-        val existed = runCatching { store.read(eventId) != null }.getOrDefault(false)
-        if (existed) return true
-
         val entryPayload = LinkedHashMap<String, Any?>()
         for ((key, value) in payload) {
             if (key == "eventId" || key == "occurredAt") continue
@@ -89,8 +87,19 @@ object BleAutomationHandler {
             occurredAt = occurredAt,
             payload = entryPayload,
         )
-        val committed = runCatching { store.commit(entry) }.getOrDefault(false)
-        if (!committed) return false
+        // 同一 commitLock 内完成 read + commit 检查-提交临界区，消除并发 TOCTOU；
+        // 仅首次新写入者在释放锁之后触发 dispatcher，重复 eventId 不重复分发。
+        val commitOutcome = synchronized(commitLock) {
+            val existed = runCatching { store.read(eventId) != null }.getOrDefault(true)
+            if (existed) {
+                "duplicate"
+            } else {
+                val committed = runCatching { store.commit(entry) }.getOrDefault(false)
+                if (committed) "committed" else "failed"
+            }
+        }
+        if (commitOutcome == "duplicate") return true
+        if (commitOutcome != "committed") return false
 
         val dispatchPayload = LinkedHashMap<String, Any?>()
         dispatchPayload.putAll(payload)
@@ -105,15 +114,9 @@ object BleAutomationHandler {
         storeOverride?.let { return it }
         val ctx = resolveContext()
         if (ctx != null) {
-            runCatching { AutomationEventHistoryStore.get(ctx) }.getOrNull()?.let { return it }
+            return runCatching { AutomationEventHistoryStore.get(ctx) }.getOrNull()
         }
-        // 兜底：进程内此前已通过模块桥初始化过单例时，直接复用该写者实例。
-        return runCatching {
-            val field = AutomationEventHistoryStore::class.java
-                .getDeclaredField("instance")
-            field.isAccessible = true
-            field.get(null) as? AutomationEventHistoryStore
-        }.getOrNull()
+        return null
     }
 
     private fun resolveContext(): Context? {

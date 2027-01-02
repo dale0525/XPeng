@@ -294,7 +294,7 @@ test('BLE 钩子：运行时按 triggerExpr 匹配并触发任务，日志记录
     autoRegister: false,
     enableBleHooks: true,
     now: () => NOW,
-    sessionStore: { init: async () => {}, getState: () => ({ kind: 'active' }) },
+    sessionStore: { init: async () => {}, getState: () => ({ kind: 'active', uid: 'uid_ble' }) },
     sendCommand: async (def) => {
       sent.push(def.id);
       return { ok: true, msgId: 'm1' };
@@ -341,6 +341,9 @@ test('BLE 原生接线：BleAutomationHandler 使用 eventHistory 单例 + dispa
   assert.match(handler, /source = "ble"/);
   assert.match(handler, /store\.read\(eventId\)/);
   assert.match(handler, /AutomationTriggerDispatcher\.dispatch\(/);
+  assert.match(handler, /private val commitLock = Any\(\)/);
+  assert.match(handler, /synchronized\(commitLock\)/);
+  assert.doesNotMatch(handler, /getDeclaredField\("instance"\)/);
   for (const eventType of [
     'connected',
     'disconnected',
@@ -366,4 +369,118 @@ test('BLE 原生接线：BleAutomationHandler 使用 eventHistory 单例 + dispa
   assert.match(hooks, /vehicle\.proximity/);
   assert.match(hooks, /vehicle\.lock/);
   assert.match(hooks, /vehicle\.ble/);
+});
+
+test('BLE 事件转换保留 vin 字段供多车隔离使用', async () => {
+  ensureHooks();
+  const bleHooks = await import('../apps/mobile/src/core/schedule-ble-hooks.ts');
+  const converted = bleHooks.bleAutomationEventToTriggerEvent({
+    event: 'lock',
+    occurredAt: NOW,
+    vin: '  VIN_A  ',
+    deviceAddress: 'AA:BB',
+  });
+  assert.equal(converted?.vin, 'VIN_A');
+  assert.equal(converted?.type, 'vehicle.lock');
+});
+
+test('反例 P1-3：BLE 运行时按 VIN 与活跃会话 uid 隔离，跨账号事件不写入 evaluator', async () => {
+  ensureHooks();
+  const plugins = await import('../apps/mobile/src/core/schedule-plugins.ts');
+  const native = await import('../apps/mobile/src/core/native-schedule.ts');
+  const runtimeMod = await import('../apps/mobile/src/core/schedule-runtime.ts');
+  plugins.__resetSchedulePluginsForTest();
+  const fakeBle = fakeBleState();
+  fakeBle.reset();
+  native.__setScheduleNativeForTest(
+    () =>
+      ({
+        reportBleEvent: async () => true,
+      }) as never,
+  );
+
+  const taskA = makeTask({
+    id: 'task-a',
+    vin: 'VIN_A',
+    uid: 'uid_A',
+    triggerExpr: { type: 'vehicle.lock', triggerId: 'a-lock', event: 'lock' },
+  });
+  const taskB = makeTask({
+    id: 'task-b',
+    vin: 'VIN_B',
+    uid: 'uid_A',
+    triggerExpr: { type: 'vehicle.lock', triggerId: 'b-lock', event: 'lock' },
+  });
+  const taskC = makeTask({
+    id: 'task-c',
+    vin: 'VIN_A',
+    uid: 'uid_B',
+    triggerExpr: {
+      type: 'and',
+      windowMinutes: 10,
+      children: [
+        { type: 'vehicle.lock', triggerId: 'c-lock', event: 'lock' },
+        { type: 'vehicle.ble', triggerId: 'c-ble', event: 'connected' },
+      ],
+    },
+  });
+  const allTasks = [taskA, taskB, taskC];
+  const logs: ScheduleRunLog[] = [];
+  const claimed = new Set<string>();
+  const store = {
+    getTask: async (id: string) => allTasks.find((item) => item.id === id) ?? null,
+    listTasks: async () => [...allTasks],
+    getPolicy: async () => 'deny' as const,
+    getEpoch: async () => 0,
+    getBoundPileMac: async () => null,
+    claimSlot: async (input: { taskId: string; slot: string; triggerId?: string }) => {
+      const key = `${input.taskId}:${input.slot}:${input.triggerId ?? ''}`;
+      if (claimed.has(key)) return false;
+      claimed.add(key);
+      return true;
+    },
+    isSlotClaimed: async () => false,
+    appendLog: async (log: ScheduleRunLog) => {
+      logs.push(log);
+      return log;
+    },
+    listLogs: async () => [...logs],
+    verifyExternalTriggerToken: async () => false,
+  };
+  let sessionState: unknown = { kind: 'active', uid: 'uid_A' };
+  const runtime = runtimeMod.createScheduleRuntime({
+    store,
+    autoRegister: false,
+    enableBleHooks: true,
+    now: () => NOW,
+    getSessionState: () => sessionState,
+    sendCommand: async () => ({ ok: true, msgId: 'm1' }),
+  });
+  try {
+    await waitFor(() => fakeBle.listeners.size >= 2);
+
+    // VIN_A 的 lock：A 命中，B 因 VIN 不同不触发，C 因当前会话 uid_A != task.uid_B 不触发。
+    fakeBle.emit({ event: 'lock', occurredAt: NOW, vin: 'VIN_A' });
+    await waitFor(() => logs.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(logs.map((item) => item.taskId), ['task-a']);
+
+    // 切到 uid_B 会话：C 的会话校验现在可通过，但若上一轮 C 被跨账号拒绝时写入了 lock 到
+    // AND 窗口，这次 connected 会错误凑齐 AND。保持 0 条 C 日志即证明窗口未被污染。
+    sessionState = { kind: 'active', uid: 'uid_B' };
+    fakeBle.emit({ event: 'connected', occurredAt: NOW + 1_000, vin: 'VIN_A' });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(logs.filter((item) => item.taskId === 'task-c').length, 0);
+    assert.equal(logs.filter((item) => item.taskId === 'task-b').length, 0);
+
+    // 会话不可用时整体 fail-closed：A 不再触发。
+    sessionState = { kind: 'inactive' };
+    fakeBle.emit({ event: 'lock', occurredAt: NOW + 5_000, vin: 'VIN_A' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(logs.filter((item) => item.taskId === 'task-a').length, 1);
+  } finally {
+    runtime.dispose();
+    native.__setScheduleNativeForTest(null);
+    plugins.__resetSchedulePluginsForTest();
+  }
 });

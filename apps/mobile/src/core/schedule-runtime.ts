@@ -240,6 +240,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
   const evaluateExternalTriggerEvent = async (
     task: ScheduleTask,
     now: number,
+    triggerId?: string,
   ): Promise<
     | { ok: true; triggerId?: string }
     | { ok: false; result: ScheduleTaskRunResult }
@@ -247,7 +248,11 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     if (!triggerExprContainsType(task.triggerExpr, 'external')) return { ok: true };
     const evaluator = getTaskTriggerEvaluator(task);
     if (!evaluator) return { ok: true };
-    const evaluated = evaluator.evaluate({ type: 'external', occurredAt: now });
+    const evaluated = evaluator.evaluate({
+      type: 'external',
+      occurredAt: now,
+      ...(triggerId && triggerId.trim() ? { triggerId: triggerId.trim() } : {}),
+    });
     if (!evaluated.ok) {
       return {
         ok: false,
@@ -371,7 +376,11 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
 
   const getTask = async (taskId: string): Promise<ScheduleTask | null> => {
     try {
-      return await store.getTask(taskId);
+      const task = await store.getTask(taskId);
+      if (!task || task.triggerExpr === undefined || task.triggerExpr === null) {
+        triggerEvaluators.delete(taskId);
+      }
+      return task;
     } catch {
       return null;
     }
@@ -799,6 +808,29 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     return agentEngine.executeTask(task, options);
   };
 
+  const forbiddenResult = (message: string): ScheduleTaskRunResult => ({
+    ok: false,
+    status: 'failed',
+    errorCode: 'forbidden',
+    message,
+  });
+  const disabledSkipResult = (): ScheduleTaskRunResult => ({
+    ok: true,
+    status: 'skipped',
+    errorCode: 'E_DISABLED',
+    message: '定时任务已停用，已跳过',
+  });
+  const hasPayloadOwnershipMismatch = (
+    task: ScheduleTask,
+    payload: Pick<ScheduleHeadlessPayload, 'vin' | 'uid'>,
+  ): boolean => payload.vin !== task.vin || payload.uid !== task.uid;
+  const payloadNow = (payload: ScheduleHeadlessPayload, explicitNow?: number): number =>
+    typeof explicitNow === 'number' && Number.isFinite(explicitNow)
+      ? explicitNow
+      : typeof payload.enqueuedAt === 'number' && Number.isFinite(payload.enqueuedAt)
+        ? payload.enqueuedAt
+        : clock();
+
   const runTask = async (payload: ScheduleHeadlessPayload): Promise<ScheduleTaskRunResult> => {
     const task = await getTask(payload.taskId);
     if (!task) {
@@ -810,6 +842,11 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       };
     }
     if (payload.triggerSource === 'external') {
+      // enabled / ownership 先于 triggerExpr 求值：拒绝的事件绝不污染滑动窗。
+      if (task.enabled === false) return disabledSkipResult();
+      if (hasPayloadOwnershipMismatch(task, payload)) {
+        return forbiddenResult('触发车辆或账号与任务归属不一致，已拒绝执行');
+      }
       if (task.externalTriggerEnabled !== true) {
         return {
           ok: false,
@@ -827,17 +864,57 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
           message: '外部触发令牌校验失败，已拒绝执行',
         };
       }
-      const externalNow =
-        typeof payload.enqueuedAt === 'number' && Number.isFinite(payload.enqueuedAt)
-          ? payload.enqueuedAt
-          : clock();
-      const matched = await evaluateExternalTriggerEvent(task, externalNow);
+      const externalNow = payloadNow(payload);
+      const matched = await evaluateExternalTriggerEvent(task, externalNow, payload.triggerId);
       if (!matched.ok) return matched.result;
       const enriched: ScheduleHeadlessPayload = {
         ...payload,
         ...(matched.triggerId && !payload.triggerId ? { triggerId: matched.triggerId } : {}),
       };
       return dispatchResolvedTask(task, enriched, externalNow);
+    }
+    if (payload.triggerSource === 'alarm') {
+      // 时间告警同样先做 enabled 与 ownership 校验，再进入 triggerExpr 求值。
+      if (task.enabled === false) return disabledSkipResult();
+      if (hasPayloadOwnershipMismatch(task, payload)) {
+        return forbiddenResult('告警触发车辆或账号与任务归属不一致，已拒绝执行');
+      }
+      const now = payloadNow(payload);
+      if (task.triggerExpr !== undefined && task.triggerExpr !== null) {
+        const evaluator = getTaskTriggerEvaluator(task);
+        if (!evaluator) return disabledSkipResult();
+        const evaluated = evaluator.evaluate({
+          type: 'time',
+          occurredAt: now,
+          triggerId: payload.triggerId,
+        });
+        if (!evaluated.ok) {
+          return {
+            ok: false,
+            status: 'failed',
+            errorCode: evaluated.errorCode ?? 'E_TRIGGER_EXPR',
+            message: '触发表达式非法，已拒绝执行',
+          };
+        }
+        if (!evaluated.triggered) {
+          return {
+            ok: true,
+            status: 'skipped',
+            errorCode: 'E_TRIGGER_NOT_MATCHED',
+            message: evaluated.suppressed
+              ? '触发表达式处于静默抑制期，已跳过本次定时触发'
+              : '触发表达式未满足，已跳过本次定时触发',
+          };
+        }
+        return dispatchResolvedTask(
+          task,
+          {
+            ...payload,
+            ...(evaluated.triggerId ? { triggerId: evaluated.triggerId } : {}),
+          },
+          now,
+        );
+      }
     }
     return dispatchResolvedTask(task, payload);
   };
@@ -853,6 +930,27 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         errorCode: 'E_TASK_NOT_FOUND',
         message: '定时任务不存在或已删除，已跳过',
       };
+    }
+    if (task.enabled === false) return disabledSkipResult();
+    // 若配置了会话来源且能读出显式 uid，拒绝跨账号外部触发；不污染 evaluator。
+    if (typeof deps.getSessionState === 'function' || deps.sessionStore) {
+      try {
+        const raw = await readSessionState();
+        if (raw && typeof raw === 'object') {
+          const rec = raw as Record<string, unknown>;
+          const nested =
+            rec.session && typeof rec.session === 'object'
+              ? (rec.session as Record<string, unknown>)
+              : rec;
+          const uidRaw = nested.uid ?? rec.uid;
+          const sessionUid = uidRaw === undefined || uidRaw === null ? '' : String(uidRaw).trim();
+          if (sessionUid && sessionUid !== task.uid) {
+            return forbiddenResult('当前会话账号与任务归属不一致，已拒绝外部触发');
+          }
+        }
+      } catch {
+        return forbiddenResult('无法确认当前会话账号，已拒绝外部触发');
+      }
     }
     if (task.externalTriggerEnabled !== true) {
       return {
@@ -926,15 +1024,39 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
   let disposed = false;
   let disposeBleHooks: (() => void) | null = null;
   const handleBleTriggerEvent = async (triggerEvent: ScheduleTriggerEvent): Promise<void> => {
+    // 配置了会话来源时先验证活跃会话；会话不可用时不写入任何任务 evaluator。
+    let sessionUid: string | null = null;
+    if (typeof deps.getSessionState === 'function' || deps.sessionStore) {
+      try {
+        const session = parseActiveSession(await readSessionState());
+        if (!session) return;
+        sessionUid = session.uid;
+      } catch {
+        return;
+      }
+    }
+    const eventVin = typeof triggerEvent.vin === 'string' ? triggerEvent.vin.trim() : '';
     let tasks: ScheduleTask[] = [];
     try {
       if (typeof store.listTasks === 'function') tasks = await store.listTasks();
     } catch {
       tasks = [];
     }
-    if (!Array.isArray(tasks) || tasks.length === 0) return;
+    if (!Array.isArray(tasks)) tasks = [];
+    const liveExprTaskIds = new Set<string>();
+    for (const item of tasks) {
+      if (item && item.triggerExpr !== undefined && item.triggerExpr !== null) {
+        liveExprTaskIds.add(item.id);
+      }
+    }
+    for (const cachedId of [...triggerEvaluators.keys()]) {
+      if (!liveExprTaskIds.has(cachedId)) triggerEvaluators.delete(cachedId);
+    }
+    if (tasks.length === 0) return;
     for (const task of tasks) {
       if (!task || task.enabled === false) continue;
+      if (eventVin && task.vin !== eventVin) continue;
+      if (sessionUid !== null && task.uid !== sessionUid) continue;
       if (!task.triggerExpr) continue;
       const evaluator = getTaskTriggerEvaluator(task);
       if (!evaluator) continue;
@@ -967,7 +1089,13 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       if (disposed) return;
       disposeBleHooks = hooks.installScheduleBleHooks({
         pluginName: 'schedule-ble-runtime',
-        onEvent: (_event, info) => handleBleTriggerEvent(info.triggerEvent),
+        onEvent: (event, info) =>
+          handleBleTriggerEvent({
+            ...info.triggerEvent,
+            ...(typeof event.vin === 'string' && event.vin.trim()
+              ? { vin: event.vin.trim() }
+              : {}),
+          }),
       });
     } catch {
       // Node/非 RN 环境或 BLE 模块不可用时静默降级，不影响主运行时。

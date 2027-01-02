@@ -89,6 +89,9 @@ export function bleAutomationEventToTriggerEvent(
     ...(typeof event.deviceAddress === 'string' && event.deviceAddress.trim()
       ? { deviceAddress: event.deviceAddress.trim() }
       : {}),
+    ...(typeof event.vin === 'string' && event.vin.trim()
+      ? { vin: event.vin.trim() }
+      : {}),
   };
 }
 

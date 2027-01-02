@@ -123,8 +123,18 @@ export interface ScheduleEngineStore {
   getPolicy(): Promise<SchedulePolicy>;
   getEpoch(): Promise<number>;
   getBoundPileMac(): Promise<string | null>;
-  claimSlot(input: { taskId: string; slot: string; vin: string }): Promise<boolean>;
-  isSlotClaimed(input: { taskId: string; slot: string; vin: string }): Promise<boolean>;
+  claimSlot(input: {
+    taskId: string;
+    slot: string;
+    vin: string;
+    triggerId?: string;
+  }): Promise<boolean>;
+  isSlotClaimed(input: {
+    taskId: string;
+    slot: string;
+    vin: string;
+    triggerId?: string;
+  }): Promise<boolean>;
   appendLog(input: ScheduleRunLog): Promise<ScheduleRunLog>;
   listLogs(): Promise<ScheduleRunLog[]>;
   listTasks?(): Promise<ScheduleTask[]>;
@@ -1166,7 +1176,12 @@ async function executeRuleTaskInternal(
 
   let claimed = false;
   try {
-    claimed = await store.claimSlot({ taskId: task.id, slot, vin: task.vin });
+    claimed = await store.claimSlot({
+      taskId: task.id,
+      slot,
+      vin: task.vin,
+      ...(triggerId ? { triggerId } : {}),
+    });
   } catch (error) {
     const message = `认领执行槽位失败：${sanitizeScheduleDetail(error)}`;
     return finish('failed', message, { guards: guardReport, errorCode: 'E_SLOT_CLAIM' });

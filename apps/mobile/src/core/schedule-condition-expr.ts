@@ -21,6 +21,11 @@ import {
   type ScheduleConditionValue,
 } from '@xpeng/protocol/src/schedule-expr.ts';
 import {
+  gcj02ToWgs84,
+  matchFrequentPlace,
+  type FrequentPlaceLike,
+} from '@xpeng/protocol/src/geo.ts';
+import {
   getAppAndDeviceContext,
   getLocationContext,
   getWeatherContext,
@@ -46,10 +51,7 @@ export interface ScheduleConditionCollectOptions {
   now?: number;
 }
 
-export interface ScheduleConditionDeps extends ScheduleGuardDeps {
-  isBleNearCar?: () => boolean | null | Promise<boolean | null>;
-  getDistanceToCarM?: () => number | null | Promise<number | null>;
-}
+export interface ScheduleConditionDeps extends ScheduleGuardDeps {}
 
 export type ScheduleConditionTruth = 'true' | 'false' | 'unknown';
 
@@ -340,62 +342,84 @@ function collectConditionFields(expr: ConditionExpr, out = new Set<ScheduleCondi
   return out;
 }
 
+interface CompositeEval {
+  truth: ScheduleConditionTruth;
+  value?: unknown;
+  unknownFields: ScheduleConditionField[];
+  violations: ScheduleConditionViolation[];
+}
+
 function collectLeafEvaluations(
   expr: ConditionExpr,
   context: ScheduleConditionContext,
   path: string,
   evaluated: Set<ScheduleConditionField>,
-  unknownFields: Set<ScheduleConditionField>,
-  violations: ScheduleConditionViolation[],
-): { truth: ScheduleConditionTruth; value?: unknown } {
+): CompositeEval {
   if (expr.type === 'condition') {
     const field = expr.field;
     evaluated.add(field);
     const actual = context.fields[field];
     const reason = context.reasons?.[field];
     if (actual === undefined || actual === null) {
-      unknownFields.add(field);
       const message =
         reason ??
         `字段 ${field} 当前未知，无法确认条件，已跳过本定时任务`;
-      const violation: ScheduleConditionViolation = {
-        code: 'condition_unknown',
-        field,
-        path,
-        message,
-        expected: expr.value,
-        actual: null,
-        unknown: true,
+      return {
+        truth: 'unknown',
+        value: actual,
+        unknownFields: [field],
+        violations: [
+          {
+            code: 'condition_unknown',
+            field,
+            path,
+            message,
+            expected: expr.value,
+            actual: null,
+            unknown: true,
+          },
+        ],
       };
-      violations.push(violation);
-      return { truth: 'unknown', value: actual };
     }
     const leafResult = evaluateLeafValue(expr, actual);
     if (leafResult.truth === 'unknown') {
-      unknownFields.add(field);
-      const message =
-        reason ??
-        `字段 ${field} 取值无法确认（当前值 ${formatValue(actual)}），已跳过本定时任务`;
-      violations.push({
-        code: 'condition_unknown',
-        field,
-        path,
-        message,
-        expected: expr.value,
-        actual,
-        unknown: true,
-      });
-    } else if (leafResult.truth === 'false') {
-      violations.push({
-        code: 'condition_failed',
-        field,
-        path,
-        message: `条件不满足：${field} ${expr.op} ${formatValue(expr.value)}（当前值 ${formatValue(actual)}）`,
-        expected: expr.value,
-        actual,
-      });
+      return {
+        truth: 'unknown',
+        value: actual,
+        unknownFields: [field],
+        violations: [
+          {
+            code: 'condition_unknown',
+            field,
+            path,
+            message:
+              reason ??
+              `字段 ${field} 取值无法确认（当前值 ${formatValue(actual)}），已跳过本定时任务`,
+            expected: expr.value,
+            actual,
+            unknown: true,
+          },
+        ],
+      };
     }
-    return { truth: leafResult.truth, value: actual };
+    if (leafResult.truth === 'false') {
+      return {
+        truth: 'false',
+        value: actual,
+        unknownFields: [],
+        violations: [
+          {
+            code: 'condition_failed',
+            field,
+            path,
+            message: `条件不满足：${field} ${expr.op} ${formatValue(expr.value)}（当前值 ${formatValue(actual)}）`,
+            expected: expr.value,
+            actual,
+          },
+        ],
+      };
+    }
+    return { truth: 'true', value: actual, unknownFields: [], violations: [] };
   }
 
   if (expr.type === 'not') {
@@ -404,59 +428,85 @@ function collectLeafEvaluations(
       context,
       `${path}.child`,
       evaluated,
-      unknownFields,
-      violations,
     );
-    if (child.truth === 'unknown') return { truth: 'unknown' };
-    if (child.truth === 'true') {
-      violations.push({
-        code: 'condition_failed',
-        path,
-        message: '条件不满足：NOT 子条件成立',
-      });
-      return { truth: 'false' };
+    if (child.truth === 'unknown') {
+      return { truth: 'unknown', unknownFields: child.unknownFields, violations: child.violations };
     }
-    return { truth: 'true' };
+    if (child.truth === 'true') {
+      return {
+        truth: 'false',
+        unknownFields: [],
+        violations: [
+          {
+            code: 'condition_failed',
+            path,
+            message: '条件不满足：NOT 子条件成立',
+          },
+        ],
+      };
+    }
+    return { truth: 'true', unknownFields: [], violations: [] };
   }
 
   if (expr.type === 'and') {
-    let hasFalse = false;
-    let hasUnknown = false;
+    const children: CompositeEval[] = [];
     for (let index = 0; index < expr.children.length; index += 1) {
-      const child = collectLeafEvaluations(
+      children.push(
+        collectLeafEvaluations(
+          expr.children[index]!,
+          context,
+          `${path}.children[${index}]`,
+          evaluated,
+        ),
+      );
+    }
+    const failed = children.filter((child) => child.truth === 'false');
+    if (failed.length > 0) {
+      return {
+        truth: 'false',
+        unknownFields: [],
+        violations: failed.flatMap((child) => child.violations),
+      };
+    }
+    const unknown = children.filter((child) => child.truth === 'unknown');
+    if (unknown.length > 0) {
+      return {
+        truth: 'unknown',
+        unknownFields: [...new Set(unknown.flatMap((child) => child.unknownFields))],
+        violations: unknown.flatMap((child) => child.violations),
+      };
+    }
+    return { truth: 'true', unknownFields: [], violations: [] };
+  }
+
+  // or：已通过分支的子 violations 绝不向上传播。
+  const children: CompositeEval[] = [];
+  for (let index = 0; index < expr.children.length; index += 1) {
+    children.push(
+      collectLeafEvaluations(
         expr.children[index]!,
         context,
         `${path}.children[${index}]`,
         evaluated,
-        unknownFields,
-        violations,
-      );
-      if (child.truth === 'false') hasFalse = true;
-      else if (child.truth === 'unknown') hasUnknown = true;
-    }
-    if (hasFalse) return { truth: 'false' };
-    if (hasUnknown) return { truth: 'unknown' };
-    return { truth: 'true' };
-  }
-
-  // or
-  let hasTrue = false;
-  let hasUnknown = false;
-  for (let index = 0; index < expr.children.length; index += 1) {
-    const child = collectLeafEvaluations(
-      expr.children[index]!,
-      context,
-      `${path}.children[${index}]`,
-      evaluated,
-      unknownFields,
-      violations,
+      ),
     );
-    if (child.truth === 'true') hasTrue = true;
-    else if (child.truth === 'unknown') hasUnknown = true;
   }
-  if (hasTrue) return { truth: 'true' };
-  if (hasUnknown) return { truth: 'unknown' };
-  return { truth: 'false' };
+  if (children.some((child) => child.truth === 'true')) {
+    return { truth: 'true', unknownFields: [], violations: [] };
+  }
+  const unknown = children.filter((child) => child.truth === 'unknown');
+  if (unknown.length > 0) {
+    return {
+      truth: 'unknown',
+      unknownFields: [...new Set(unknown.flatMap((child) => child.unknownFields))],
+      violations: unknown.flatMap((child) => child.violations),
+    };
+  }
+  return {
+    truth: 'false',
+    unknownFields: [],
+    violations: children.flatMap((child) => child.violations),
+  };
 }
 
 function buildSkippedReason(
@@ -523,18 +573,15 @@ export function evaluateConditionExpr(
     };
   }
   const evaluatedSet = new Set<ScheduleConditionField>();
-  const unknownSet = new Set<ScheduleConditionField>();
-  const violations: ScheduleConditionViolation[] = [];
   const result = collectLeafEvaluations(
     validated.value,
     context,
     '$',
     evaluatedSet,
-    unknownSet,
-    violations,
   );
   const status: ScheduleConditionTruth = result.truth;
-  const unknownFields = [...unknownSet];
+  const unknownFields = result.unknownFields;
+  const violations = result.violations;
   const snapshot: ScheduleGuardSnapshotSummary = {
     ...EMPTY_SNAPSHOT,
     ...(context.snapshot ?? {}),
@@ -564,7 +611,7 @@ function deriveWeatherBooleans(
   const hasRain = /雨|雷|阵雨|毛毛雨/.test(text);
   if (text) {
     return {
-      raining: hasRain || hasSnow === false && /雷/.test(text),
+      raining: hasRain,
       snowing: hasSnow,
     };
   }
@@ -607,6 +654,42 @@ function extractRawVehicleStatus(input: unknown): unknown {
   if (isRecord(input.instant)) return input;
   if (isRecord(input.status)) return input.status;
   return input;
+}
+
+function validCoordinate(value: unknown): value is { lat: number; lon: number } {
+  return (
+    isRecord(value) &&
+    finiteNumber(value.lat) !== null &&
+    finiteNumber(value.lon) !== null
+  );
+}
+
+async function resolveConditionPlaces(
+  deps: ScheduleConditionDeps,
+): Promise<readonly FrequentPlaceLike[]> {
+  let raw: unknown = null;
+  if (deps.getFrequentPlaces) {
+    try {
+      raw = await deps.getFrequentPlaces();
+    } catch {
+      raw = null;
+    }
+  } else if (deps.frequentPlaces !== undefined) {
+    try {
+      raw =
+        typeof deps.frequentPlaces === 'function'
+          ? await deps.frequentPlaces()
+          : deps.frequentPlaces;
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw as FrequentPlaceLike[];
+  if (isRecord(raw) && Array.isArray(raw.places)) {
+    return raw.places as FrequentPlaceLike[];
+  }
+  return [];
 }
 
 /** 按表达式实际引用的字段按需采集条件上下文（隐私 fail-closed）。 */
@@ -671,7 +754,7 @@ export async function collectScheduleConditionContext(
       if (deps.getVehicleSnapshot) {
         const value = await deps.getVehicleSnapshot();
         snapshot = isRecord(value) ? value : null;
-        raw = snapshot?.raw ?? null;
+        raw = extractRawVehicleStatus(value);
       } else if (deps.getVehicleStatus) {
         const value = await deps.getVehicleStatus();
         raw = extractRawVehicleStatus(value);
@@ -778,7 +861,7 @@ export async function collectScheduleConditionContext(
     } else {
       try {
         const weather = await getWeatherContext(deps);
-        if (!weather.ok) {
+        if (!weather.ok || !weather.data.ok) {
           const reason = '室外天气暂不可用，无法确认天气条件，已跳过本定时任务';
           for (const field of fields) {
             if (WEATHER_FIELDS.has(field)) setReason(field, reason);
@@ -844,18 +927,67 @@ export async function collectScheduleConditionContext(
             }
           }
           if (fields.has('location.favoritePlace')) {
-            const matched = location.data.matchedPlace;
-            if (matched && typeof matched.name === 'string' && matched.name.trim()) {
-              // 同一命中常用地点同时兼容 T0 `parking` / `phone` 两种来源表达
-              // （旧 guards.placeName 经 T1 映射为 parking，AI 草稿常用 phone）。
-              setField('location.favoritePlace', [
-                { name: matched.name.trim(), source: 'parking' },
-                { name: matched.name.trim(), source: 'phone' },
-              ]);
+            const phoneCoord = validCoordinate(location.data.phone)
+              ? { lat: location.data.phone.lat, lon: location.data.phone.lon }
+              : null;
+            const vehicleCoord = validCoordinate(location.data.vehicle)
+              ? gcj02ToWgs84(location.data.vehicle.lat, location.data.vehicle.lon)
+              : null;
+            const places = await resolveConditionPlaces(deps);
+            const candidates: Array<{ name: string; source: 'parking' | 'phone' }> = [];
+            const pushCandidate = (name: string, source: 'parking' | 'phone') => {
+              const trimmed = name.trim();
+              if (!trimmed) return;
+              if (candidates.some((item) => item.name === trimmed && item.source === source)) return;
+              candidates.push({ name: trimmed, source });
+            };
+            if (phoneCoord) {
+              const matched = matchFrequentPlace(
+                places,
+                phoneCoord,
+                typeof deps.defaultPlaceRadiusM === 'number' &&
+                  Number.isFinite(deps.defaultPlaceRadiusM) &&
+                  deps.defaultPlaceRadiusM > 0
+                  ? deps.defaultPlaceRadiusM
+                  : 100,
+              );
+              if (matched) pushCandidate(matched.name, 'phone');
+            }
+            if (vehicleCoord) {
+              const matched = matchFrequentPlace(
+                places,
+                vehicleCoord,
+                typeof deps.defaultPlaceRadiusM === 'number' &&
+                  Number.isFinite(deps.defaultPlaceRadiusM) &&
+                  deps.defaultPlaceRadiusM > 0
+                  ? deps.defaultPlaceRadiusM
+                  : 100,
+              );
+              if (matched) pushCandidate(matched.name, 'parking');
+            }
+            if (candidates.length > 0) {
+              setField('location.favoritePlace', candidates);
               context.snapshot!.matchedPlace = true;
+            } else if (!phoneCoord && !vehicleCoord) {
+              // 两个原始坐标都不可用时才兜底 context-tools 的 matchedPlace。
+              const matched = location.data.matchedPlace;
+              if (matched && typeof matched.name === 'string' && matched.name.trim()) {
+                setField('location.favoritePlace', [
+                  { name: matched.name.trim(), source: 'parking' },
+                  { name: matched.name.trim(), source: 'phone' },
+                ]);
+                context.snapshot!.matchedPlace = true;
+              } else {
+                context.snapshot!.matchedPlace = null;
+                setReason(
+                  'location.favoritePlace',
+                  '当前手机与车辆定位均不可用，无法确认常用地点条件，已跳过本定时任务',
+                );
+              }
             } else {
+              // 定位成功且有有效坐标但未命中常用地点：已知为空集，eq=false、neq=true。
               context.snapshot!.matchedPlace = false;
-              setReason('location.favoritePlace', '当前位置未命中常用地点，无法确认地点条件，已跳过本定时任务');
+              setField('location.favoritePlace', []);
             }
           }
         } else {
@@ -874,10 +1006,6 @@ export async function collectScheduleConditionContext(
         }
       }
     }
-    if (fields.has('location.bleNearCar') && !deps.isBleNearCar) {
-      // bleNearCar 不需要定位，但放在同一分支中处理会误受 allowLocation 门控；
-      // 下方统一处理 BLE 近车字段。
-    }
   }
   if (needsBleNear) {
     let near: boolean | null = null;
@@ -886,7 +1014,7 @@ export async function collectScheduleConditionContext(
     } else if (deps.getBleInfo) {
       const info = await safeRead(deps.getBleInfo, null);
       if (isRecord(info)) near = finiteBoolean(info.connected);
-    } else if (deps.getDistanceToCarM) {
+    } else if (privacy.allowLocation && deps.getDistanceToCarM) {
       const distance = finiteNumber(await safeRead(deps.getDistanceToCarM, null));
       if (distance !== null) near = distance <= 10;
     }
