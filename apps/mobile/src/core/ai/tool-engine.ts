@@ -49,6 +49,7 @@ import {
   type PendingTransition,
 } from '../../../../../packages/protocol/src/pending-command.ts';
 import type { VehicleStatus } from '../../../../../packages/protocol/src/vehicles.ts';
+import { extractVehicleLocationFromStatus } from '../../../../../packages/protocol/src/vehicle-location.ts';
 import type { OpenAiChatMessage, OpenAiClient, OpenAiRuntimeConfig, ToolCall } from './openai-client.ts';
 import { AiSessionStore, type AiSessionBinding } from './ai-session-store.ts';
 import {
@@ -778,52 +779,12 @@ export function statusLocationAvailableLight(status: VehicleStatus | null | unde
   return true;
 }
 
-/** 只在已通过隐私授权后按需调用：从最新状态帧校验并提取车辆位置。 */
+/** 只在已通过隐私授权后按需调用：从最新状态帧校验并提取车辆位置（复用 `vehicle-location.ts`）。 */
 function extractStatusLocation(status: VehicleStatus | null | undefined): {
   hasDrive: boolean;
   location: { lat: number; lon: number; headingDeg: number | null } | null;
 } {
-  const drive = (status as { interval?: { drive?: Record<string, unknown> } } | null | undefined)
-    ?.interval?.drive;
-  if (!drive || typeof drive !== 'object') return { hasDrive: false, location: null };
-  const hasDrive =
-    'latitude' in drive ||
-    'longitude' in drive ||
-    'lat' in drive ||
-    'lon' in drive ||
-    'coordValid' in drive;
-  if (!hasDrive) return { hasDrive: false, location: null };
-  if (typeof drive.coordValid === 'number' && drive.coordValid === 0) {
-    return { hasDrive: true, location: null };
-  }
-  const lat = typeof drive.latitude === 'number' ? drive.latitude : drive.lat;
-  const lon = typeof drive.longitude === 'number' ? drive.longitude : drive.lon;
-  if (
-    typeof lat !== 'number' ||
-    typeof lon !== 'number' ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lon) ||
-    lat < -90 ||
-    lat > 90 ||
-    lon < -180 ||
-    lon > 180
-  ) {
-    return { hasDrive: true, location: null };
-  }
-  const headingRaw =
-    typeof drive.angle === 'number'
-      ? drive.angle
-      : typeof drive.headingDeg === 'number'
-        ? drive.headingDeg
-        : null;
-  return {
-    hasDrive: true,
-    location: {
-      lat,
-      lon,
-      headingDeg: headingRaw !== null && Number.isFinite(headingRaw) ? headingRaw : null,
-    },
-  };
+  return extractVehicleLocationFromStatus(status, { allowAliases: true });
 }
 
 interface TurnConfigSnapshot {

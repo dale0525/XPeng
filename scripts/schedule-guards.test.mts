@@ -250,3 +250,117 @@ test('守卫：瞬态快照缺失时 fail-closed 跳过并说明原因', async (
   assert.equal(report.ok, false);
   assert.match(report.skippedReason ?? '', /未获取到车辆电量/);
 });
+
+test('守卫：体感温度优先 apparentTemperatureC，室外气温仍读 temperatureC，快照独立展示', async () => {
+  const weatherDeps = (weather: Record<string, unknown>) =>
+    baseDeps({
+      weatherClient: {
+        async getWeather() {
+          return {
+            ok: true,
+            temperatureC: 30,
+            apparentTemperatureC: 10,
+            weatherText: '晴',
+            precipitationProbabilityPercent: 10,
+            unavailableReason: null,
+            ...weather,
+          } as never;
+        },
+      },
+    });
+
+  // 体感 10℃ 满足 maxTempC=15（室外 30℃ 不参与体感判定）。
+  const apparentOk = await evaluateScheduleGuards({ weather: { maxTempC: 15 } }, weatherDeps({}));
+  assert.equal(apparentOk.ok, true);
+  assert.equal(apparentOk.snapshot.outsideTempC, 30);
+  assert.equal(apparentOk.snapshot.apparentTempC, 10);
+
+  // 体感 10℃ 低于 minTempC=20：给出体感口径人话原因。
+  const apparentMin = await evaluateScheduleGuards({ weather: { minTempC: 20 } }, weatherDeps({}));
+  assert.equal(apparentMin.ok, false);
+  assert.match(apparentMin.skippedReason ?? '', /体感 10℃ 未高于 20℃/);
+  assert.equal(apparentMin.snapshot.outsideTempC, 30);
+  assert.equal(apparentMin.snapshot.apparentTempC, 10);
+
+  // 室外气温守卫继续读 temperatureC：30℃ 不满足 maxOutsideTempC=25。
+  const outside = await evaluateScheduleGuards(
+    { maxOutsideTempC: 25 },
+    weatherDeps({}),
+  );
+  assert.equal(outside.ok, false);
+  assert.match(outside.skippedReason ?? '', /室外 30℃ 未低于 25℃/);
+  assert.equal(outside.snapshot.outsideTempC, 30);
+  assert.equal(outside.snapshot.apparentTempC, 10);
+});
+
+test('守卫：apparentTemperatureC 缺失/null/NaN 时体感温度安全回退 temperatureC', async () => {
+  for (const apparent of [undefined, null, Number.NaN]) {
+    const report = await evaluateScheduleGuards(
+      { weather: { maxTempC: 15 } },
+      baseDeps({
+        weatherClient: {
+          async getWeather() {
+            return {
+              ok: true,
+              temperatureC: 12,
+              ...(apparent !== undefined ? { apparentTemperatureC: apparent } : {}),
+              weatherText: '多云',
+              precipitationProbabilityPercent: 10,
+              unavailableReason: null,
+            } as never;
+          },
+        },
+      }),
+    );
+    assert.equal(report.ok, true, `apparent=${String(apparent)} 应回退 12℃`);
+    assert.equal(report.snapshot.outsideTempC, 12);
+    assert.equal(report.snapshot.apparentTempC, 12);
+
+    const over = await evaluateScheduleGuards(
+      { weather: { minTempC: 20 } },
+      baseDeps({
+        weatherClient: {
+          async getWeather() {
+            return {
+              ok: true,
+              temperatureC: 12,
+              ...(apparent !== undefined ? { apparentTemperatureC: apparent } : {}),
+              weatherText: '多云',
+              precipitationProbabilityPercent: 10,
+              unavailableReason: null,
+            } as never;
+          },
+        },
+      }),
+    );
+    assert.equal(over.ok, false, `apparent=${String(apparent)} 回退后 12℃ 不满足 minTempC=20`);
+    assert.match(over.skippedReason ?? '', /体感 12℃ 未高于 20℃/);
+    assert.equal(over.snapshot.apparentTempC, 12);
+  }
+});
+
+test('守卫：apparentTemperatureC=0℃ 保持 0 值，不被 falsy 回退到室外温度', async () => {
+  const deps = baseDeps({
+    weatherClient: {
+      async getWeather() {
+        return {
+          ok: true,
+          temperatureC: 10,
+          apparentTemperatureC: 0,
+          weatherText: '晴',
+          precipitationProbabilityPercent: 0,
+          unavailableReason: null,
+        } as never;
+      },
+    },
+  });
+  const over = await evaluateScheduleGuards({ weather: { minTempC: 5 } }, deps);
+  assert.equal(over.ok, false);
+  assert.match(over.skippedReason ?? '', /体感 0℃ 未高于 5℃/);
+  assert.equal(over.snapshot.outsideTempC, 10);
+  assert.equal(over.snapshot.apparentTempC, 0);
+
+  const ok = await evaluateScheduleGuards({ weather: { maxTempC: 5 } }, deps);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.snapshot.apparentTempC, 0);
+});
