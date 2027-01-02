@@ -43,6 +43,8 @@ export interface ScheduleConditionContext {
   reasons?: Partial<Record<ScheduleConditionField, string>>;
   warnings?: string[];
   snapshot?: Partial<ScheduleGuardSnapshotSummary>;
+  /** 常用地点原始坐标来源可用性；仅在按原始坐标采集（非 matchedPlace 兜底）时写入。 */
+  locationFavoriteSourceAvailability?: { parking: boolean; phone: boolean };
 }
 
 export interface ScheduleConditionCollectOptions {
@@ -238,6 +240,7 @@ function scalarIn(actual: unknown, expected: unknown): boolean {
 function evaluateLeafValue(
   leaf: ScheduleConditionLeafExpr,
   actual: unknown,
+  favoriteSourceAvailability?: { parking: boolean; phone: boolean },
 ): LeafEval {
   const expected = leaf.value as ScheduleConditionValue;
   const op: ScheduleConditionOperator = leaf.op;
@@ -245,6 +248,15 @@ function evaluateLeafValue(
   const valueKind = spec?.valueKind ?? 'string';
 
   if (valueKind === 'favoritePlace') {
+    if (favoriteSourceAvailability && isRecord(expected)) {
+      const source = typeof expected.source === 'string' ? expected.source.trim() : '';
+      if (
+        (source === 'parking' || source === 'phone') &&
+        favoriteSourceAvailability[source] === false
+      ) {
+        return { truth: 'unknown' };
+      }
+    }
     const items = Array.isArray(actual) ? actual : [actual];
     const matched = items.some((item) => favoritePlaceEquals(item, expected));
     const truth = op === 'eq' ? matched : !matched;
@@ -381,7 +393,11 @@ function collectLeafEvaluations(
         ],
       };
     }
-    const leafResult = evaluateLeafValue(expr, actual);
+    const leafResult = evaluateLeafValue(
+      expr,
+      actual,
+      context.locationFavoriteSourceAvailability,
+    );
     if (leafResult.truth === 'unknown') {
       return {
         truth: 'unknown',
@@ -539,6 +555,14 @@ function normalizeContextInput(input: unknown): ScheduleConditionContext {
         : {}),
       ...(isRecord(input.snapshot)
         ? { snapshot: input.snapshot as Partial<ScheduleGuardSnapshotSummary> }
+        : {}),
+      ...(isRecord(input.locationFavoriteSourceAvailability)
+        ? {
+            locationFavoriteSourceAvailability: {
+              parking: input.locationFavoriteSourceAvailability.parking === true,
+              phone: input.locationFavoriteSourceAvailability.phone === true,
+            },
+          }
         : {}),
     };
   }
@@ -964,6 +988,19 @@ export async function collectScheduleConditionContext(
                   : 100,
               );
               if (matched) pushCandidate(matched.name, 'parking');
+            }
+            if (phoneCoord || vehicleCoord) {
+              // 有原始坐标时不走 matchedPlace 兜底：记录来源坐标可用性供缺失来源判 unknown。
+              context.locationFavoriteSourceAvailability = {
+                parking: vehicleCoord !== null,
+                phone: phoneCoord !== null,
+              };
+              if (vehicleCoord === null || phoneCoord === null) {
+                setReason(
+                  'location.favoritePlace',
+                  '手机或车辆其中一方定位不可用，无法确认缺失来源的常用地点条件，已跳过本定时任务',
+                );
+              }
             }
             if (candidates.length > 0) {
               setField('location.favoritePlace', candidates);

@@ -636,3 +636,237 @@ test('P2-5：alarm 路径在 enabled/ownership 后求值 triggerExpr（OR time �
     runtimeAnd.dispose();
   }
 });
+
+test('反例 P1-R2-1：外部触发严格按 开关→token→归属→enabled→evaluator 顺序且错误 token 不泄密不污染窗口', async () => {
+  // 1) enabled:false + 错误 token：返回 token 校验失败 forbidden，不泄露 E_DISABLED。
+  const disabledTask = makeRuleTask({
+    id: 'task_r2_disabled',
+    enabled: false,
+    externalTriggerEnabled: true,
+    cooldownMs: 1_000,
+    maxDailyRuns: 10,
+    triggerExpr: {
+      type: 'and',
+      windowMinutes: 10,
+      children: [
+        { type: 'external', triggerId: 'ext-a' },
+        { type: 'external', triggerId: 'ext-b' },
+      ],
+    },
+  });
+  const disabledStore = makeStore(disabledTask);
+  const runtime = createScheduleRuntime({
+    store: disabledStore.store,
+    autoRegister: false,
+    now: () => NOW,
+    sessionStore: { init: async () => {}, getState: () => ({ kind: 'active', uid: disabledTask.uid }) },
+    sendCommand: async () => ({ ok: true, msgId: 'm1' }),
+  });
+  try {
+    const badTokenDisabled = await runtime.runTask({
+      taskId: disabledTask.id,
+      slot: 'r2-d1',
+      triggerSource: 'external',
+      token: 'bad-token',
+      triggerId: 'ext-a',
+      vin: disabledTask.vin,
+      uid: disabledTask.uid,
+      enqueuedAt: NOW,
+    });
+    assert.equal(badTokenDisabled.status, 'failed');
+    assert.equal(badTokenDisabled.errorCode, 'forbidden');
+    assert.match(badTokenDisabled.message ?? '', /令牌校验失败/);
+    assert.doesNotMatch(badTokenDisabled.message ?? '', /停用|归属不一致/);
+
+    // 正确 token 且归属匹配后才进入 enabled 跳过。
+    const goodTokenDisabled = await runtime.runTask({
+      taskId: disabledTask.id,
+      slot: 'r2-d2',
+      triggerSource: 'external',
+      token: 'good-token',
+      triggerId: 'ext-a',
+      vin: disabledTask.vin,
+      uid: disabledTask.uid,
+      enqueuedAt: NOW + 100,
+    });
+    assert.equal(goodTokenDisabled.status, 'skipped');
+    assert.equal(goodTokenDisabled.errorCode, 'E_DISABLED');
+
+    // 恢复 enabled 后仅来 ext-b：错误 token 调用与 enabled 跳过都未写入 evaluator。
+    disabledTask.enabled = true;
+    const onlyB = await runtime.runTask({
+      taskId: disabledTask.id,
+      slot: 'r2-d3',
+      triggerSource: 'external',
+      token: 'good-token',
+      triggerId: 'ext-b',
+      vin: disabledTask.vin,
+      uid: disabledTask.uid,
+      enqueuedAt: NOW + 1_000,
+    });
+    assert.equal(onlyB.errorCode, 'E_TRIGGER_NOT_MATCHED');
+    assert.equal(disabledStore.logs.length, 0);
+  } finally {
+    runtime.dispose();
+  }
+
+  // 2) 跨 uid / 跨 vin + 错误 token：返回令牌失败（先认证），不泄露归属信息、不写窗口。
+  const crossTask = makeRuleTask({
+    id: 'task_r2_cross',
+    enabled: true,
+    externalTriggerEnabled: true,
+    cooldownMs: 1_000,
+    maxDailyRuns: 10,
+    triggerExpr: {
+      type: 'and',
+      windowMinutes: 10,
+      children: [
+        { type: 'external', triggerId: 'ext-a' },
+        { type: 'external', triggerId: 'ext-b' },
+      ],
+    },
+  });
+  const crossStore = makeStore(crossTask);
+  const runtimeCross = createScheduleRuntime({
+    store: crossStore.store,
+    autoRegister: false,
+    now: () => NOW,
+    sessionStore: { init: async () => {}, getState: () => ({ kind: 'active', uid: crossTask.uid }) },
+    sendCommand: async () => ({ ok: true }),
+  });
+  try {
+    for (const patch of [
+      { uid: 'other-uid' },
+      { vin: 'VIN_OTHER' },
+    ]) {
+      const res = await runtimeCross.runTask({
+        taskId: crossTask.id,
+        slot: 'r2-x1',
+        triggerSource: 'external',
+        token: 'bad-token',
+        triggerId: 'ext-a',
+        vin: patch.vin ?? crossTask.vin,
+        uid: patch.uid ?? crossTask.uid,
+        enqueuedAt: NOW,
+      });
+      assert.equal(res.errorCode, 'forbidden');
+      assert.match(res.message ?? '', /令牌校验失败/);
+      assert.doesNotMatch(res.message ?? '', /归属不一致/);
+    }
+    // 跨归属 + 停用 + 错误 token 也先被 token 拦截。
+    crossTask.enabled = false;
+    const crossDisabledBadToken = await runtimeCross.runTask({
+      taskId: crossTask.id,
+      slot: 'r2-x2',
+      triggerSource: 'external',
+      token: 'bad-token',
+      triggerId: 'ext-a',
+      vin: crossTask.vin,
+      uid: 'other-uid',
+      enqueuedAt: NOW + 100,
+    });
+    assert.equal(crossDisabledBadToken.errorCode, 'forbidden');
+    assert.match(crossDisabledBadToken.message ?? '', /令牌校验失败/);
+    assert.notEqual(crossDisabledBadToken.errorCode, 'E_DISABLED');
+
+    crossTask.enabled = true;
+    const onlyB = await runtimeCross.runTask({
+      taskId: crossTask.id,
+      slot: 'r2-x3',
+      triggerSource: 'external',
+      token: 'good-token',
+      triggerId: 'ext-b',
+      vin: crossTask.vin,
+      uid: crossTask.uid,
+      enqueuedAt: NOW + 1_000,
+    });
+    assert.equal(onlyB.errorCode, 'E_TRIGGER_NOT_MATCHED');
+    const withA = await runtimeCross.runTask({
+      taskId: crossTask.id,
+      slot: 'r2-x4',
+      triggerSource: 'external',
+      token: 'good-token',
+      triggerId: 'ext-a',
+      vin: crossTask.vin,
+      uid: crossTask.uid,
+      enqueuedAt: NOW + 2_000,
+    });
+    assert.equal(withA.status, 'success', withA.message);
+    assert.equal(crossStore.logs.length, 1);
+  } finally {
+    runtimeCross.dispose();
+  }
+
+  // 3) externalTriggerEnabled:false 优先于 token，返回“未开启外部触发” forbidden。
+  const offTask = makeRuleTask({
+    id: 'task_r2_ext_off',
+    enabled: false,
+    externalTriggerEnabled: false,
+  });
+  const runtimeOff = createScheduleRuntime({
+    store: makeStore(offTask).store,
+    autoRegister: false,
+    now: () => NOW,
+    sendCommand: async () => ({ ok: true }),
+  });
+  try {
+    const offRes = await runtimeOff.runTask({
+      taskId: offTask.id,
+      slot: 'r2-off',
+      triggerSource: 'external',
+      token: 'bad-token',
+      vin: 'VIN_WRONG',
+      uid: 'uid_wrong',
+      enqueuedAt: NOW,
+    });
+    assert.equal(offRes.status, 'failed');
+    assert.equal(offRes.errorCode, 'forbidden');
+    assert.match(offRes.message ?? '', /未开启外部触发/);
+    assert.doesNotMatch(offRes.message ?? '', /令牌校验失败|停用|归属/);
+  } finally {
+    runtimeOff.dispose();
+  }
+
+  // 4) triggerExternal 同样先认证再授权/enabled。
+  const teTask = makeRuleTask({
+    id: 'task_r2_te',
+    enabled: false,
+    externalTriggerEnabled: true,
+    uid: 'uid_task_te',
+  });
+  const runtimeTe = createScheduleRuntime({
+    store: makeStore(teTask).store,
+    autoRegister: false,
+    now: () => NOW,
+    getSessionState: () => ({ kind: 'active', uid: 'uid_session_other' }),
+    sendCommand: async () => ({ ok: true }),
+  });
+  try {
+    const teWrongToken = await runtimeTe.triggerExternal({ taskId: teTask.id, token: 'bad-token' });
+    assert.equal(teWrongToken.errorCode, 'forbidden');
+    assert.match(teWrongToken.message ?? '', /令牌校验失败/);
+    const teWrongOwner = await runtimeTe.triggerExternal({ taskId: teTask.id, token: 'good-token' });
+    assert.equal(teWrongOwner.errorCode, 'forbidden');
+    assert.match(teWrongOwner.message ?? '', /归属不一致/);
+  } finally {
+    runtimeTe.dispose();
+  }
+
+  const runtimeTeMatch = createScheduleRuntime({
+    store: makeStore(teTask).store,
+    autoRegister: false,
+    now: () => NOW,
+    getSessionState: () => ({ kind: 'active', uid: teTask.uid }),
+    sendCommand: async () => ({ ok: true }),
+  });
+  try {
+    const teBadDisabled = await runtimeTeMatch.triggerExternal({ taskId: teTask.id, token: 'bad-token' });
+    assert.equal(teBadDisabled.errorCode, 'forbidden');
+    assert.match(teBadDisabled.message ?? '', /令牌校验失败/);
+    const teGoodDisabled = await runtimeTeMatch.triggerExternal({ taskId: teTask.id, token: 'good-token' });
+    assert.equal(teGoodDisabled.status, 'skipped');
+    assert.equal(teGoodDisabled.errorCode, 'E_DISABLED');
+  } finally {
+    runtimeTeMatch.dispose();
+  }
+});

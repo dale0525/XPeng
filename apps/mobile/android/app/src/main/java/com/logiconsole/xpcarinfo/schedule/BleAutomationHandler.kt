@@ -90,7 +90,7 @@ object BleAutomationHandler {
         // 同一 commitLock 内完成 read + commit 检查-提交临界区，消除并发 TOCTOU；
         // 仅首次新写入者在释放锁之后触发 dispatcher，重复 eventId 不重复分发。
         val commitOutcome = synchronized(commitLock) {
-            val existed = runCatching { store.read(eventId) != null }.getOrDefault(true)
+            val existed = runCatching { store.read(eventId) != null }.getOrElse { return@synchronized "failed" }
             if (existed) {
                 "duplicate"
             } else {

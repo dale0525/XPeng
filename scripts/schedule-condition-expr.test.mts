@@ -620,3 +620,53 @@ test('反例 P2-3：组合节点仅向上传播失败/未知分支 violations，
   assert.doesNotMatch(result.skippedReason ?? '', /vehicle\.locked.*条件不满足/);
   assert.match(result.skippedReason ?? '', /vehicle\.sentryEnabled/);
 });
+
+test('反例 P2-R2-3：仅一方坐标可用时查询缺失来源的 favoritePlace eq/neq 均为 unknown', async () => {
+  const deps = makeDeps({
+    currentLocation: async () => ({ lat: 31.2304, lon: 121.4737 }),
+    getVehicleLocation: async () => null,
+    getFrequentPlaces: async () => [
+      { id: 'p1', name: '家', lat: 31.2304, lon: 121.4737, radiusM: 100 },
+    ],
+  });
+  const context = await collectScheduleConditionContext(deps, {
+    fields: ['location.favoritePlace'],
+    now: NOW,
+  });
+  assert.deepEqual(context.locationFavoriteSourceAvailability, { parking: false, phone: true });
+
+  const parkingLeaf = {
+    type: 'condition' as const,
+    field: 'location.favoritePlace' as const,
+    value: { name: '家', source: 'parking' as const },
+  };
+  for (const op of ['eq', 'neq'] as const) {
+    const result = evaluateConditionExpr({ ...parkingLeaf, op }, context);
+    assert.equal(result.status, 'unknown', `parking ${op} 在车辆坐标缺失时不得误判 true/false`);
+    assert.equal(result.ok, false);
+  }
+  // 已知的 phone 来源仍正常求值。
+  assert.equal(
+    evaluateConditionExpr(
+      { ...parkingLeaf, op: 'eq', value: { name: '家', source: 'phone' } },
+      context,
+    ).status,
+    'true',
+  );
+
+  // 反向：仅车辆坐标可用时查询 phone 来源同样 unknown。
+  const vehicleOnly = await collectScheduleConditionContext(
+    makeDeps({
+      currentLocation: async () => null as never,
+      getVehicleLocation: async () => ({ lat: 31.2304, lon: 121.4737 }),
+      getFrequentPlaces: async () => [],
+    }),
+    { fields: ['location.favoritePlace'], now: NOW },
+  );
+  assert.equal(vehicleOnly.locationFavoriteSourceAvailability?.phone, false);
+  const phoneNeq = evaluateConditionExpr(
+    { ...parkingLeaf, op: 'neq', value: { name: '家', source: 'phone' } },
+    vehicleOnly,
+  );
+  assert.equal(phoneNeq.status, 'unknown');
+});

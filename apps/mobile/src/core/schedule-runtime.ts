@@ -842,11 +842,8 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       };
     }
     if (payload.triggerSource === 'external') {
-      // enabled / ownership 先于 triggerExpr 求值：拒绝的事件绝不污染滑动窗。
-      if (task.enabled === false) return disabledSkipResult();
-      if (hasPayloadOwnershipMismatch(task, payload)) {
-        return forbiddenResult('触发车辆或账号与任务归属不一致，已拒绝执行');
-      }
+      // 严格顺序：外部开关 → token 认证 → 归属授权 → enabled → 有状态表达式求值。
+      // 未认证请求不得探测 E_DISABLED 或任务归属，也绝不污染滑动窗。
       if (task.externalTriggerEnabled !== true) {
         return {
           ok: false,
@@ -864,6 +861,10 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
           message: '外部触发令牌校验失败，已拒绝执行',
         };
       }
+      if (hasPayloadOwnershipMismatch(task, payload)) {
+        return forbiddenResult('触发车辆或账号与任务归属不一致，已拒绝执行');
+      }
+      if (task.enabled === false) return disabledSkipResult();
       const externalNow = payloadNow(payload);
       const matched = await evaluateExternalTriggerEvent(task, externalNow, payload.triggerId);
       if (!matched.ok) return matched.result;
@@ -931,8 +932,24 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         message: '定时任务不存在或已删除，已跳过',
       };
     }
-    if (task.enabled === false) return disabledSkipResult();
-    // 若配置了会话来源且能读出显式 uid，拒绝跨账号外部触发；不污染 evaluator。
+    if (task.externalTriggerEnabled !== true) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'forbidden',
+        message: '该定时任务未开启外部触发，已拒绝执行',
+      };
+    }
+    const valid = await verifyExternalTriggerToken(input.token ?? null);
+    if (!valid) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'forbidden',
+        message: '外部触发令牌校验失败，已拒绝执行',
+      };
+    }
+    // 认证通过后再做会话归属授权；最后才检查 enabled 并触碰 evaluator。
     if (typeof deps.getSessionState === 'function' || deps.sessionStore) {
       try {
         const raw = await readSessionState();
@@ -952,23 +969,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
         return forbiddenResult('无法确认当前会话账号，已拒绝外部触发');
       }
     }
-    if (task.externalTriggerEnabled !== true) {
-      return {
-        ok: false,
-        status: 'failed',
-        errorCode: 'forbidden',
-        message: '该定时任务未开启外部触发，已拒绝执行',
-      };
-    }
-    const valid = await verifyExternalTriggerToken(input.token ?? null);
-    if (!valid) {
-      return {
-        ok: false,
-        status: 'failed',
-        errorCode: 'forbidden',
-        message: '外部触发令牌校验失败，已拒绝执行',
-      };
-    }
+    if (task.enabled === false) return disabledSkipResult();
     const now = input.now ?? clock();
     const matched = await evaluateExternalTriggerEvent(task, now);
     if (!matched.ok) return matched.result;

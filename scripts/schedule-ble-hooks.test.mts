@@ -344,6 +344,7 @@ test('BLE 原生接线：BleAutomationHandler 使用 eventHistory 单例 + dispa
   assert.match(handler, /private val commitLock = Any\(\)/);
   assert.match(handler, /synchronized\(commitLock\)/);
   assert.doesNotMatch(handler, /getDeclaredField\("instance"\)/);
+  assert.match(handler, /getOrElse \{ return@synchronized "failed" \}/);
   for (const eventType of [
     'connected',
     'disconnected',
