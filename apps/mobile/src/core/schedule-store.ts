@@ -542,10 +542,14 @@ function scrubExtraSensitive(text: string): string {
   out = out.replace(
     /(-?\d{1,3}\.\d{3,})\s*[,，]\s*(-?\d{1,3}\.\d{3,})/g,
     (match, latRaw: string, lonRaw: string) => {
-      const lat = Number(latRaw);
-      const lon = Number(lonRaw);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return match;
-      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return match;
+      const first = Number(latRaw);
+      const second = Number(lonRaw);
+      if (!Number.isFinite(first) || !Number.isFinite(second)) return match;
+      const validLatLon =
+        first >= -90 && first <= 90 && second >= -180 && second <= 180;
+      const validLonLat =
+        first >= -180 && first <= 180 && second >= -90 && second <= 90;
+      if (!validLatLon && !validLonLat) return match;
       return 'coord:***';
     },
   );

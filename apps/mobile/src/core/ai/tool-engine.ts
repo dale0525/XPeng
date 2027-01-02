@@ -22,14 +22,24 @@ import type {
   AiStepStatus,
   AiToolName,
   ConfirmationTicket,
-  ControlAuthContext,
   PendingConfirmation,
 } from '../../../../../packages/protocol/src/ai-contracts.ts';
 import {
   CONFIRMATION_TICKET_TTL_MS,
   canonicalArgsHash,
   issueConfirmationTicket,
-} from '../../../../../packages/protocol/src/ai-control-gate.ts';
+  issueScheduleGrant,
+  revokeScheduleGrant,
+  type ControlAuthContext,
+  type ControlOrigin,
+} from '@xpeng/protocol/src/ai-control-gate.ts';
+import {
+  normalizePileMac,
+  normalizeSchedulePolicy,
+  type ScheduleControlAuth,
+  type ScheduleGrant,
+  type SchedulePolicy,
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 import {
   createPendingState,
   reducePending,
@@ -67,6 +77,7 @@ import {
   type RemoteStartRuntimeConfig,
   type VehicleActionOutcome,
   type VehicleCommandAdapter,
+  type SchedulePileRunner,
   type VehicleToolRuntime,
 } from './vehicle-tools.ts';
 
@@ -74,6 +85,7 @@ const DEFAULT_SYSTEM_PROMPT = [
   '你是小鹏汽车 App 的 AI 车控助手，用简洁中文回答车主的车辆问题并协助车控。',
   '只能依据工具返回的脱敏车况与能力目录回答，禁止编造车辆状态或夸大已执行动作。',
   '车控动作必须通过 control_vehicle 工具发起；当前车型未配备的功能要明确说明不支持，可调用 report_unsupported。',
+  '蓝牙私桩说明：已绑定常用私桩（可在「车控 → 连接充电桩」保存）时，可直接用 pile.start 启动充电、pile.stop 停止充电；未绑定时必须引导用户前往「车控 → 连接充电桩」保存常用私桩后再试。除直线召唤（summon.*）永久禁止外，不再把蓝牙私桩视为禁区。',
   '敏感动作（解锁、开尾门、车窗通风、鸣笛、临停、远程启动、远程查看）会自动弹出确认卡，严禁伪造用户确认或绕过确认。',
   '只读感知工具分工：get_app_and_device_context 读取本地时间、网络类型、电量、蓝牙/MQTT/BLE 状态与脱敏多车列表（零敏感常驻）；get_location_context 读取车/手机位置、人车距离、常用地点与中文地址；get_wifi_context 读取当前 Wi-Fi 名称及例外命中；get_weather_context 查询室外温度、体感、天气现象、湿度、降水概率与风速。',
   '当用户询问位置、Wi-Fi 或室外温度/天气但对应隐私工具当前不可用或开关未开启时，要清晰说明原因（例如未授权位置/Wi-Fi 信息共享），并引导用户前往「助手设置 → 信息共享与隐私权限」开启后再试；严禁猜测或编造位置、SSID 与天气。',
@@ -121,6 +133,18 @@ export interface ToolEngineDeps {
     shouldAbort?: () => boolean,
   ) => Promise<{ code: number }>;
   remoteStart?: RemoteStartRuntimeConfig;
+  /** 控制来源（agent 日常对话 / schedule 后台任务）；schedule 会裁剪 summon/remoteView。 */
+  controlOrigin?: ControlOrigin;
+  /** schedule 后台任务的当前安全策略（缺省/非法 fail-closed 为 deny）。 */
+  schedulePolicy?: SchedulePolicy;
+  /** schedule 后台任务读取车辆/账号代次 epoch（绑定 ScheduleGrant 与代次撤销）。 */
+  getScheduleEpoch?: () => number | Promise<number>;
+  scheduleTaskId?: string;
+  scheduleSlot?: string;
+  /** 已绑定常用私桩 MAC 或异步读取器；决定 pile.start/pile.stop 是否对模型可见。 */
+  boundPileMac?: string | null;
+  getBoundPileMac?: () => string | null | Promise<string | null>;
+  pileRunner?: SchedulePileRunner;
   executeRemoteStart?: (input: {
     vin: string;
     uid: string;
@@ -1079,10 +1103,49 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     emit();
   });
 
+  let activeBoundPileMac: string | null = normalizePileMac(deps.boundPileMac ?? null);
+  const isScheduleOrigin = (deps.controlOrigin ?? 'agent') === 'schedule';
+  const currentSchedulePolicy = (): SchedulePolicy => normalizeSchedulePolicy(deps.schedulePolicy);
+  const currentScheduleEpoch = async (): Promise<number | null> => {
+    if (!deps.getScheduleEpoch) return 0;
+    try {
+      const value = await deps.getScheduleEpoch();
+      return typeof value === 'number' && Number.isFinite(value) && value >= 0
+        ? Math.floor(value)
+        : null;
+    } catch {
+      // 读不到当前代次时 fail-closed：绝不回落 0 放行后续高敏签票。
+      return null;
+    }
+  };
+  const buildScheduleAuth = (
+    binding: { uid: string; vin: string | null },
+    epoch: number,
+    grant?: ScheduleGrant | null,
+  ): ScheduleControlAuth => {
+    const auth = {
+      origin: 'schedule' as const,
+      mode: 'agent' as const,
+      policy: currentSchedulePolicy(),
+      uid: binding.uid,
+      vin: binding.vin ?? '',
+      epoch,
+      boundPileMac: activeBoundPileMac,
+      ...(deps.scheduleTaskId ? { taskId: deps.scheduleTaskId } : {}),
+      ...(deps.scheduleSlot ? { slot: deps.scheduleSlot } : {}),
+      ...(grant ? { grant } : {}),
+    };
+    return auth as unknown as ScheduleControlAuth;
+  };
+
   const buildRuntime = (turn: TurnState): VehicleToolRuntime => ({
     clock,
     commandTimeoutMs: deps.commandTimeoutMs,
     pendingWindowMs,
+    boundPileMac: activeBoundPileMac,
+    getBoundPileMac: deps.getBoundPileMac,
+    getScheduleEpoch: deps.getScheduleEpoch,
+    pileRunner: deps.pileRunner,
     getBinding: () => {
       const binding = sessionStore.getBinding();
       return { uid: binding.uid, vin: binding.vin ?? '', epoch: binding.epoch };
@@ -1165,6 +1228,8 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       isOwner: ctx?.isOwner ?? false,
       now: clock(),
       privacy,
+      origin: deps.controlOrigin ?? 'agent',
+      boundPileMac: activeBoundPileMac,
     });
 
   const contextToolDepsFor = (turn: TurnState): ContextToolDeps => {
@@ -1658,11 +1723,27 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       });
       return { ok: false, reason };
     }
-    const auth: ControlAuthContext = {
-      origin: 'agent',
-      uid: binding.uid,
-      vin: binding.vin,
-    };
+    let auth: ControlAuthContext;
+    if (isScheduleOrigin) {
+      const epoch = await currentScheduleEpoch();
+      if (epoch === null) {
+        const reason = '无法读取当前车辆代次，已拒绝本次定时任务操作';
+        updateStep(turn, call.stepId, {
+          status: 'error',
+          result: JSON.stringify({ ok: false, reason }),
+          errorCode: 'blocked',
+          endedAt: clock(),
+        });
+        return { ok: false, reason };
+      }
+      auth = buildScheduleAuth(binding, epoch);
+    } else {
+      auth = {
+        origin: 'agent',
+        uid: binding.uid,
+        vin: binding.vin,
+      };
+    }
     const outcome = await executeVehicleAction({
       registry: turn.registry,
       actionId: call.action.id,
@@ -1802,6 +1883,33 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     }
     if (turnId !== turnSeq) return;
     const binding = sessionStore.getBinding();
+    try {
+      let rawBound: string | null | undefined = deps.boundPileMac ?? ctx?.boundPileMac ?? null;
+      if (deps.getBoundPileMac) {
+        try {
+          rawBound = (await deps.getBoundPileMac()) ?? null;
+        } catch {
+          rawBound = null;
+        }
+      } else if (!rawBound && typeof require === 'function') {
+        try {
+          const scheduleStore = require('../schedule-store') as {
+            getBoundPileMac?: () => Promise<string | null>;
+          };
+          if (typeof scheduleStore.getBoundPileMac === 'function') {
+            rawBound = await scheduleStore.getBoundPileMac();
+          }
+        } catch {
+          // 生产未初始化存储时按未绑定处理
+        }
+      }
+      activeBoundPileMac = normalizePileMac(rawBound ?? null);
+    } catch {
+      activeBoundPileMac = deps.getBoundPileMac
+        ? null
+        : normalizePileMac(deps.boundPileMac ?? ctx?.boundPileMac ?? null);
+    }
+    if (turnId !== turnSeq) return;
 
     // P1-3：摘要 + Key 必须来自同一配置版本（前后摘要严格一致且 Key 掩码匹配），
     // 任一不一致立即中止且 0 请求，绝不把 B 的 Key 交给 A。
@@ -2353,26 +2461,95 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       meta.resolve({ kind: 'aborted' });
       return;
     }
-    // 复检全部通过后才登记真实一次性凭证；executeVehicleAction 会在逻辑入口同步消费它。
-    const ticket = issueConfirmationTicket({
-      uid: binding.uid,
-      vin: binding.vin,
-      commandId: meta.actionId,
-      args: meta.ticketArgs,
-      now,
-    });
+    let actionAuth: ControlAuthContext;
+    let scheduleGrant: ScheduleGrant | null = null;
+    if (isScheduleOrigin) {
+      const policy = currentSchedulePolicy();
+      if (policy !== 'all') {
+        meta.resolve({ kind: 'cancelled' });
+        return;
+      }
+      const epoch = await currentScheduleEpoch();
+      if (epoch === null) {
+        const message = '无法读取当前车辆代次，已拒绝签发定时任务高敏授权';
+        meta.resolve({
+          kind: 'confirmed',
+          outcome: {
+            ok: false,
+            actionId: meta.actionId,
+            label: meta.actionId,
+            riskLevel: 'sensitive',
+            status: 'blocked',
+            message,
+            reason: message,
+            result: {
+              ok: false,
+              status: 'blocked',
+              action: meta.actionId,
+              reason: message,
+            },
+          },
+        });
+        return;
+      }
+      try {
+        scheduleGrant = issueScheduleGrant({
+          uid: binding.uid,
+          vin: binding.vin,
+          epoch,
+          commandId: meta.actionId,
+          args: meta.ticketArgs,
+          mode: 'agent',
+          ...(deps.scheduleTaskId ? { taskId: deps.scheduleTaskId } : {}),
+          ...(deps.scheduleSlot ? { slot: deps.scheduleSlot } : {}),
+          now,
+        });
+      } catch {
+        const message = '签发定时任务一次性授权失败，未下发车辆指令';
+        meta.resolve({
+          kind: 'confirmed',
+          outcome: {
+            ok: false,
+            actionId: meta.actionId,
+            label: meta.actionId,
+            riskLevel: 'sensitive',
+            status: 'blocked',
+            message,
+            reason: message,
+            result: {
+              ok: false,
+              status: 'blocked',
+              action: meta.actionId,
+              reason: message,
+            },
+          },
+        });
+        return;
+      }
+      actionAuth = buildScheduleAuth(binding, epoch, scheduleGrant);
+    } else {
+      // 复检全部通过后才登记真实一次性凭证；executeVehicleAction 会在逻辑入口同步消费它。
+      const ticket = issueConfirmationTicket({
+        uid: binding.uid,
+        vin: binding.vin,
+        commandId: meta.actionId,
+        args: meta.ticketArgs,
+        now,
+      });
+      actionAuth = {
+        origin: 'agent',
+        uid: binding.uid,
+        vin: binding.vin,
+        ticket,
+      };
+    }
     let outcome: VehicleActionOutcome;
     try {
       outcome = await executeVehicleAction({
         registry: meta.registry,
         actionId: meta.actionId,
         args: meta.semanticArgs,
-        auth: {
-          origin: 'agent',
-          uid: binding.uid,
-          vin: binding.vin,
-          ticket,
-        },
+        auth: actionAuth,
         expectedUid: binding.uid,
         expectedVin: binding.vin,
         expectedEpoch: binding.epoch,
@@ -2396,6 +2573,8 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
           reason: message,
         },
       };
+    } finally {
+      if (scheduleGrant) revokeScheduleGrant(scheduleGrant.grantId);
     }
     if (!sessionStore.isCurrent(binding) || turn.aborted || activeTurn !== turn) {
       meta.resolve({ kind: 'aborted' });

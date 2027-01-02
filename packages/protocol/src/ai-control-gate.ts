@@ -570,7 +570,20 @@ export function assertControlAllowed(
     throw new ControlGateError('forbidden', '未知控制来源，拒绝执行');
   }
 
-  const risk = classifyCommandRisk(commandId);
+  if (commandId === 'pile.start' || commandId === 'pile.stop') {
+    const bound = normalizePileMac(context.boundPileMac);
+    const target = normalizePileMac(context.mac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝 AI 私桩动作（禁止后台盲扫）');
+    }
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝 AI 私桩动作');
+    }
+  }
+  const risk = classifyCommandRisk(commandId, {
+    boundPileMac: context.boundPileMac,
+    mac: context.mac,
+  });
   if (risk === 'forbidden') {
     throw new ControlGateError('forbidden', `禁止动作：${commandId}（AI 永不执行）`);
   }
@@ -643,7 +656,21 @@ export function consumeControlAuth(
     throw new ControlGateError('forbidden', '未知控制来源，拒绝执行');
   }
 
-  const risk = classifyCommandRisk(commandId);
+  if (commandId === 'pile.start' || commandId === 'pile.stop') {
+    const bound = normalizePileMac(context.boundPileMac);
+    const target = normalizePileMac(context.mac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝 AI 私桩动作（禁止后台盲扫）');
+    }
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝 AI 私桩动作');
+    }
+  }
+
+  const risk = classifyCommandRisk(commandId, {
+    boundPileMac: context.boundPileMac,
+    mac: context.mac,
+  });
   if (risk === 'forbidden') {
     throw new ControlGateError('forbidden', `禁止动作：${commandId}（AI 永不执行）`);
   }
@@ -773,6 +800,8 @@ function assertScheduleBleChannelAllowed(
 export interface BleWriteRequest {
   channel: BleWriteChannel;
   auth?: ControlAuthContext | null;
+  /** 已绑定常用私桩 MAC（agent 私桩渠道必填且须与目标 MAC 一致）。 */
+  boundPileMac?: string | null;
   /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
   mac?: string | null;
   /** v2 通道的动作 id（提供时会再走一次 `assertControlAllowed`，敏感动作需凭证）。 */
@@ -804,7 +833,12 @@ export async function authorizedBleWrite<T>(
   if (origin === 'human') return write(null);
 
   if (origin === 'schedule') {
-    const scheduleAuth = auth as ScheduleControlAuth;
+    const rawScheduleAuth = auth as ScheduleControlAuth;
+    const effectiveBound = request.boundPileMac ?? rawScheduleAuth.boundPileMac;
+    const scheduleAuth: ScheduleControlAuth =
+      effectiveBound === rawScheduleAuth.boundPileMac
+        ? rawScheduleAuth
+        : { ...rawScheduleAuth, boundPileMac: effectiveBound };
     const now = request.now ?? Date.now();
     assertScheduleBleChannelAllowed(
       scheduleAuth,
@@ -831,8 +865,34 @@ export async function authorizedBleWrite<T>(
     throw new ControlGateError('forbidden', `未知控制来源，拒绝通过 ${request.channel} 渠道写帧`);
   }
 
-  if (request.channel === 'summon' || request.channel === 'pile' || request.channel === 'ble-v3') {
+  if (request.channel === 'summon' || request.channel === 'ble-v3') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${request.channel} 渠道写帧`);
+  }
+  if (
+    request.channel === 'ble-v2' &&
+    typeof request.commandId === 'string' &&
+    request.commandId.trim().startsWith('pile.')
+  ) {
+    throw new ControlGateError(
+      'forbidden',
+      `AI ble-v2 渠道禁止执行私桩动作：${request.commandId.trim()}`,
+    );
+  }
+  if (request.channel === 'pile') {
+    if (request.commandId !== 'pile.start' && request.commandId !== 'pile.stop') {
+      throw new ControlGateError(
+        'forbidden',
+        `AI 私桩渠道仅允许 pile.start / pile.stop，禁止：${request.commandId ?? '空动作'}`,
+      );
+    }
+    const bound = normalizePileMac(request.boundPileMac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝 AI 私桩写帧（禁止后台盲扫）');
+    }
+    const target = normalizePileMac(request.mac);
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝 AI 写帧');
+    }
   }
 
   const agentAuth = auth as AgentControlAuth;
@@ -841,6 +901,8 @@ export async function authorizedBleWrite<T>(
     assertControlAllowed(agentAuth, request.commandId, request.vin ?? null, now, {
       uid: agentAuth.uid,
       args: request.args,
+      boundPileMac: request.boundPileMac,
+      mac: request.mac,
     });
   }
   const provided = agentAuth.writeNonce ?? request.writeNonce ?? null;
@@ -870,6 +932,8 @@ export interface PerformBleWriteRequest {
   mac: string;
   hex: string;
   auth?: ControlAuthContext | null;
+  /** 已绑定常用私桩 MAC（agent 私桩渠道必填且须与 mac 一致）。 */
+  boundPileMac?: string | null;
   commandId?: string;
   vin?: string | null;
   args?: Record<string, unknown>;
@@ -898,6 +962,7 @@ export async function performBleWrite(request: PerformBleWriteRequest): Promise<
       {
         channel: request.channel,
         auth,
+        boundPileMac: request.boundPileMac,
         commandId: request.commandId,
         mac,
         vin: request.vin,
@@ -918,7 +983,9 @@ export async function performBleWrite(request: PerformBleWriteRequest): Promise<
     {
       channel: request.channel,
       auth,
+      boundPileMac: request.boundPileMac,
       commandId: request.commandId,
+      mac,
       vin: request.vin,
       args: request.args,
       writeNonce: request.writeNonce,
@@ -943,9 +1010,11 @@ export const BLE_OPERATION_TTL_MS = 30_000;
 export interface BeginBleOperationRequest {
   channel: BleWriteChannel;
   auth?: ControlAuthContext | null;
+  /** 已绑定常用私桩 MAC（agent 私桩渠道必填且须与目标 MAC 一致）。 */
+  boundPileMac?: string | null;
   /** 稳定命令 id（agent 必填；human 忽略）。风险分级与凭证绑定的键。 */
   commandId?: string;
-  /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
+  /** 目标蓝牙 MAC（schedule/agent 私桩渠道必填且须与 boundPileMac 一致）。 */
   mac?: string | null;
   vin?: string | null;
   args?: Record<string, unknown>;
@@ -1017,7 +1086,12 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
   }
 
   if (origin === 'schedule') {
-    const scheduleAuth = auth as ScheduleControlAuth;
+    const rawScheduleAuth = auth as ScheduleControlAuth;
+    const effectiveBound = request.boundPileMac ?? rawScheduleAuth.boundPileMac;
+    const scheduleAuth: ScheduleControlAuth =
+      effectiveBound === rawScheduleAuth.boundPileMac
+        ? rawScheduleAuth
+        : { ...rawScheduleAuth, boundPileMac: effectiveBound };
     const now = request.now ?? Date.now();
     assertScheduleBleChannelAllowed(
       scheduleAuth,
@@ -1082,8 +1156,34 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
     throw new ControlGateError('forbidden', '未知控制来源，拒绝发起 BLE 操作');
   }
 
-  if (channel !== 'ble-v2') {
+  if (channel !== 'ble-v2' && channel !== 'pile') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${channel} 渠道发起操作`);
+  }
+  if (
+    channel === 'ble-v2' &&
+    typeof request.commandId === 'string' &&
+    request.commandId.trim().startsWith('pile.')
+  ) {
+    throw new ControlGateError(
+      'forbidden',
+      `AI ble-v2 渠道禁止执行私桩动作：${request.commandId.trim()}`,
+    );
+  }
+  if (channel === 'pile') {
+    if (request.commandId !== 'pile.start' && request.commandId !== 'pile.stop') {
+      throw new ControlGateError(
+        'forbidden',
+        `AI 私桩渠道仅允许 pile.start / pile.stop，禁止：${request.commandId ?? '空动作'}`,
+      );
+    }
+    const bound = normalizePileMac(request.boundPileMac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝 AI 私桩操作（禁止后台盲扫）');
+    }
+    const target = normalizePileMac(request.mac);
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝 AI 私桩操作');
+    }
   }
 
   const agentAuth = auth as AgentControlAuth;
@@ -1092,6 +1192,8 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
   assertControlAllowed(agentAuth, request.commandId ?? '', request.vin ?? null, now, {
     uid: agentAuth.uid,
     args: request.args,
+    boundPileMac: request.boundPileMac,
+    mac: request.mac,
   });
 
   const state: BleGrantState = {

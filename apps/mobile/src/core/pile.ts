@@ -257,7 +257,7 @@ export interface RunPileCommandOptions {
   /** 目标私桩 MAC；必须与已绑定常用私桩一致。 */
   mac: string;
   action: PileCommandAction;
-  /** 定时任务鉴权上下文（必须为 `origin: 'schedule'`）。 */
+  /** 控制鉴权上下文（仅接受 `origin: 'schedule'` 或 `origin: 'agent'`）。 */
   auth?: ControlAuthContext | null;
   /** 已绑定常用私桩 MAC；缺省取 `auth.boundPileMac`。 */
   boundPileMac?: string | null;
@@ -328,9 +328,10 @@ function withSchedulerTimeout<T>(
  * 定时任务私桩无界面启停封装（Issue #62）。
  *
  * 严格约束：
- * - 必须携带 `origin: 'schedule'` 鉴权，否则 `E_PERMISSION`；
+ * - 必须携带 `origin: 'schedule'` 或 `origin: 'agent'` 鉴权，否则 `E_PERMISSION`；
  * - 必须已绑定常用私桩 MAC 且目标 MAC 与之一致，未绑/不匹配 fail-closed，**绝不后台盲扫**；
- * - 经控制闸门 `assertControlAllowed` / `beginBleOperation` 校验（已绑桩定级 low）；
+ * - 经控制闸门 `assertControlAllowed` / `beginBleOperation` 校验（已绑桩定级 low；
+ *   agent 来源走 `writeWithOrigin`，绝不降级为无鉴权直写）；
  * - 单实例锁：并发调用直接抛 `E_BUSY`；
  * - 接入可注入超时调度器（生产为原生计时），超时抛 `E_TIMEOUT`；
  * - `finally` 必定 `disconnect` 释放 GATT 链路与授权。
@@ -340,8 +341,8 @@ export async function runPileCommand(options: RunPileCommandOptions): Promise<Pi
     throw new PileCommandError('E_INVALID_ACTION', '私桩命令参数非法');
   }
   const auth = options.auth;
-  if (!auth || auth.origin !== 'schedule') {
-    throw new PileCommandError('E_PERMISSION', '定时启停私桩缺少定时任务授权上下文');
+  if (!auth || (auth.origin !== 'schedule' && auth.origin !== 'agent')) {
+    throw new PileCommandError('E_PERMISSION', '启停私桩缺少有效的定时任务或 AI 授权上下文');
   }
   const action = options.action;
   if (action !== 'start' && action !== 'stop') {
@@ -351,7 +352,11 @@ export async function runPileCommand(options: RunPileCommandOptions): Promise<Pi
   if (!targetMac) {
     throw new PileCommandError('E_INVALID_MAC', `私桩 MAC 地址格式非法：${String(options.mac)}`);
   }
-  const bound = normalizePileMac(options.boundPileMac ?? auth.boundPileMac);
+  const authBoundPileMac =
+    auth.origin === 'schedule'
+      ? auth.boundPileMac
+      : (auth as { boundPileMac?: string | null }).boundPileMac;
+  const bound = normalizePileMac(options.boundPileMac ?? authBoundPileMac);
   if (!bound) {
     throw new PileCommandError(
       'E_UNBOUND_PILE',
@@ -370,20 +375,25 @@ export async function runPileCommand(options: RunPileCommandOptions): Promise<Pi
   pileCommandInFlight = true;
 
   const commandId: PileCommandId = action === 'start' ? 'pile.start' : 'pile.stop';
-  const scheduleAuth: ScheduleControlAuth = { ...auth, boundPileMac: bound };
+  const effectiveAuth: ControlAuthContext =
+    auth.origin === 'schedule'
+      ? ({ ...auth, boundPileMac: bound } as ScheduleControlAuth)
+      : auth;
   const now = options.now ?? Date.now();
   const args = { mac: targetMac, action };
   const scheduler = resolveTimeoutScheduler(options.scheduler);
   let grant: BleOperationGrant | undefined;
   let transport: PileNativeTransport | undefined;
   try {
-    // 控制闸门统一校验：beginBleOperation 内部按 schedule + pile 渠道强制绑桩 MAC。
+    // 控制闸门统一校验：beginBleOperation 内部按来源 + pile 渠道强制绑桩 MAC；
+    // agent 来源必须通过 writeWithOrigin 写帧。
     grant = beginBleOperation({
       channel: 'pile',
-      auth: scheduleAuth,
+      auth: effectiveAuth,
+      boundPileMac: bound,
       commandId,
       mac: targetMac,
-      vin: scheduleAuth.vin ?? null,
+      vin: effectiveAuth.vin ?? null,
       args,
       now,
     });

@@ -6,7 +6,8 @@
  * - 座椅/极速/除霜/方向盘/后视镜按 `resolveCloudCapabilities` 与 `vehicle.function` 裁剪；
  * - 尾门按云端 `mqttTrunk` 或二代 BLE 能力（`bleTier` / `bleTrunkSupported`）裁剪；
  * - 远程查看需要 `equipment.camera360 === true` 且 `isOwner === true`；
- * - 直线召唤 / 私桩 / 三代高危动作（summon.* / pile.* / v3.*）永不注册。
+ * - 直线召唤 / 三代高危动作（summon.* / v3.*）永不注册；蓝牙私桩仅在已绑定常用私桩 MAC 时
+ *   条件注册 pile.start / pile.stop（agent 对话与 schedule 定时任务均开放）。
  */
 import {
   normalizeAiPrivacySettings,
@@ -14,7 +15,11 @@ import {
   type AiPrivacySettings,
   type AiToolName,
 } from '../../../../../packages/protocol/src/ai-contracts.ts';
-import { classifyCommandRisk } from '../../../../../packages/protocol/src/ai-control-gate.ts';
+import {
+  classifyCommandRisk,
+  type ControlOrigin,
+} from '@xpeng/protocol/src/ai-control-gate.ts';
+import { normalizePileMac } from '@xpeng/protocol/src/schedule-contracts.ts';
 import { COMMANDS, type CommandDef } from '../../../../../packages/protocol/src/commands.ts';
 import { resolveCloudCapabilities } from '../../../../../packages/protocol/src/cloud-capability.ts';
 import { buildVehicleCapabilities } from '../../../../../packages/protocol/src/llm-status-projection.ts';
@@ -37,6 +42,8 @@ export interface ToolRegistryVehicle {
   function?: Record<string, boolean>;
   equipment?: { camera360?: boolean } | null;
   permissions?: ToolRegistryPermission | null;
+  /** 可选的已绑定常用私桩 MAC（未显式传 options.boundPileMac 时使用）。 */
+  boundPileMac?: string | null;
 }
 
 export interface ToolRegistryInput {
@@ -48,6 +55,10 @@ export interface ToolRegistryInput {
   now?: number;
   /** 实时隐私开关：决定受控只读工具是否对模型可见（缺省 fail-closed 全关）。 */
   privacy?: Partial<AiPrivacySettings> | null;
+  /** 控制来源：agent 日常对话（缺省）或 schedule 定时任务；schedule 裁剪排除 summon/remoteView。 */
+  origin?: ControlOrigin;
+  /** 已绑定常用私桩 MAC；仅规范化合法时条件注册 pile.start / pile.stop。 */
+  boundPileMac?: string | null;
 }
 
 export interface RegisteredAction {
@@ -88,6 +99,10 @@ export interface ToolRegistry {
   actions: RegisteredAction[];
   tools: RegisteredTool[];
   openAiTools: OpenAiToolDefinition[];
+  /** 已绑定的常用私桩 MAC（未绑定为 null）。 */
+  boundPileMac: string | null;
+  /** 未绑桩时的中文引导语（已绑定为 null）。 */
+  pileGuidance: string | null;
   getAction(id: string): RegisteredAction | undefined;
   isRegisteredTool(name: string): boolean;
   /** 解析模型传入的 `control_vehicle` 参数；未注册/禁止动作一律拒绝。 */
@@ -139,8 +154,12 @@ function seatLabel(zone: string, kind: string): string {
   return `${SEAT_LABELS[zone] ?? zone}座椅${kind === 'heat' ? '加热' : '通风'}`;
 }
 
-function makeAction(id: string, label: string): RegisteredAction | null {
-  const riskLevel = classifyCommandRisk(id);
+function makeAction(
+  id: string,
+  label: string,
+  boundPileMac: string | null = null,
+): RegisteredAction | null {
+  const riskLevel = classifyCommandRisk(id, { boundPileMac });
   if (riskLevel === 'forbidden') return null;
   return {
     id,
@@ -148,7 +167,11 @@ function makeAction(id: string, label: string): RegisteredAction | null {
     riskLevel,
     category: riskLevel === 'readonly' ? 'readonly' : riskLevel === 'low' ? 'comfort' : 'sensitive',
     requiresConfirmation: riskLevel === 'sensitive',
-    supportsBle: BLE_SUPPORTED_ACTIONS.has(id) || id.startsWith('seat.'),
+    supportsBle:
+      BLE_SUPPORTED_ACTIONS.has(id) ||
+      id.startsWith('seat.') ||
+      id === 'pile.start' ||
+      id === 'pile.stop',
   };
 }
 
@@ -165,12 +188,24 @@ export function buildToolRegistry(input: ToolRegistryInput): ToolRegistry;
 export function buildToolRegistry(
   vehicle: ToolRegistryVehicle | null | undefined,
   permissions?: ToolRegistryPermission | null,
-  options?: { isOwner?: boolean; now?: number; privacy?: Partial<AiPrivacySettings> | null },
+  options?: {
+    isOwner?: boolean;
+    now?: number;
+    privacy?: Partial<AiPrivacySettings> | null;
+    origin?: ControlOrigin;
+    boundPileMac?: string | null;
+  },
 ): ToolRegistry;
 export function buildToolRegistry(
   inputOrVehicle: ToolRegistryInput | ToolRegistryVehicle | null | undefined,
   permissionsArg?: ToolRegistryPermission | null,
-  optionsArg?: { isOwner?: boolean; now?: number; privacy?: Partial<AiPrivacySettings> | null },
+  optionsArg?: {
+    isOwner?: boolean;
+    now?: number;
+    privacy?: Partial<AiPrivacySettings> | null;
+    origin?: ControlOrigin;
+    boundPileMac?: string | null;
+  },
 ): ToolRegistry {
   const input: ToolRegistryInput =
     inputOrVehicle &&
@@ -180,7 +215,9 @@ export function buildToolRegistry(
         ('isOwner' in inputOrVehicle ||
           'now' in inputOrVehicle ||
           'permissions' in inputOrVehicle ||
-          'privacy' in inputOrVehicle)))
+          'privacy' in inputOrVehicle ||
+          'origin' in inputOrVehicle ||
+          'boundPileMac' in inputOrVehicle)))
       ? (inputOrVehicle as ToolRegistryInput)
       : {
           vehicle: inputOrVehicle as ToolRegistryVehicle | null | undefined,
@@ -193,6 +230,11 @@ export function buildToolRegistry(
   const permissions = input.permissions ?? vehicle?.permissions ?? null;
   const isOwner = input.isOwner === true;
   const privacy = normalizeAiPrivacySettings(input.privacy);
+  const origin: ControlOrigin = input.origin === 'schedule' ? 'schedule' : 'agent';
+  const boundPileMac = normalizePileMac(input.boundPileMac ?? vehicle?.boundPileMac ?? null);
+  const pileGuidance = boundPileMac
+    ? null
+    : '当前未绑定常用私桩；如需启停蓝牙私桩，请引导用户前往「车控 → 连接充电桩」保存常用私桩';
 
   const blockedRegistry = (blockReason: string): ToolRegistry => {
     const registry: ToolRegistry = {
@@ -204,6 +246,8 @@ export function buildToolRegistry(
       actions: [],
       tools: [],
       openAiTools: [],
+      boundPileMac,
+      pileGuidance,
       getAction() {
         return undefined;
       },
@@ -212,7 +256,14 @@ export function buildToolRegistry(
       },
       resolveControlAction(rawArgs) {
         const id = actionIdOf(rawArgs);
-        const forbidden = isForbiddenId(id);
+        if ((id === 'pile.start' || id === 'pile.stop') && !boundPileMac) {
+          return {
+            ok: false,
+            reason: '尚未绑定常用私桩，请前往「车控 → 连接充电桩」保存常用私桩后再试',
+            forbidden: false,
+          };
+        }
+        const forbidden = isForbiddenId(id, boundPileMac);
         return {
           ok: false,
           reason: forbidden ? '禁止动作：AI 不可执行该车控' : blockReason,
@@ -242,7 +293,7 @@ export function buildToolRegistry(
   const seen = new Set<string>();
   const add = (id: string, label?: string): void => {
     if (seen.has(id)) return;
-    const action = makeAction(id, label ?? COMMAND_LABELS.get(id) ?? id);
+    const action = makeAction(id, label ?? COMMAND_LABELS.get(id) ?? id, boundPileMac);
     if (!action) return;
     seen.add(id);
     actions.push(action);
@@ -263,6 +314,10 @@ export function buildToolRegistry(
   add('sentinel.off');
   add('temp.park');
   add('remote.start');
+  if (boundPileMac) {
+    add('pile.start', '启动私桩充电');
+    add('pile.stop', '停止私桩充电');
+  }
 
   if (caps.quickCool) add('hvac.quickCool');
   if (caps.quickWarm) add('hvac.quickWarm');
@@ -308,7 +363,7 @@ export function buildToolRegistry(
   }
 
   const camera360 = vehicle.equipment?.camera360 === true;
-  if (camera360 && isOwner) {
+  if (camera360 && isOwner && origin !== 'schedule') {
     add('remoteView.open', REMOTE_VIEW_LABELS['remoteView.open']);
     add('remoteView.close', REMOTE_VIEW_LABELS['remoteView.close']);
     add('remoteView.front', REMOTE_VIEW_LABELS['remoteView.front']);
@@ -318,7 +373,12 @@ export function buildToolRegistry(
   }
   // 严禁动作不进入上面的白名单；此处断言防御第三方 COMMANDS 未来污染。
   for (let i = actions.length - 1; i >= 0; i -= 1) {
-    if (classifyCommandRisk(actions[i]!.id) === 'forbidden') actions.splice(i, 1);
+    const id = actions[i]!.id;
+    if (origin === 'schedule' && (id.startsWith('summon.') || id.startsWith('remoteView.'))) {
+      actions.splice(i, 1);
+      continue;
+    }
+    if (classifyCommandRisk(id, { boundPileMac }) === 'forbidden') actions.splice(i, 1);
   }
 
   const actionMap = new Map(actions.map((action) => [action.id, action]));
@@ -343,7 +403,11 @@ export function buildToolRegistry(
         'control_vehicle',
         `执行车辆控制动作。可选动作：${actions
           .map((action) => `${action.id}(${action.label})`)
-          .join('、')}。敏感动作会由系统弹出确认卡，不要伪造确认。`,
+          .join('、')}。敏感动作会由系统弹出确认卡，不要伪造确认。${
+          boundPileMac
+            ? '已绑定常用私桩，可用 pile.start 启动充电、pile.stop 停止充电。'
+            : '当前未绑定常用私桩，如需蓝牙私桩充电请引导用户前往「车控 → 连接充电桩」保存常用私桩。'
+        }`,
         sensitivity.length > 0 ? 'sensitive' : 'low',
         {
           type: 'object',
@@ -447,6 +511,8 @@ export function buildToolRegistry(
     actions,
     tools,
     openAiTools,
+    boundPileMac,
+    pileGuidance,
     getAction(id) {
       return actionMap.get(id);
     },
@@ -459,9 +525,16 @@ export function buildToolRegistry(
       if (!id) {
         return { ok: false, reason: '缺少车控动作名称', forbidden: false };
       }
+      if ((id === 'pile.start' || id === 'pile.stop') && !boundPileMac) {
+        return {
+          ok: false,
+          reason: '尚未绑定常用私桩，请前往「车控 → 连接充电桩」保存常用私桩后再试',
+          forbidden: false,
+        };
+      }
       const action = actionMap.get(id);
       if (!action) {
-        const forbidden = isForbiddenId(id);
+        const forbidden = isForbiddenId(id, boundPileMac);
         return {
           ok: false,
           reason: forbidden ? '禁止动作：AI 不可执行该车控' : '当前车型未配备/不支持该功能',
@@ -498,9 +571,9 @@ function extractActionArgs(args: Record<string, unknown>): Record<string, unknow
   return base;
 }
 
-function isForbiddenId(id: string): boolean {
+function isForbiddenId(id: string, boundPileMac: string | null = null): boolean {
   // 协议分级表是唯一真源：未知/未知前缀均 fail-closed 归 forbidden。
-  return classifyCommandRisk(id) === 'forbidden';
+  return classifyCommandRisk(id, { boundPileMac }) === 'forbidden';
 }
 
 function capabilitiesOf(typeCode: string, actions: RegisteredAction[]): string[] {

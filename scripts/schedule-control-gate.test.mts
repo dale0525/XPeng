@@ -10,6 +10,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { fromHex, toHex } from '../packages/protocol/src/bytes.ts';
+import { createRedactor } from '../packages/protocol/src/diagnostic-log.ts';
+import {
+  __resetScheduleStoreForTest,
+  __setScheduleStoreDepsForTest,
+  appendScheduleLog,
+} from '../apps/mobile/src/core/schedule-store.ts';
+import type { ScheduleRunLog } from '../packages/protocol/src/schedule-contracts.ts';
 import { buildPileCommandFrame } from '../packages/protocol/src/pile-frame.ts';
 import { START_CHARGE_FRAME, STOP_CHARGE_FRAME } from '../packages/protocol/src/pile-session.ts';
 import {
@@ -163,6 +170,7 @@ interface FakePileEnv {
   writeCalls: string[];
   disconnectCalls: string[];
   writeWithOriginCalls: number;
+  writeOrigins: Array<{ mac: string; hex: string; origin: string; allowance: string | null }>;
   mode: 'success' | 'reject-start' | 'reject-stop' | 'hang';
   bridge: PileNative;
   emitter: PileEventEmitter;
@@ -174,45 +182,55 @@ function createFakePileEnv(): FakePileEnv {
   const listeners = new Map<string, Set<(value: unknown) => void>>();
   const startHex = toHex(START_CHARGE_FRAME).toLowerCase();
   const stopHex = toHex(STOP_CHARGE_FRAME).toLowerCase();
+  const processWrite = async (mac: string, hex: string) => {
+    const lower = hex.toLowerCase();
+    env.writeCalls.push(lower);
+    if (env.mode === 'hang') return;
+    if (lower === SESSION_A.write1.toLowerCase()) {
+      env.emitData(mac, SESSION_A.notify1);
+    } else if (lower === SESSION_A.write2.toLowerCase()) {
+      env.emitData(mac, SESSION_A.notify2);
+    } else if (lower === startHex) {
+      if (env.mode === 'reject-start') {
+        env.emitData(mac, rejectAck(3));
+      } else {
+        env.emitData(mac, START_ACK);
+        env.emitData(mac, STATUS_1);
+        env.emitData(mac, STATUS_2);
+      }
+    } else if (lower === stopHex) {
+      if (env.mode === 'reject-stop') {
+        env.emitData(mac, rejectAck(4));
+      } else {
+        env.emitData(mac, STOP_ACK);
+        env.emitData(mac, STATUS_1);
+        env.emitData(mac, STATUS_2);
+      }
+    }
+  };
   const env: FakePileEnv = {
     connectCalls: [],
     writeCalls: [],
     disconnectCalls: [],
     writeWithOriginCalls: 0,
+    writeOrigins: [],
     mode: 'success',
     bridge: {
       async connectProfile(mac: string) {
         env.connectCalls.push(mac);
       },
       async write(mac: string, hex: string) {
-        const lower = hex.toLowerCase();
-        env.writeCalls.push(lower);
-        if (env.mode === 'hang') return;
-        if (lower === SESSION_A.write1.toLowerCase()) {
-          env.emitData(mac, SESSION_A.notify1);
-        } else if (lower === SESSION_A.write2.toLowerCase()) {
-          env.emitData(mac, SESSION_A.notify2);
-        } else if (lower === startHex) {
-          if (env.mode === 'reject-start') {
-            env.emitData(mac, rejectAck(3));
-          } else {
-            env.emitData(mac, START_ACK);
-            env.emitData(mac, STATUS_1);
-            env.emitData(mac, STATUS_2);
-          }
-        } else if (lower === stopHex) {
-          if (env.mode === 'reject-stop') {
-            env.emitData(mac, rejectAck(4));
-          } else {
-            env.emitData(mac, STOP_ACK);
-            env.emitData(mac, STATUS_1);
-            env.emitData(mac, STATUS_2);
-          }
-        }
+        await processWrite(mac, hex);
       },
-      async writeWithOrigin() {
+      async writeWithOrigin(
+        mac: string,
+        hex: string,
+        origin: string,
+        allowance: string | null,
+      ) {
         env.writeWithOriginCalls += 1;
-        throw new Error('schedule pile write must not use writeWithOrigin');
+        env.writeOrigins.push({ mac, hex, origin, allowance });
+        await processWrite(mac, hex);
       },
       async disconnect(mac: string) {
         env.disconnectCalls.push(mac);
@@ -695,7 +713,7 @@ test('human 通道直通且行为不变（含 forbidden/未知指令）', () => 
   });
 });
 
-test('agent 通道零回归：低风险直通、高敏需票、forbidden 持票仍拒、pile 仍硬禁', () => {
+test('agent 通道：低风险直通、高敏需票、forbidden 持票仍拒、已绑桩 pile 合法放行', () => {
   resetControlGate();
   const agentAuth: ControlAuthContext = { origin: 'agent', uid: UID, vin: VIN };
   assert.doesNotThrow(() => assertControlAllowed(agentAuth, 'hvac.on', VIN, 0, { uid: UID }));
@@ -723,23 +741,55 @@ test('agent 通道零回归：低风险直通、高敏需票、forbidden 持票�
     () => assertControlAllowed(agentAuth, 'summon.start', VIN, 0, { uid: UID }),
     'forbidden',
   );
-  // 即使上下文带绑桩 MAC，agent 的 pile.start 仍维持 forbidden（agent 通道未开放）。
+  // 已绑定常用私桩且 MAC 一致时，agent 的 pile.start/stop 合法定级 low。
+  assert.doesNotThrow(() =>
+    assertControlAllowed(agentAuth, 'pile.start', VIN, 0, {
+      uid: UID,
+      boundPileMac: PILE_MAC,
+      mac: PILE_MAC,
+    }),
+  );
+  assert.doesNotThrow(() =>
+    assertControlAllowed(agentAuth, 'pile.stop', VIN, 0, {
+      uid: UID,
+      boundPileMac: PILE_MAC,
+      mac: 'aa-bb-cc-dd-ee-ff',
+    }),
+  );
+  // 未绑桩 / 缺目标 MAC / MAC 不一致 / 非启停命令一律 forbidden（禁止后台盲扫）。
+  expectGateError(
+    () => assertControlAllowed(agentAuth, 'pile.start', VIN, 0, { uid: UID, mac: PILE_MAC }),
+    'forbidden',
+  );
   expectGateError(
     () =>
       assertControlAllowed(agentAuth, 'pile.start', VIN, 0, {
+        uid: UID,
+        boundPileMac: PILE_MAC,
+      }),
+    'forbidden',
+  );
+  expectGateError(
+    () =>
+      assertControlAllowed(agentAuth, 'pile.start', VIN, 0, {
+        uid: UID,
+        boundPileMac: PILE_MAC,
+        mac: OTHER_MAC,
+      }),
+    'forbidden',
+  );
+  expectGateError(
+    () =>
+      assertControlAllowed(agentAuth, 'pile.startCharging', VIN, 0, {
         uid: UID,
         boundPileMac: PILE_MAC,
         mac: PILE_MAC,
       }),
     'forbidden',
   );
-  expectGateError(
-    () => assertControlAllowed(agentAuth, 'pile.startCharging', VIN, 0, { uid: UID }),
-    'forbidden',
-  );
 });
 
-test('agent BLE 出口零回归：pile/summon/ble-v3 渠道零桥调用硬拒', async () => {
+test('agent BLE 出口：已绑桩 pile 走 writeWithOrigin，未绑/不匹配/summon/ble-v3 硬拒', async () => {
   resetControlGate();
   const agentAuth: ControlAuthContext = { origin: 'agent', uid: UID, vin: VIN };
   const calls: string[] = [];
@@ -747,11 +797,20 @@ test('agent BLE 出口零回归：pile/summon/ble-v3 渠道零桥调用硬拒', 
     async write(mac: string, hex: string) {
       calls.push(`write:${mac}:${hex}`);
     },
-    async writeWithOrigin(mac: string, hex: string, origin: string) {
+    async writeWithOrigin(
+      mac: string,
+      hex: string,
+      origin: string,
+      allowance: string | null,
+    ) {
+      assert.equal(origin, 'agent');
+      assert.equal(typeof allowance, 'string');
+      assert.ok((allowance ?? '').length > 0);
       calls.push(`origin:${origin}:${mac}:${hex}`);
     },
   };
 
+  // 未绑桩 / MAC 不匹配 / 非启停动作：零桥调用拒绝。
   await expectAsyncGateError(
     () =>
       performBleWrite({
@@ -765,6 +824,92 @@ test('agent BLE 出口零回归：pile/summon/ble-v3 渠道零桥调用硬拒', 
       }),
     'forbidden',
   );
+  await expectAsyncGateError(
+    () =>
+      performBleWrite({
+        channel: 'pile',
+        bridge,
+        mac: OTHER_MAC,
+        hex: '7e03',
+        auth: agentAuth,
+        boundPileMac: PILE_MAC,
+        commandId: 'pile.start',
+        args: { mac: OTHER_MAC, action: 'start' },
+      }),
+    'forbidden',
+  );
+  await expectAsyncGateError(
+    () =>
+      performBleWrite({
+        channel: 'pile',
+        bridge,
+        mac: PILE_MAC,
+        hex: '7e03',
+        auth: agentAuth,
+        boundPileMac: PILE_MAC,
+        commandId: 'pile.connect',
+        args: { mac: PILE_MAC, action: 'start' },
+      }),
+    'forbidden',
+  );
+  assert.equal(calls.length, 0);
+
+  // 已绑桩 + MAC 一致：走 writeWithOrigin('agent', allowance)，绝不走无鉴权直写。
+  await performBleWrite({
+    channel: 'pile',
+    bridge,
+    mac: PILE_MAC,
+    hex: '7e03',
+    auth: agentAuth,
+    boundPileMac: PILE_MAC,
+    commandId: 'pile.start',
+    vin: VIN,
+    args: { mac: PILE_MAC, action: 'start' },
+  });
+  assert.deepEqual(calls, [`origin:agent:${PILE_MAC}:7e03`]);
+
+  // 操作级句柄：agent + pile 绑桩合法，逐帧领取一次性 allowance 并走 writeWithOrigin。
+  const grant = beginBleOperation({
+    channel: 'pile',
+    auth: agentAuth,
+    boundPileMac: PILE_MAC,
+    commandId: 'pile.stop',
+    mac: PILE_MAC,
+    vin: VIN,
+    args: { mac: PILE_MAC, action: 'stop' },
+    now: BASE_TIME,
+  });
+  assert.equal(grant.origin, 'agent');
+  assert.equal(grant.isAgent, true);
+  const allowance = grant.nextFrameAllowance(BASE_TIME + 1);
+  assert.equal(typeof allowance, 'string');
+  await writeBleOperationFrame(bridge, PILE_MAC, '7e04', grant, BASE_TIME + 1);
+  grant.finish();
+  assert.equal(calls.length, 2);
+  assert.match(calls[1]!, new RegExp(`^origin:agent:${PILE_MAC}:7e04$`));
+
+  // 缺 writeWithOrigin 的旧桥绝不降级直写。
+  const legacyBridge = {
+    async write(mac: string, hex: string) {
+      calls.push(`legacy-write:${mac}:${hex}`);
+    },
+  };
+  await expectAsyncGateError(
+    () =>
+      performBleWrite({
+        channel: 'pile',
+        bridge: legacyBridge,
+        mac: PILE_MAC,
+        hex: '7e05',
+        auth: agentAuth,
+        boundPileMac: PILE_MAC,
+        commandId: 'pile.start',
+        args: { mac: PILE_MAC, action: 'start' },
+      }),
+    'blocked',
+  );
+  assert.equal(calls.length, 2);
+
   await expectAsyncGateError(
     () =>
       performBleWrite({
@@ -795,12 +940,12 @@ test('agent BLE 出口零回归：pile/summon/ble-v3 渠道零桥调用硬拒', 
         channel: 'pile',
         auth: agentAuth,
         commandId: 'pile.start',
+        mac: PILE_MAC,
         vin: VIN,
         args: { mac: PILE_MAC, action: 'start' },
       }),
     'forbidden',
   );
-  assert.equal(calls.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1118,161 @@ test('runPileCommand：桩回执 7f03 01 拒绝时抛错并断开', { skip: !has
   assert.equal(env.listenerCount(), 0);
 });
 
+test('runPileCommand：agent 已绑桩走 writeWithOrigin 且未绑/不匹配 fail-closed', { skip: !hasRegisterHooks }, async () => {
+  resetControlGate();
+  assert.ok(pileModule);
+  const env = createFakePileEnv();
+  const scheduler = createFakeScheduler();
+  const agentAuth = { origin: 'agent', uid: UID, vin: VIN } as const;
+  const result = await pileModule.runPileCommand({
+    mac: 'aa-bb-cc-dd-ee-ff',
+    action: 'start',
+    auth: agentAuth,
+    boundPileMac: PILE_MAC,
+    bridge: env.bridge,
+    emitter: env.emitter,
+    scheduler: scheduler.scheduler,
+    handshakeMaterial: HANDSHAKE,
+  });
+  assert.deepEqual(result, {
+    ok: true,
+    mac: PILE_MAC,
+    action: 'start',
+    commandId: 'pile.start',
+  });
+  assert.ok(env.writeWithOriginCalls >= 1);
+  assert.equal(env.writeOrigins.every((item) => item.origin === 'agent'), true);
+  assert.equal(env.writeOrigins.every((item) => typeof item.allowance === 'string' && item.allowance.length > 0), true);
+  assert.deepEqual(env.disconnectCalls, [PILE_MAC]);
+  assert.equal(env.listenerCount(), 0);
+});
+
+test('日志脱敏：裸坐标正序/逆序均擦除，正常数字不误伤', async () => {
+  __resetScheduleStoreForTest();
+  const map = new Map<string, string>();
+  __setScheduleStoreDepsForTest({
+    storageGet: async (key) => map.get(key) ?? null,
+    storageSet: async (key, value) => {
+      map.set(key, value);
+    },
+    storageRemove: async (key) => {
+      map.delete(key);
+    },
+    now: () => BASE_TIME,
+    createRedactor: () => createRedactor('schedule-coord-test'),
+  });
+  const entry = await appendScheduleLog({
+    id: 'log_coord_1',
+    taskId: 'task_1',
+    taskTitle: '坐标脱敏',
+    mode: 'rule',
+    triggerSource: 'manual',
+    slot: 'coord-slot',
+    status: 'success',
+    steps: [
+      {
+        commandId: 'door.lock',
+        status: 'success',
+        detail:
+          '正序 31.230, 121.473 逆序 121.473, 31.230 以及 121.473，31.230 正常值 12.34, 56.78 与版本 v1.2.3',
+      },
+    ],
+    durationMs: 10,
+    redactedSummary: 'summary 121.473, 31.230 31.230,121.473',
+    skippedReason: '位置 121.473, 31.230',
+    createdAt: BASE_TIME,
+  } as ScheduleRunLog);
+  const serialized = JSON.stringify(entry);
+  assert.equal(serialized.includes('31.230'), false);
+  assert.equal(serialized.includes('121.473'), false);
+  assert.equal(serialized.includes('12.34, 56.78'), true);
+  assert.equal(serialized.includes('v1.2.3'), true);
+  __resetScheduleStoreForTest();
+  __setScheduleStoreDepsForTest(null);
+});
+
+test('R2 N-P1-1：agent ble-v2 禁止 pile.*，consumeControlAuth 缺 MAC 硬拒，schedule 写帧合并 boundPileMac', async () => {
+  resetControlGate();
+  const agentAuth = { origin: 'agent' as const, uid: UID, vin: VIN };
+  for (const commandId of ['pile.start', 'pile.stop'] as const) {
+    await assert.rejects(
+      () =>
+        authorizedBleWrite(
+          {
+            channel: 'ble-v2',
+            auth: agentAuth,
+            commandId,
+            boundPileMac: PILE_MAC,
+            mac: PILE_MAC,
+          },
+          async () => {},
+        ),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        beginBleOperation({
+          channel: 'ble-v2',
+          auth: agentAuth,
+          commandId,
+          boundPileMac: PILE_MAC,
+          mac: PILE_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        consumeControlAuth(agentAuth, commandId, VIN, BASE_TIME, {
+          uid: UID,
+          boundPileMac: PILE_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        consumeControlAuth(agentAuth, commandId, VIN, BASE_TIME, {
+          uid: UID,
+          boundPileMac: PILE_MAC,
+          mac: OTHER_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+  }
+
+  let writes = 0;
+  const args = { mac: PILE_MAC, action: 'start' };
+  await authorizedBleWrite(
+    {
+      channel: 'pile',
+      auth: scheduleAuth(),
+      commandId: 'pile.start',
+      mac: PILE_MAC,
+      args,
+      now: BASE_TIME,
+    },
+    async (allowance) => {
+      assert.equal(allowance, null);
+      writes += 1;
+    },
+  );
+  await authorizedBleWrite(
+    {
+      channel: 'pile',
+      auth: scheduleAuth({ boundPileMac: null }),
+      boundPileMac: PILE_MAC,
+      commandId: 'pile.start',
+      mac: PILE_MAC,
+      args,
+      now: BASE_TIME,
+    },
+    async (allowance) => {
+      assert.equal(allowance, null);
+      writes += 1;
+    },
+  );
+  assert.equal(writes, 2);
+});
+
 test('runPileCommand：缺权限/未绑 MAC/不匹配/非法参数均 fail-closed 且不建链', { skip: !hasRegisterHooks }, async () => {
   resetControlGate();
   assert.ok(pileModule);
@@ -993,7 +1293,7 @@ test('runPileCommand：缺权限/未绑 MAC/不匹配/非法参数均 fail-close
     (error: unknown) =>
       error instanceof pileModule.PileCommandError && error.code === 'E_PERMISSION',
   );
-  // human / agent 上下文均不开放
+  // human 上下文不开放；agent 未带 boundPileMac 时必须 fail-closed 为未绑桩
   await assert.rejects(
     () => pileModule.runPileCommand({ ...base, auth: { origin: 'human' } }),
     (error: unknown) =>
@@ -1006,7 +1306,7 @@ test('runPileCommand：缺权限/未绑 MAC/不匹配/非法参数均 fail-close
         auth: { origin: 'agent', uid: UID, vin: VIN } as unknown as ScheduleControlAuth,
       }),
     (error: unknown) =>
-      error instanceof pileModule.PileCommandError && error.code === 'E_PERMISSION',
+      error instanceof pileModule.PileCommandError && error.code === 'E_UNBOUND_PILE',
   );
   // 未绑定常用私桩 MAC
   await assert.rejects(
