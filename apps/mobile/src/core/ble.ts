@@ -35,6 +35,10 @@ import {
   createNativeBleV2VaultBackend,
 } from './ble-v2-vault';
 import type { BleV2RefreshTrigger } from './ble-v2-refresh-policy';
+import {
+  SCHEDULE_BLE_EVENT_TYPES,
+  type ScheduleBleEventType,
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 
 // W3 会从本模块直接调用这两个签名锁定的导出；effectiveBleEnabled 的单一裁决在协议层，
 // 这里原样转出，保证 App/组件/路由拿到的是同一个门。
@@ -89,6 +93,54 @@ interface BleNative {
 
 const bridge = NativeModules.XpengBle as BleNative;
 const rawBleBridge = bridge;
+
+/** 自动化事件旁路（只读 hook）：BLE 主流程不依赖任何订阅者。 */
+export interface BleAutomationEvent {
+  event: ScheduleBleEventType;
+  occurredAt: number;
+  deviceAddress?: string;
+  vin?: string | null;
+  source?: 'link' | 'proximity' | 'manual';
+}
+
+const bleAutomationListeners = new Set<(event: BleAutomationEvent) => void>();
+const BLE_AUTOMATION_EVENT_TYPES = new Set<string>(SCHEDULE_BLE_EVENT_TYPES);
+
+/** 订阅 BLE 自动化事件；返回幂等反注册函数。监听者异常绝不影响 BLE 主流程。 */
+export function subscribeBleAutomationEvent(
+  listener: (event: BleAutomationEvent) => void,
+): () => void {
+  if (typeof listener !== 'function') return () => {};
+  bleAutomationListeners.add(listener);
+  return () => {
+    bleAutomationListeners.delete(listener);
+  };
+}
+
+function emitBleAutomationEvent(
+  event: ScheduleBleEventType,
+  details: {
+    deviceAddress?: string;
+    vin?: string | null;
+    source?: 'link' | 'proximity' | 'manual';
+  } = {},
+): void {
+  if (!BLE_AUTOMATION_EVENT_TYPES.has(event)) return;
+  const payload: BleAutomationEvent = {
+    event,
+    occurredAt: Date.now(),
+    ...(details.deviceAddress ? { deviceAddress: details.deviceAddress } : {}),
+    ...(details.vin !== undefined ? { vin: details.vin } : {}),
+    ...(details.source ? { source: details.source } : {}),
+  };
+  for (const listener of [...bleAutomationListeners]) {
+    try {
+      listener(payload);
+    } catch {
+      // 只读旁路：订阅者异常不得中断 BLE 状态机。
+    }
+  }
+}
 
 /** 「哪些 WiFi / 地点附近不执行」要的定位与 WiFi 探针，独立原生模块见 XpengWifiLocationModule.kt。 */
 interface WifiLocationNative {
@@ -343,6 +395,7 @@ function logKeepAliveFailure(stage: string, error: unknown): void {
 }
 
 const transport = new NativeBleTransport();
+let lastAutomationLinkMac: string | null = null;
 const link = new BleLink(transport, authMaterialFor, {
   timers: nativeTimers,
   // 握手/指令回执超时也必须原生计时：后台 JS setTimeout 停摆会让 execute() 永久挂起。
@@ -360,6 +413,21 @@ const link = new BleLink(transport, authMaterialFor, {
   },
   onStateChange: (state) => {
     if (state.kind === 'connected') {
+      if (lastAutomationLinkMac !== state.mac) {
+        if (lastAutomationLinkMac) {
+          emitBleAutomationEvent('disconnected', {
+            deviceAddress: lastAutomationLinkMac,
+            vin: holdTarget?.vin ?? currentVehicleVin,
+            source: 'link',
+          });
+        }
+        lastAutomationLinkMac = state.mac;
+        emitBleAutomationEvent('connected', {
+          deviceAddress: state.mac,
+          vin: holdTarget?.vin ?? currentVehicleVin,
+          source: 'link',
+        });
+      }
       syncKeepAlive();
       // 任何途径建连成功后都必须停扫描并开连接态探针。
       //
@@ -370,12 +438,30 @@ const link = new BleLink(transport, authMaterialFor, {
       // 用户站在车旁 0 个有效 RSSI，只能手动解锁。
       void onLinkEstablished(state.mac);
     } else if (state.kind === 'backoff') {
+      if (lastAutomationLinkMac) {
+        const disconnectedMac = lastAutomationLinkMac;
+        lastAutomationLinkMac = null;
+        emitBleAutomationEvent('disconnected', {
+          deviceAddress: disconnectedMac,
+          vin: holdTarget?.vin ?? currentVehicleVin,
+          source: 'link',
+        });
+      }
       // 首次尝试就失败说明「从来没连上」，与「连着又掉了」是两回事：人离车几十米时
       // 每次都落在前一种，写「已断开」会让用户以为刚才还连着。
       void bridge.updateKeepAlive(
         state.attempts <= 1 ? '未发现车辆蓝牙，正在重试' : '连接已断开，正在重连',
       );
     } else if (state.kind === 'idle') {
+      if (lastAutomationLinkMac) {
+        const disconnectedMac = lastAutomationLinkMac;
+        lastAutomationLinkMac = null;
+        emitBleAutomationEvent('disconnected', {
+          deviceAddress: disconnectedMac,
+          vin: holdTarget?.vin ?? currentVehicleVin,
+          source: 'link',
+        });
+      }
       // 后台只扫描时连接本来就不该存在（release 必然报 idle），此时服务是扫描的载体，
       // 停了它后台判距立刻失效、进程也会被当普通后台进程回收。只有开关也关着才停服务。
       if (!scanFeatureActive()) void bridge.stopKeepAlive();
@@ -1730,6 +1816,12 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
   // 车端回了非 200 且非 163（163 = 已动作但语义未定）：落一条 ack 回退诊断。
   if (ack.code !== 200 && ack.code !== 163) {
     diagBleFallback({ reason: 'ack', elapsedMs: Date.now() - startedAt });
+  } else if (commandCode === 1 || commandCode === 2) {
+    emitBleAutomationEvent(commandCode === 1 ? 'unlock' : 'lock', {
+      deviceAddress: context.mac,
+      vin,
+      source: 'manual',
+    });
   }
   return ack;
 }
@@ -2391,6 +2483,11 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
     }
     void bridge.logProximity(`action=${action} ok${attempt > 1 ? ` (retry ${attempt - 1})` : ''}`);
     markActionLockSettling(action);
+    emitBleAutomationEvent(action === 'unlock' ? 'auto_unlock' : 'auto_lock', {
+      ...(mac ? { deviceAddress: mac } : {}),
+      vin,
+      source: 'proximity',
+    });
   } catch (error) {
     if (safetyAbort !== null) {
       cancelledReason = safetyAbort;
@@ -2477,6 +2574,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
       void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
       // 同上：云端锁成功也要立刻清缓存并进入沉降窗，否则会连续重复下发。
       markActionLockSettling('lock');
+      emitBleAutomationEvent('auto_lock', { ...(mac ? { deviceAddress: mac } : {}), vin, source: 'proximity' });
       // 云端兜底成功也是操作成功：executeV2 失败时留下的 operationError 不清，
       // uiState() 会恒返回 phase:'error'，走远后蓝牙状态一直显示「异常」。
       operationError = undefined;
@@ -2622,6 +2720,11 @@ async function runProximityAction(action: ProximityAction, triggerRssi: number |
       void bridge.logProximity('action=lock ok (cloud first)');
       void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
       markActionLockSettling('lock');
+      emitBleAutomationEvent('auto_lock', {
+        ...(proximityMac ? { deviceAddress: proximityMac } : {}),
+        vin,
+        source: 'proximity',
+      });
       operationError = undefined;
       publishState();
       if (proximityRun === run) proximityBusy = false;
@@ -2949,6 +3052,11 @@ function feedProximity(rssi: number | null, scanHits?: number): void {
       void bridge.logProximity(`unlock suppressed: in-car locked (${why}) rssi=${rssi}`);
     } else {
       logProximityTrigger(action, rssi);
+      emitBleAutomationEvent(action === 'unlock' ? 'near' : 'leave', {
+        ...(proximityMac ? { deviceAddress: proximityMac } : {}),
+        vin: proximityVin,
+        source: 'proximity',
+      });
       void runProximityAction(action, typeof rssi === 'number' ? rssi : null);
     }
   }

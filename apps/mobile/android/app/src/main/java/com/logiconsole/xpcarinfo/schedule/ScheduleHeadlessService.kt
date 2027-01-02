@@ -73,6 +73,10 @@ class ScheduleHeadlessService : HeadlessJsTaskService() {
             )
             putString("vin", source.getStringExtra(EXTRA_VIN)?.trim().orEmpty())
             putString("uid", source.getStringExtra(EXTRA_UID)?.trim().orEmpty())
+            val triggerId = source.getStringExtra(EXTRA_TRIGGER_ID)?.trim().orEmpty()
+            if (triggerId.isNotEmpty()) putString("triggerId", triggerId)
+            val eventId = source.getStringExtra(EXTRA_EVENT_ID)?.trim().orEmpty()
+            if (eventId.isNotEmpty()) putString("eventId", eventId)
             val token = source.getStringExtra(EXTRA_TOKEN)
             if (!token.isNullOrEmpty()) putString("token", token)
             val enqueuedAt = source.getLongExtra(EXTRA_ENQUEUED_AT, 0L)
@@ -113,6 +117,8 @@ class ScheduleHeadlessService : HeadlessJsTaskService() {
         const val EXTRA_TASK_ID = "xpeng.schedule.taskId"
         const val EXTRA_SLOT = "xpeng.schedule.slot"
         const val EXTRA_TRIGGER_SOURCE = "xpeng.schedule.triggerSource"
+        const val EXTRA_TRIGGER_ID = "xpeng.schedule.triggerId"
+        const val EXTRA_EVENT_ID = "xpeng.schedule.eventId"
         const val EXTRA_VIN = "xpeng.schedule.vin"
         const val EXTRA_UID = "xpeng.schedule.uid"
         const val EXTRA_TOKEN = "xpeng.schedule.token"
@@ -128,6 +134,8 @@ class ScheduleHeadlessService : HeadlessJsTaskService() {
                 putExtra(EXTRA_TASK_ID, payload.taskId)
                 putExtra(EXTRA_SLOT, payload.slot)
                 putExtra(EXTRA_TRIGGER_SOURCE, payload.triggerSource)
+                if (!payload.triggerId.isNullOrBlank()) putExtra(EXTRA_TRIGGER_ID, payload.triggerId)
+                if (!payload.eventId.isNullOrBlank()) putExtra(EXTRA_EVENT_ID, payload.eventId)
                 putExtra(EXTRA_VIN, payload.vin)
                 putExtra(EXTRA_UID, payload.uid)
                 if (!payload.token.isNullOrEmpty()) putExtra(EXTRA_TOKEN, payload.token)

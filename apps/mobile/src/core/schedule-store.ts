@@ -17,6 +17,10 @@ import {
 import {
   SCHEDULE_LOG_RETENTION_DAYS,
   SCHEDULE_MAX_LOGS,
+  SCHEDULE_TRIGGER_SOURCES,
+  encodeScheduleSlotKeyV1,
+  encodeScheduleSlotKeyV2,
+  isValidLegacyScheduleAlarmTaskId,
   normalizePileMac,
   normalizeSchedulePolicy,
   sanitizeSchedulePendingArgs,
@@ -30,7 +34,13 @@ import {
   type ScheduleTask,
   type ScheduleTriggerSource,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
+import { validateConditionExprJson, validateTriggerExprJson } from '@xpeng/protocol/src/schedule-expr.ts';
 import { StorageKey } from './storage-keys.ts';
+import {
+  SCHEDULE_DEFAULT_TRIGGER_ID,
+  normalizeScheduleGuards,
+  normalizeScheduleTask,
+} from './schedule-normalize.ts';
 import { nextCronTriggerAt, parseCronExpression } from '../ui/schedule/schedule-cron.ts';
 
 /** 定时任务存储/校验错误（稳定 code 供 UI/日志分流）。 */
@@ -325,16 +335,47 @@ export async function setBoundPileMac(mac: string | null | undefined): Promise<s
 // 定时任务 CRUD
 // ---------------------------------------------------------------------------
 
-function parseTasks(raw: string | null): ScheduleTask[] {
+interface ParsedTasks {
+  tasks: ScheduleTask[];
+  changed: boolean;
+  /** 仅当原始数组所有条目都合法解析时才允许读路径回写，避免损坏条目被截断抹除。 */
+  allValid: boolean;
+}
+
+/** 键序无关的稳定序列化，避免仅键顺序差异触发无意义回写。 */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort();
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** 反序列化时逐条懒迁移旧结构；非法/损坏条目仅在内存跳过，不触发磁盘回写。 */
+function parseTasks(raw: string | null): ParsedTasks {
   const parsed = parseJson(raw);
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter(
-    (item): item is ScheduleTask =>
-      !!item &&
-      typeof item === 'object' &&
-      typeof (item as ScheduleTask).id === 'string' &&
-      ((item as ScheduleTask).mode === 'rule' || (item as ScheduleTask).mode === 'agent'),
-  );
+  if (!Array.isArray(parsed)) return { tasks: [], changed: false, allValid: false };
+  const tasks: ScheduleTask[] = [];
+  let changed = false;
+  let allValid = true;
+  for (const item of parsed) {
+    const normalized = normalizeScheduleTask(item);
+    if (!normalized) {
+      allValid = false;
+      continue;
+    }
+    if (stableStringify(normalized) !== stableStringify(item)) changed = true;
+    tasks.push(normalized);
+  }
+  return { tasks, changed, allValid };
 }
 
 function validateTask(task: ScheduleTask, now: number): void {
@@ -344,11 +385,36 @@ function validateTask(task: ScheduleTask, now: number): void {
   if (typeof task.id !== 'string' || !task.id.trim()) {
     throw new ScheduleStoreError('E_INVALID_TASK', '定时任务缺少 id');
   }
+  if (!isValidLegacyScheduleAlarmTaskId(task.id)) {
+    throw new ScheduleStoreError('E_INVALID_TASK', '定时任务 id 不得使用 alarms.v2: 保留前缀');
+  }
   const rawMode = (task as { mode?: unknown }).mode;
   if (rawMode !== 'rule' && rawMode !== 'agent') {
     throw new ScheduleStoreError('E_INVALID_TASK', `定时任务模式非法：${String(rawMode)}`);
   }
   validateTaskTrigger(task.trigger, now);
+  const rawTask = task as unknown as Record<string, unknown>;
+  if (rawTask.triggerExpr !== undefined) {
+    const triggerExpr = validateTriggerExprJson(rawTask.triggerExpr);
+    if (!triggerExpr.ok) {
+      throw new ScheduleStoreError(
+        'E_INVALID_TRIGGER',
+        `${triggerExpr.code}：${triggerExpr.message}`,
+      );
+    }
+  }
+  if (rawTask.guards !== undefined && normalizeScheduleGuards(rawTask.guards) === null) {
+    throw new ScheduleStoreError('E_INVALID_TASK', '定时任务 guards 结构非法');
+  }
+  if (rawTask.conditionExpr !== undefined) {
+    const conditionExpr = validateConditionExprJson(rawTask.conditionExpr);
+    if (!conditionExpr.ok) {
+      throw new ScheduleStoreError(
+        'E_INVALID_TASK',
+        `限制条件结构非法（${conditionExpr.code}）：${conditionExpr.message}`,
+      );
+    }
+  }
   if (task.mode === 'rule') {
     if (!Array.isArray(task.actions)) {
       throw new ScheduleStoreError('E_INVALID_TASK', '固定规则缺少动作列表');
@@ -429,7 +495,17 @@ export async function listScheduleTasks(): Promise<ScheduleTask[]> {
 }
 
 async function listScheduleTasksInner(): Promise<ScheduleTask[]> {
-  return parseTasks(await safeGet(StorageKey.scheduleTasks));
+  const raw = await safeGet(StorageKey.scheduleTasks);
+  const { tasks, changed, allValid } = parseTasks(raw);
+  if (changed && allValid && raw !== null) {
+    // 懒迁移：仅在所有条目均合法且确实发生归一化补全时回写；写失败不阻塞读取。
+    try {
+      await writeSet(StorageKey.scheduleTasks, JSON.stringify(tasks));
+    } catch {
+      // 保持内存中的归一化结果，下一次成功写入时再落盘。
+    }
+  }
+  return tasks;
 }
 
 /** 按 id 读取单条定时任务。 */
@@ -445,7 +521,11 @@ export async function saveScheduleTask(task: ScheduleTask): Promise<ScheduleTask
   return runExclusive(async () => {
     const now = runtime().now();
     validateTask(task, now);
-    const stored = JSON.parse(JSON.stringify(task)) as ScheduleTask;
+    const normalized = normalizeScheduleTask(task);
+    if (!normalized) {
+      throw new ScheduleStoreError('E_INVALID_TASK', '定时任务结构非法');
+    }
+    const stored = JSON.parse(JSON.stringify(normalized)) as ScheduleTask;
     if (!Number.isFinite(stored.createdAt)) stored.createdAt = now;
     if (!Number.isFinite(stored.updatedAt)) stored.updatedAt = now;
     const tasks = await listScheduleTasksInner();
@@ -481,9 +561,39 @@ export async function deleteScheduleTask(id: string): Promise<boolean> {
 
 const SLOT_RETENTION_MS = SCHEDULE_LOG_RETENTION_DAYS * 24 * 3600_000;
 
-/** 无碰撞槽位键：`JSON.stringify([taskId, slot, vin])`（消除 `|` 拼接歧义）。 */
-function slotKey(taskId: string, slot: string, vin: string): string {
-  return JSON.stringify([taskId, slot, vin]);
+/** 无碰撞槽位键：无 triggerId 保持旧 3 元组；有 triggerId 使用 T0 同构 4 元组。 */
+function slotKey(
+  taskId: string,
+  slot: string,
+  vin: string,
+  triggerId?: string | null,
+): string {
+  const id = typeof triggerId === 'string' ? triggerId.trim() : '';
+  if (id) {
+    return (
+      encodeScheduleSlotKeyV2({ taskId, slot, vin, triggerId: id }) ??
+      JSON.stringify([taskId, slot, vin, id])
+    );
+  }
+  return (
+    encodeScheduleSlotKeyV1({ taskId, slot, vin }) ??
+    JSON.stringify([taskId, slot, vin])
+  );
+}
+
+/** 旧 3 元组与 `default` 4 元组双向兼容：同一任务的缺省触发器不得双键重复触发。 */
+function compatSlotKeys(
+  taskId: string,
+  slot: string,
+  vin: string,
+  triggerId?: string | null,
+): string[] {
+  const primary = slotKey(taskId, slot, vin, triggerId);
+  const trimmed = typeof triggerId === 'string' ? triggerId.trim() : '';
+  if (trimmed && trimmed !== SCHEDULE_DEFAULT_TRIGGER_ID) return [primary];
+  const legacy = slotKey(taskId, slot, vin);
+  const defaultV2 = slotKey(taskId, slot, vin, SCHEDULE_DEFAULT_TRIGGER_ID);
+  return [...new Set([primary, legacy, defaultV2])];
 }
 
 /** 任务更新是否影响在途授权（禁用 / 模式 / 动作 / 提示词变化）。 */
@@ -518,16 +628,21 @@ export async function claimScheduleSlot(input: {
   taskId: string;
   slot: string;
   vin: string;
+  triggerId?: string;
 }): Promise<boolean> {
   return runExclusive(async () => {
     const now = runtime().now();
     const slots = parseSlots(await safeGet(StorageKey.scheduleSlots));
-    const key = slotKey(String(input.taskId), String(input.slot), String(input.vin));
+    const taskId = String(input.taskId);
+    const slot = String(input.slot);
+    const vin = String(input.vin);
+    const key = slotKey(taskId, slot, vin, input.triggerId);
+    const compatKeys = compatSlotKeys(taskId, slot, vin, input.triggerId);
     const cutoff = now - SLOT_RETENTION_MS;
     for (const [existingKey, claimedAt] of Object.entries(slots)) {
       if (claimedAt < cutoff) delete slots[existingKey];
     }
-    if (slots[key] !== undefined) return false;
+    if (compatKeys.some((candidate) => slots[candidate] !== undefined)) return false;
     slots[key] = now;
     await writeSet(StorageKey.scheduleSlots, JSON.stringify(slots));
     return true;
@@ -539,12 +654,18 @@ export async function isScheduleSlotClaimed(input: {
   taskId: string;
   slot: string;
   vin: string;
+  triggerId?: string;
 }): Promise<boolean> {
   return runExclusive(async () => {
     const now = runtime().now();
     const slots = parseSlots(await safeGet(StorageKey.scheduleSlots));
-    const claimedAt = slots[slotKey(String(input.taskId), String(input.slot), String(input.vin))];
-    return claimedAt !== undefined && claimedAt >= now - SLOT_RETENTION_MS;
+    const taskId = String(input.taskId);
+    const slot = String(input.slot);
+    const vin = String(input.vin);
+    return compatSlotKeys(taskId, slot, vin, input.triggerId).some((candidate) => {
+      const claimedAt = slots[candidate];
+      return claimedAt !== undefined && claimedAt >= now - SLOT_RETENTION_MS;
+    });
   });
 }
 
@@ -633,7 +754,10 @@ function normalizeMode(raw: unknown): ScheduleMode {
 }
 
 function normalizeTriggerSource(raw: unknown): ScheduleTriggerSource {
-  return raw === 'alarm' || raw === 'external' || raw === 'manual' ? raw : 'manual';
+  return typeof raw === 'string' &&
+    (SCHEDULE_TRIGGER_SOURCES as readonly string[]).includes(raw)
+    ? (raw as ScheduleTriggerSource)
+    : 'manual';
 }
 
 /** 白名单重建 + 全字段脱敏：任何多余字段一律丢弃，绝不落盘明文敏感信息。 */
@@ -669,6 +793,9 @@ function buildLogEntry(input: ScheduleRunLog, now: number): ScheduleRunLog {
         ? input.createdAt
         : now,
   };
+  if (typeof input.triggerId === 'string' && input.triggerId.trim()) {
+    entry.triggerId = redactText(input.triggerId.trim());
+  }
   if (input.skippedReason !== undefined) entry.skippedReason = redactText(input.skippedReason);
   if (input.errorCode !== undefined) entry.errorCode = redactText(input.errorCode);
   if (input.pendingAction !== undefined) entry.pendingAction = redactText(input.pendingAction);

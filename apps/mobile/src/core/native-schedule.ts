@@ -534,6 +534,20 @@ export async function consumePendingDeepLink(): Promise<SchedulePendingDeepLink 
 
 // ── Wave 1/2 预留桥接：eventHistory / poll / phone / ble ──────────────────────
 
+/** 解析手机本地事件原生模块（独立 `XpengPhoneEvent`，缺失时安全 no-op 回退）。 */
+export function resolvePhoneEventNative(): ScheduleNativeModule | null {
+  if (nativeResolverOverride) return nativeResolverOverride();
+  try {
+    if (typeof require !== 'function') return null;
+    const rn = require('react-native') as {
+      NativeModules?: { XpengPhoneEvent?: ScheduleNativeModule };
+    };
+    return rn.NativeModules?.XpengPhoneEvent ?? null;
+  } catch {
+    return null;
+  }
+}
+
 const EMPTY_EVENT_HISTORY_PAGE: ScheduleEventHistoryPage = {
   schemaVersion: SCHEDULE_EVENT_HISTORY_SCHEMA,
   entries: [],
@@ -809,7 +823,7 @@ export async function getPollStatus(): Promise<SchedulePollStatus> {
 
 /** 检查手机本地事件所需权限；原生缺失或权限名非法时安全返回 false。 */
 export async function checkPhonePermission(permission: SchedulePhonePermission): Promise<boolean> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod || typeof mod.checkPhonePermission !== 'function') return false;
   if (permission !== 'notifications' && permission !== 'location' && permission !== 'bluetooth') {
     return false;
@@ -825,7 +839,7 @@ export async function checkPhonePermission(permission: SchedulePhonePermission):
 export async function getPhonePermissionStatus(
   permission: SchedulePhonePermission,
 ): Promise<SchedulePhonePermissionStatus> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod) return { granted: false, status: 'unsupported' };
   if (permission !== 'notifications' && permission !== 'location' && permission !== 'bluetooth') {
     return { granted: false, status: 'unsupported' };
@@ -882,7 +896,7 @@ function normalizePairedBluetoothDevices(raw: unknown): SchedulePairedBluetoothD
 
 /** 读取已配对蓝牙设备列表；原生缺失时返回空数组。 */
 export async function getPairedBluetoothDevices(): Promise<SchedulePairedBluetoothDevice[]> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod || typeof mod.getPairedBluetoothDevices !== 'function') return [];
   try {
     return normalizePairedBluetoothDevices(await mod.getPairedBluetoothDevices());
@@ -893,7 +907,7 @@ export async function getPairedBluetoothDevices(): Promise<SchedulePairedBluetoo
 
 /** 读取已配对蓝牙设备并返回结构化权限/降级状态。 */
 export async function getPairedBluetoothDevicesWithStatus(): Promise<SchedulePairedBluetoothDevicesResult> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod) return { status: 'unsupported', devices: [] };
   if (typeof mod.getPairedBluetoothDevicesWithStatus !== 'function') {
     return { status: 'unsupported', devices: [] };
@@ -924,7 +938,7 @@ export async function getPairedBluetoothDevicesWithStatus(): Promise<SchedulePai
 export async function startPhoneEventListener(
   config: SchedulePhoneEventListenerConfig = {},
 ): Promise<boolean> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod || typeof mod.startPhoneEventListener !== 'function') return false;
   if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
   const payload: SchedulePhoneEventListenerConfig = {
@@ -995,7 +1009,7 @@ export async function startPhoneEventListener(
 
 /** 停止手机本地事件监听；原生缺失时安全返回 false。 */
 export async function stopPhoneEventListener(): Promise<boolean> {
-  const mod = resolveScheduleNative();
+  const mod = resolvePhoneEventNative();
   if (!mod || typeof mod.stopPhoneEventListener !== 'function') return false;
   try {
     return Boolean(await mod.stopPhoneEventListener());

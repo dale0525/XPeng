@@ -25,6 +25,7 @@ object ScheduleAlarmScheduler {
     const val MODE_FAILED = "failed"
     const val MODE_SKIPPED = "skipped"
     const val EXTRA_TASK_ID = "xpeng.schedule.taskId"
+    const val EXTRA_TRIGGER_ID = "xpeng.schedule.triggerId"
     const val EXTRA_SLOT = "xpeng.schedule.slot"
     const val EXTRA_TRIGGER_AT = "xpeng.schedule.triggerAt"
     private const val TAG = "XPSchedule"
@@ -52,7 +53,7 @@ object ScheduleAlarmScheduler {
         val kind = ScheduleTime.normalizeKind(entry.triggerKind)
         // 双保险：once 已停用，绝不排程，直接取消旧闹钟。
         if (kind == ScheduleTime.KIND_ONCE) {
-            cancel(appCtx, entry.taskId)
+            cancel(appCtx, entry.taskId, entry.triggerId)
             return ScheduleScheduleResult(false, MODE_SKIPPED, "once_disabled")
         }
         var target = entry
@@ -63,7 +64,7 @@ object ScheduleAlarmScheduler {
             val afterMillis = if (entry.triggerAt > 0L) maxOf(now, entry.triggerAt - 1L) else now
             val next = ScheduleCron.nextTriggerAt(entry.cronExpr, afterMillis, zone)
             if (next == null) {
-                cancel(appCtx, entry.taskId)
+                cancel(appCtx, entry.taskId, entry.triggerId)
                 return ScheduleScheduleResult(false, MODE_SKIPPED, ScheduleCron.E_CRON_NO_OCCURRENCE)
             }
             target = entry.copy(
@@ -97,23 +98,64 @@ object ScheduleAlarmScheduler {
         }
     }
 
-    fun cancel(ctx: Context, taskId: String) {
+    /** 取消某任务的全部触发器闹钟；传 triggerId 只取消对应复合键闹钟。 */
+    fun cancel(ctx: Context, taskId: String, triggerId: String? = null) {
         val appCtx = ctx.applicationContext ?: ctx
+        val ids = resolveCancelTriggerIds(appCtx, taskId, triggerId)
         val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val intent = Intent(appCtx, ScheduleAlarmReceiver::class.java).apply {
-            action = ACTION_TRIGGER
-            data = alarmUri(taskId)
+        for (id in ids) {
+            val intent = Intent(appCtx, ScheduleAlarmReceiver::class.java).apply {
+                action = ACTION_TRIGGER
+                data = alarmUri(taskId)
+                if (id != ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) data = alarmUri(taskId, id)
+            }
+            val pi = PendingIntent.getBroadcast(
+                appCtx,
+                requestCode(taskId, id),
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (pi != null) {
+                am.cancel(pi)
+                pi.cancel()
+            }
         }
-        val pi = PendingIntent.getBroadcast(
-            appCtx,
-            requestCode(taskId),
-            intent,
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-        )
-        if (pi != null) {
-            am.cancel(pi)
-            pi.cancel()
+    }
+
+    private fun resolveCancelTriggerIds(
+        appCtx: Context,
+        taskId: String,
+        triggerId: String?,
+    ): List<String> = resolveCancelTriggerIds(taskId, triggerId) {
+        ScheduleStore.get(appCtx).listAlarms()
+    }
+
+    /** 纯逻辑：给定当前闹钟表，计算需要取消的全部 triggerId（测试可注入）。 */
+    internal fun resolveCancelTriggerIds(
+        taskId: String,
+        triggerId: String?,
+        alarms: () -> List<ScheduleAlarmEntry>,
+    ): List<String> {
+        if (triggerId != null) return listOf(ScheduleAlarmKeys.normalizeTriggerId(triggerId))
+        val ids = runCatching {
+            alarms()
+                .filter { it.taskId == taskId }
+                .map { it.triggerId }
+                .distinct()
+        }.getOrDefault(emptyList())
+        return ids.ifEmpty { listOf(ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) }
+    }
+
+    /** 消费升级迁移丢弃的旧 once 任务 id，逐个取消其系统 PendingIntent。 */
+    internal fun cancelDroppedOnceAlarms(
+        store: ScheduleStore,
+        cancelTask: (String) -> Unit,
+    ): List<String> {
+        val ids = runCatching { store.consumeDroppedOnceTaskIds() }.getOrDefault(emptyList())
+        for (taskId in ids) {
+            runCatching { cancelTask(taskId) }
         }
+        return ids
     }
 
     /** 重启后重载所有启用任务；已过期的一次性任务跳过，周期任务推进到下一次。 */
@@ -121,20 +163,23 @@ object ScheduleAlarmScheduler {
         val appCtx = ctx.applicationContext ?: ctx
         val store = ScheduleStore.get(appCtx)
         val now = System.currentTimeMillis()
+        // 先读一次触发 v1→v2 迁移，确保丢弃的旧 once id 已持久化后再消费并取消。
+        val alarms = store.listAlarms()
+        cancelDroppedOnceAlarms(store) { taskId -> cancel(appCtx, taskId) }
         var exact = 0
         var inexact = 0
         var failed = 0
         var skipped = 0
-        for (entry in store.listAlarms()) {
+        for (entry in alarms) {
             if (!entry.enabled) {
                 skipped += 1
                 continue
             }
             val kind = ScheduleTime.normalizeKind(entry.triggerKind)
-            // 双保险：存量 once 任务绝不排程，清理并取消旧闹钟。
+            // 双保险：存量 once 任务绝不排程，先取消旧闹钟再清理。
             if (kind == ScheduleTime.KIND_ONCE) {
-                store.removeAlarm(entry.taskId)
-                cancel(appCtx, entry.taskId)
+                cancel(appCtx, entry.taskId, entry.triggerId)
+                store.removeAlarm(entry.taskId, entry.triggerId)
                 skipped += 1
                 continue
             }
@@ -142,8 +187,8 @@ object ScheduleAlarmScheduler {
                 val zone = ZoneId.systemDefault()
                 val next = ScheduleCron.nextTriggerAt(entry.cronExpr, now, zone)
                 if (next == null) {
-                    store.removeAlarm(entry.taskId)
-                    cancel(appCtx, entry.taskId)
+                    cancel(appCtx, entry.taskId, entry.triggerId)
+                    store.removeAlarm(entry.taskId, entry.triggerId)
                     skipped += 1
                     continue
                 }
@@ -157,16 +202,16 @@ object ScheduleAlarmScheduler {
                 if (ScheduleTime.isRecurring(entry.triggerKind)) {
                     val next = ScheduleAlarmPlanner.nextEntry(entry, now)
                     if (next == null) {
-                        store.removeAlarm(entry.taskId)
-                        cancel(appCtx, entry.taskId)
+                        cancel(appCtx, entry.taskId, entry.triggerId)
+                        store.removeAlarm(entry.taskId, entry.triggerId)
                         skipped += 1
                         continue
                     }
                     store.upsertAlarm(next)
                     next
                 } else {
-                    store.removeAlarm(entry.taskId)
-                    cancel(appCtx, entry.taskId)
+                    cancel(appCtx, entry.taskId, entry.triggerId)
+                    store.removeAlarm(entry.taskId, entry.triggerId)
                     skipped += 1
                     continue
                 }
@@ -251,23 +296,47 @@ object ScheduleAlarmScheduler {
     }
 
     private fun triggerPendingIntent(ctx: Context, entry: ScheduleAlarmEntry): PendingIntent {
+        val triggerId = ScheduleAlarmKeys.normalizeTriggerId(entry.triggerId)
         val intent = Intent(ctx, ScheduleAlarmReceiver::class.java).apply {
             action = ACTION_TRIGGER
             data = alarmUri(entry.taskId)
+            if (triggerId != ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) {
+                data = alarmUri(entry.taskId, triggerId)
+            }
             putExtra(EXTRA_TASK_ID, entry.taskId)
+            putExtra(EXTRA_TRIGGER_ID, triggerId)
             putExtra(EXTRA_SLOT, entry.slot)
             putExtra(EXTRA_TRIGGER_AT, entry.triggerAt)
         }
         return PendingIntent.getBroadcast(
             ctx,
-            requestCode(entry.taskId),
+            requestCode(entry.taskId, triggerId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
 
-    /** 唯一 data URI：彻底避免 taskId.hashCode() 碰撞导致两个闹钟互相覆盖。 */
     private fun alarmUri(taskId: String): Uri = Uri.parse("xpeng-internal://alarm/${Uri.encode(taskId)}")
 
-    private fun requestCode(taskId: String): Int = (taskId.hashCode() xor 0x5300) and 0x7fffffff
+    /** 复合键 data URI：同任务不同触发器互不覆盖；缺省 triggerId 保持旧 URI 兼容。 */
+    internal fun alarmUri(taskId: String, triggerId: String?): Uri {
+        val normalized = ScheduleAlarmKeys.normalizeTriggerId(triggerId)
+        val base = alarmUri(taskId)
+        return if (normalized == ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) {
+            base
+        } else {
+            base.buildUpon().appendQueryParameter("triggerId", normalized).build()
+        }
+    }
+
+    /** 复合键 requestCode：缺省 triggerId 保持旧 taskId 派生值以兼容存量 PendingIntent。 */
+    internal fun requestCode(taskId: String, triggerId: String?): Int {
+        val normalized = ScheduleAlarmKeys.normalizeTriggerId(triggerId)
+        val material = if (normalized == ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) {
+            taskId
+        } else {
+            ScheduleAlarmKeys.compositeKey(taskId, normalized)
+        }
+        return (material.hashCode() xor 0x5300) and 0x7fffffff
+    }
 }
