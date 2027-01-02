@@ -442,6 +442,10 @@ export interface StreamChatRequest {
   messages: OpenAiChatMessage[];
   tools?: OpenAiToolDefinition[];
   toolChoice?: 'auto' | 'none' | { type: 'function'; function: { name: string } };
+  /** 可选采样温度；未提供时不写入请求体。 */
+  temperature?: number;
+  /** 可选输出 token 上限（透传为 max_tokens）；未提供时不写入请求体。 */
+  maxTokens?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   onOpen?: (status: number, contentType: string) => void;
@@ -860,6 +864,7 @@ export interface BuildChatRequestBodyInput {
   reasoningEffort: AiReasoningEffort;
   tools?: OpenAiToolDefinition[];
   toolChoice?: StreamChatRequest['toolChoice'];
+  temperature?: number;
   maxTokens?: number;
 }
 
@@ -872,6 +877,7 @@ export function buildChatRequestBody(input: BuildChatRequestBodyInput): Record<s
     stream: input.stream,
   };
   if (effort !== 'none') body.reasoning_effort = effort;
+  if (input.temperature !== undefined) body.temperature = input.temperature;
   if (input.maxTokens !== undefined) body.max_tokens = input.maxTokens;
   if (input.tools && input.tools.length > 0) {
     body.tools = input.tools;
@@ -978,6 +984,8 @@ export function createOpenAiClient(deps: OpenAiClientDeps = {}): OpenAiClient {
       reasoningEffort: cfg.reasoningEffort,
       ...(request.tools ? { tools: request.tools } : {}),
       ...(request.toolChoice ? { toolChoice: request.toolChoice } : {}),
+      ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+      ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
     });
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
