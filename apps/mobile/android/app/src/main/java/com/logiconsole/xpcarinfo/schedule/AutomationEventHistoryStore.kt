@@ -1,5 +1,6 @@
 package com.logiconsole.xpcarinfo.schedule
 
+import android.content.Context
 import android.content.SharedPreferences
 import com.logiconsole.xpcarinfo.net.adbdiscover.MiniJson
 import java.util.concurrent.locks.ReentrantLock
@@ -98,14 +99,14 @@ class AutomationEventHistoryStore(
     /** 写入/清空持久化游标；不允许回退到更早游标（回退返回 false）。 */
     fun setCursor(cursor: Cursor?): Boolean = guarded(false) { setCursorLocked(cursor) }
 
-    /** 清空事件历史与游标。 */
+    /** 清空事件历史与游标；任一半失败且仍可读即 fail-closed 返回 false。 */
     fun clear(): Boolean = guarded(false) {
         try {
             val removedEvents = storage.remove(KEY_EVENTS)
             val removedCursor = storage.remove(KEY_CURSOR)
-            removedEvents || removedCursor || (
-                storage.getString(KEY_EVENTS) == null && storage.getString(KEY_CURSOR) == null
-            )
+            val eventsCleared = removedEvents || storage.getString(KEY_EVENTS) == null
+            val cursorCleared = removedCursor || storage.getString(KEY_CURSOR) == null
+            eventsCleared && cursorCleared
         } catch (_: Exception) {
             false
         }
@@ -160,11 +161,11 @@ class AutomationEventHistoryStore(
     }
 
     private fun readEntriesLocked(): List<Entry> {
-        val raw = storage.getString(KEY_EVENTS) ?: return emptyList()
+        val raw = runCatching { storage.getString(KEY_EVENTS) }.getOrNull() ?: return emptyList()
         val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? List<*> ?: return emptyList()
         val out = ArrayList<Entry>(parsed.size)
         for (item in parsed) {
-            decodeEntry(item)?.let { out.add(it) }
+            runCatching { decodeEntry(item) }.getOrNull()?.let { out.add(it) }
         }
         return out.takeLast(maxEntries)
     }
@@ -187,7 +188,7 @@ class AutomationEventHistoryStore(
     }
 
     private fun getCursorLocked(): Cursor? {
-        val raw = storage.getString(KEY_CURSOR) ?: return null
+        val raw = runCatching { storage.getString(KEY_CURSOR) }.getOrNull() ?: return null
         val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? Map<*, *> ?: return null
         val occurredAt = asLong(parsed["occurredAt"]) ?: return null
         val eventId = (parsed["eventId"] as? String)?.trim().orEmpty()
@@ -268,9 +269,10 @@ class AutomationEventHistoryStore(
     }
 
     private fun sanitizeJsonValue(value: Any?): Any? = when (value) {
-        null, is Boolean, is String, is Long, is Int, is Double -> value
-        is Float -> value.toDouble()
-        is Number -> value.toDouble()
+        null, is Boolean, is String, is Long, is Int -> value
+        is Double -> if (value.isFinite()) value else null
+        is Float -> if (value.isFinite()) value.toDouble() else null
+        is Number -> value.toDouble().takeIf { it.isFinite() }
         is MiniJson.JsonNumber -> value
         is Map<*, *> -> {
             val out = LinkedHashMap<String, Any?>()
@@ -287,7 +289,9 @@ class AutomationEventHistoryStore(
 
     private fun decodeJsonValue(value: Any?): Any? = when (value) {
         is MiniJson.JsonNumber -> {
-            value.raw.toLongOrNull() ?: value.raw.toDoubleOrNull() ?: value.raw
+            value.raw.toLongOrNull()
+                ?: value.raw.toDoubleOrNull()?.takeIf { it.isFinite() }
+                ?: value.raw
         }
         is Map<*, *> -> {
             val out = LinkedHashMap<String, Any?>()
@@ -306,7 +310,9 @@ class AutomationEventHistoryStore(
         is Int -> value.toLong()
         is Double -> if (value.isFinite()) value.toLong() else null
         is Float -> if (value.isFinite()) value.toLong() else null
-        is MiniJson.JsonNumber -> value.raw.toLongOrNull() ?: value.raw.toDoubleOrNull()?.toLong()
+        is MiniJson.JsonNumber ->
+            value.raw.toLongOrNull()
+                ?: value.raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
         is String -> value.trim().toLongOrNull()
         else -> null
     }
@@ -319,6 +325,33 @@ class AutomationEventHistoryStore(
         const val DEFAULT_LIMIT: Int = 50
         const val MAX_LIMIT: Int = 200
         val VALID_SOURCES: Set<String> = setOf("alarm", "external", "manual", "ble", "poll", "phone")
+
+        @Volatile
+        private var instance: AutomationEventHistoryStore? = null
+
+        /**
+         * 进程级线程安全单例：锁在 Companion 对象上（不是 XpengScheduleModule 实例），
+         * 供桥接模块与 Wave 2 原生 Handler 共享同一写者。
+         */
+        fun get(ctx: Context): AutomationEventHistoryStore {
+            val existing = instance
+            if (existing != null) return existing
+            return synchronized(this) {
+                instance ?: run {
+                    val appCtx = ctx.applicationContext ?: ctx
+                    val prefs = appCtx.getSharedPreferences(
+                        ScheduleStore.PREFS_NAME,
+                        Context.MODE_PRIVATE,
+                    )
+                    AutomationEventHistoryStore(SharedPreferencesStorage(prefs)).also { instance = it }
+                }
+            }
+        }
+
+        /** 测试专用：清空进程级单例引用。 */
+        internal fun resetForTest() {
+            synchronized(this) { instance = null }
+        }
 
         fun compare(
             leftOccurredAt: Long,

@@ -108,6 +108,7 @@ class ScheduleReliabilityTest {
     private class MemoryPrefs : AutomationEventHistoryStore.Storage, ScheduleStore.KeyValueStorage {
         val values = mutableMapOf<String, String>()
         var failWrites: Boolean = false
+        val failRemoveKeys = HashSet<String>()
 
         override fun getString(key: String): String? = values[key]
 
@@ -118,6 +119,7 @@ class ScheduleReliabilityTest {
         }
 
         override fun remove(key: String): Boolean {
+            if (key in failRemoveKeys) return false
             values.remove(key)
             return true
         }
@@ -237,5 +239,135 @@ class ScheduleReliabilityTest {
         assertTrue(store.clear())
         assertNull(store.getCursor())
         assertTrue(store.list().entries.isEmpty())
+    }
+
+    @Test
+    fun multiTriggerCancelCancelsEveryTriggerBeforeRemovingStorage() {
+        val alarms = listOf(
+            ScheduleAlarmEntry("task-1", 1000L, "slot", triggerId = "default"),
+            ScheduleAlarmEntry("task-1", 2000L, "slot2", triggerId = "t2"),
+        )
+        assertEquals(
+            listOf("default", "t2"),
+            ScheduleAlarmScheduler.resolveCancelTriggerIds("task-1", null) { alarms },
+        )
+        assertEquals(
+            listOf("t2"),
+            ScheduleAlarmScheduler.resolveCancelTriggerIds("task-1", " t2 ") { alarms },
+        )
+
+        val events = ArrayList<String>()
+        val removed = XpengScheduleModule.cancelBeforeRemove(
+            taskId = "task-1",
+            triggerId = "default",
+            explicitTriggerId = false,
+            cancelOne = { events.add("cancelOne:$it") },
+            cancelAll = {
+                ScheduleAlarmScheduler.resolveCancelTriggerIds("task-1", null) { alarms }
+                    .forEach { events.add("cancel:$it") }
+            },
+            removeOne = { events.add("removeOne:$it"); true },
+            removeAll = { events.add("removeAll"); true },
+        )
+        assertTrue(removed)
+        assertEquals(listOf("cancel:default", "cancel:t2", "removeAll"), events)
+
+        val explicitEvents = ArrayList<String>()
+        assertTrue(
+            XpengScheduleModule.cancelBeforeRemove(
+                taskId = "task-1",
+                triggerId = "t2",
+                explicitTriggerId = true,
+                cancelOne = { explicitEvents.add("cancelOne:$it") },
+                cancelAll = { explicitEvents.add("cancelAll") },
+                removeOne = { explicitEvents.add("removeOne:$it"); true },
+                removeAll = { explicitEvents.add("removeAll"); true },
+            ),
+        )
+        assertEquals(listOf("cancelOne:t2", "removeOne:t2"), explicitEvents)
+    }
+
+    @Test
+    fun alarmV1ToV2WriteFailureRetainsV1WithoutDataLoss() {
+        val prefs = MemoryPrefs()
+        prefs.values["alarms.v1"] =
+            "[{\"taskId\":\"legacy-daily\",\"triggerAt\":1000,\"slot\":\"s1\",\"triggerKind\":\"daily\",\"time\":\"07:30\"}]"
+        prefs.failWrites = true
+        val store = ScheduleStore.createForTest(prefs)
+        val alarms = store.listAlarms()
+        assertEquals(1, alarms.size)
+        assertNotNull("v2 写失败必须保留 v1", prefs.values["alarms.v1"])
+        assertNull(prefs.values["alarms.v2"])
+
+        prefs.failWrites = false
+        assertEquals(1, store.listAlarms().size)
+        assertNotNull(prefs.values["alarms.v2"])
+        assertNull(prefs.values["alarms.v1"])
+    }
+
+    @Test
+    fun droppedOnceAlarmIdsArePersistedAndConsumedForPendingIntentCleanup() {
+        val prefs = MemoryPrefs()
+        prefs.values["alarms.v1"] =
+            "[{\"taskId\":\"legacy-once\",\"triggerAt\":1000,\"slot\":\"s1\",\"triggerKind\":\"once\",\"time\":\"07:30\"}," +
+                "{\"taskId\":\"legacy-daily\",\"triggerAt\":1000,\"slot\":\"s2\",\"triggerKind\":\"daily\",\"time\":\"07:30\"}]"
+        val store = ScheduleStore.createForTest(prefs)
+        assertEquals(1, store.listAlarms().size)
+        assertEquals(listOf("legacy-once"), store.pendingDroppedOnceTaskIds())
+        val canceled = ArrayList<String>()
+        val consumed = ScheduleAlarmScheduler.cancelDroppedOnceAlarms(store) { canceled.add(it) }
+        assertEquals(listOf("legacy-once"), consumed)
+        assertEquals(listOf("legacy-once"), canceled)
+        assertTrue(store.pendingDroppedOnceTaskIds().isEmpty())
+        assertNull(prefs.values["alarms.v1"])
+        assertNotNull(prefs.values["alarms.v2"])
+    }
+
+    @Test
+    fun slotDedupeIsBidirectionalBetweenNullAndDefaultAndTrimsTriggerId() {
+        val prefs = MemoryPrefs()
+        val store = ScheduleStore.createForTest(prefs)
+        assertTrue(store.claimSlot("t-null", "slot", "vin", null, now = 1000L))
+        assertTrue(store.isSlotClaimed("t-null", "slot", "vin", "default", now = 1000L))
+        assertFalse(store.claimSlot("t-null", "slot", "vin", "default", now = 1000L))
+
+        assertTrue(store.claimSlot("t-default", "slot", "vin", "default", now = 1000L))
+        assertTrue(store.isSlotClaimed("t-default", "slot", "vin", null, now = 1000L))
+        assertFalse(store.claimSlot("t-default", "slot", "vin", "", now = 1000L))
+
+        assertEquals(
+            ScheduleDedupe.slotKey("t", "slot", "vin", " a "),
+            ScheduleDedupe.slotKey("t", "slot", "vin", "a"),
+        )
+        assertTrue(store.claimSlot("t-trim", "slot", "vin", " a ", now = 1000L))
+        assertFalse(store.claimSlot("t-trim", "slot", "vin", "a", now = 1000L))
+    }
+
+    @Test
+    fun bootReceiverIsolatesCoordinatorFailureFromReschedule() {
+        var rescheduleCalled = false
+        var coordinatorFailed = false
+        val summary = ScheduleBootReceiver.handleBootEvent(
+            action = "android.intent.action.BOOT_COMPLETED",
+            onCoordinator = { throw IllegalStateException("coordinator boom") },
+            onReschedule = {
+                rescheduleCalled = true
+                ScheduleAlarmScheduler.RescheduleSummary(0, 0, 0, 0, 0)
+            },
+            onCoordinatorFailure = { coordinatorFailed = true },
+        )
+        assertNotNull(summary)
+        assertTrue(rescheduleCalled)
+        assertTrue(coordinatorFailed)
+
+        var rescheduleFailed = false
+        val failed = ScheduleBootReceiver.handleBootEvent(
+            action = "android.intent.action.MY_PACKAGE_REPLACED",
+            onCoordinator = {},
+            onReschedule = { throw IllegalStateException("reschedule boom") },
+            onRescheduleFailure = { rescheduleFailed = true },
+        )
+        assertNull(failed)
+        assertTrue(rescheduleFailed)
     }
 }

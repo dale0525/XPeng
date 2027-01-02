@@ -215,13 +215,15 @@ object ScheduleDedupe {
     fun slotKey(taskId: String, slot: String, vin: String): String =
         MiniJson.stringify(listOf(taskId, slot, vin))
 
-    /** 新版同构 4 元组槽位键：同分钟多触发器靠 triggerId 独立去重。 */
-    fun slotKey(taskId: String, slot: String, vin: String, triggerId: String?): String =
-        if (triggerId.isNullOrBlank()) {
+    /** 新版同构 4 元组槽位键：同分钟多触发器靠 triggerId 独立去重；先 trim 与 TS 对齐。 */
+    fun slotKey(taskId: String, slot: String, vin: String, triggerId: String?): String {
+        val normalized = triggerId?.trim()?.takeIf { it.isNotEmpty() }
+        return if (normalized == null) {
             slotKey(taskId, slot, vin)
         } else {
-            MiniJson.stringify(listOf(taskId, slot, vin, triggerId))
+            MiniJson.stringify(listOf(taskId, slot, vin, normalized))
         }
+    }
 
     /**
      * 认领槽位：先清理过期项，再判断是否已在保留期内认领。

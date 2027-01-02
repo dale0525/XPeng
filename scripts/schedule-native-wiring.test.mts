@@ -33,10 +33,14 @@ function manifestPermissionNames(manifest: string): Set<string> {
 }
 
 function componentBlock(manifest: string, tag: 'receiver' | 'service', name: string): string {
-  const re = new RegExp(`<${tag}\\b[^>]*android:name="${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]*?(?:/>|</${tag}>)`);
+  const re = new RegExp(`<${tag}\\b[^>]*android:name="${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*>`);
   const match = manifest.match(re);
   assert.ok(match, `Manifest 缺少 ${tag} ${name}`);
-  return match[0];
+  const start = match.index ?? 0;
+  if (match[0].endsWith('/>')) return match[0];
+  const close = manifest.indexOf(`</${tag}>`, start + match[0].length);
+  assert.ok(close >= 0, `Manifest 缺少 ${tag} ${name} 闭合标签`);
+  return manifest.slice(start, close + tag.length + 3);
 }
 
 function importsOf(source: string): string[] {
@@ -278,6 +282,44 @@ test('native-schedule 运行时：无原生且无 crypto.getRandomValues 时 fai
     }
     __setScheduleNativeForTest(null);
   }
+});
+
+test('T1 静态接线守卫：升级恢复/轮询接收器/手机原生模块/转发方法', () => {
+  const manifest = read(MANIFEST);
+  const boot = componentBlock(manifest, 'receiver', '.schedule.ScheduleBootReceiver');
+  assert.match(boot, /android\.intent\.action\.MY_PACKAGE_REPLACED/);
+  const polling = componentBlock(manifest, 'receiver', '.schedule.PollingAlarmReceiver');
+  assert.match(polling, /android:exported="false"/);
+  const permissions = manifestPermissionNames(manifest);
+  assert.ok(!permissions.has('android.permission.ACCESS_BACKGROUND_LOCATION'));
+  assert.ok(!permissions.has('android.permission.USE_EXACT_ALARM'));
+
+  const pkg = read(
+    join(ANDROID_MAIN, 'java/com/logiconsole/xpcarinfo/bridge/XpengNetPackage.kt'),
+  );
+  assert.match(pkg, /import com\.logiconsole\.xpcarinfo\.schedule\.XpengPhoneEventModule/);
+  assert.match(pkg, /XpengPhoneEventModule\(ctx\)/);
+
+  const nativeSchedule = read(join(APP, 'src/core/native-schedule.ts'));
+  assert.match(nativeSchedule, /XpengPhoneEvent/);
+  assert.match(nativeSchedule, /resolvePhoneEventNative/);
+
+  const module = read(
+    join(ANDROID_MAIN, 'java/com/logiconsole/xpcarinfo/schedule/XpengScheduleModule.kt'),
+  );
+  assert.match(module, /fun reportBleEvent\(/);
+  assert.match(module, /BleAutomationHandler\.handle\(/);
+  assert.match(module, /fun schedulePoll\(/);
+  assert.match(module, /fun cancelPoll\(/);
+  assert.match(module, /fun getPollStatus\(/);
+  assert.match(module, /PollingAutomationHandler\.schedulePoll\(/);
+  assert.match(module, /PollingAutomationHandler\.cancelPoll\(/);
+  assert.match(module, /PollingAutomationHandler\.getPollStatus\(/);
+
+  const pollingReceiver = read(
+    join(ANDROID_MAIN, 'java/com/logiconsole/xpcarinfo/schedule/PollingAlarmReceiver.kt'),
+  );
+  assert.match(pollingReceiver, /PollingAutomationHandler\.onPoll\(/);
 });
 
 test('native-schedule 运行时：原生 SecureRandom 字节透传', () => {

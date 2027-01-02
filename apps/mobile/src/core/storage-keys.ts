@@ -85,10 +85,6 @@ export const StorageKey = {
   scheduleEpoch: 'schedule.epoch',
   /** 切车/登出递增 epoch 的撤销审计记录（{epoch, reason, at}，环形保留最近 20 条）。 */
   scheduleRevocations: 'schedule.revocations',
-  /** 自动化事件历史（`eventHistory.v1`，原生单一写者持有，JS 只读/追加桥接）。 */
-  scheduleEventHistory: 'eventHistory.v1',
-  /** 自动化事件历史持久化分页游标（`(occurredAt, eventId)`）。 */
-  scheduleEventHistoryCursor: 'eventHistory.cursor.v1',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */

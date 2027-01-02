@@ -17,16 +17,50 @@ export interface ScheduleAutomationPlugin {
 }
 
 const registeredPlugins = new Map<string, ScheduleAutomationPlugin>();
-let installed = false;
-let activeDisposers: Array<() => void> = [];
+const activePluginDisposers = new Map<
+  string,
+  { plugin: ScheduleAutomationPlugin; dispose?: () => void }
+>();
+let installCount = 0;
+let builtinBleDispose: (() => void) | null = null;
 
-/** 注册一个自动化插件（同名覆盖）；返回反注册函数。 */
+function activatePlugin(name: string, plugin: ScheduleAutomationPlugin): void {
+  try {
+    const dispose = plugin.install();
+    activePluginDisposers.set(name, {
+      plugin,
+      ...(typeof dispose === 'function' ? { dispose } : {}),
+    });
+  } catch {
+    // 插件失败不得影响定时任务主运行时。
+  }
+}
+
+function deactivatePlugin(name: string): void {
+  const active = activePluginDisposers.get(name);
+  if (!active) return;
+  activePluginDisposers.delete(name);
+  try {
+    active.dispose?.();
+  } catch {
+    // 卸载失败静默忽略。
+  }
+}
+
+/** 注册一个自动化插件（同名覆盖）；已安装时立即激活，返回反注册函数。 */
 export function registerSchedulePlugin(plugin: ScheduleAutomationPlugin): () => void {
   if (!plugin || typeof plugin.name !== 'string' || !plugin.name.trim()) return () => {};
-  registeredPlugins.set(plugin.name.trim(), plugin);
+  const name = plugin.name.trim();
+  const existing = registeredPlugins.get(name);
+  if (existing && existing !== plugin) deactivatePlugin(name);
+  registeredPlugins.set(name, plugin);
+  if (installCount > 0 && activePluginDisposers.get(name)?.plugin !== plugin) {
+    activatePlugin(name, plugin);
+  }
   return () => {
-    if (registeredPlugins.get(plugin.name.trim()) === plugin) {
-      registeredPlugins.delete(plugin.name.trim());
+    if (registeredPlugins.get(name) === plugin) {
+      registeredPlugins.delete(name);
+      if (activePluginDisposers.get(name)?.plugin === plugin) deactivatePlugin(name);
     }
   };
 }
@@ -45,51 +79,60 @@ export function toScheduleBleEventInput(event: BleAutomationEvent): ScheduleBleE
   };
 }
 
-/** 安装内置 BLE 桥与已注册插件；幂等，返回卸载函数。 */
+/**
+ * 安装内置 BLE 桥与已注册插件；引用计数幂等，返回的卸载函数只释放本次安装。
+ * 二次调用不会重复订阅，也不会因释放其中一个句柄而误伤主运行时订阅。
+ */
 export function installSchedulePlugins(): () => void {
-  if (installed) {
+  installCount += 1;
+  if (installCount > 1) {
+    let released = false;
     return () => {
-      uninstallSchedulePlugins();
+      if (released) return;
+      released = true;
+      releaseSchedulePlugins();
     };
   }
-  installed = true;
-  const disposers: Array<() => void> = [];
-
-  disposers.push(
-    subscribeBleAutomationEvent((event) => {
-      const input = toScheduleBleEventInput(event);
-      if (!input) return;
-      void reportBleEvent(input);
-    }),
-  );
-
-  for (const plugin of registeredPlugins.values()) {
-    try {
-      const dispose = plugin.install();
-      if (typeof dispose === 'function') disposers.push(dispose);
-    } catch {
-      // 插件失败不得影响定时任务主运行时。
-    }
+  builtinBleDispose = subscribeBleAutomationEvent((event) => {
+    const input = toScheduleBleEventInput(event);
+    if (!input) return;
+    void reportBleEvent(input);
+  });
+  for (const [name, plugin] of registeredPlugins) {
+    if (!activePluginDisposers.has(name)) activatePlugin(name, plugin);
   }
-  activeDisposers = disposers;
-
+  let released = false;
   return () => {
-    uninstallSchedulePlugins();
+    if (released) return;
+    released = true;
+    releaseSchedulePlugins();
   };
 }
 
-/** 卸载已安装的插件与 BLE 旁路订阅。 */
+function releaseSchedulePlugins(): void {
+  if (installCount <= 0) return;
+  installCount -= 1;
+  if (installCount > 0) return;
+  for (const name of [...activePluginDisposers.keys()].reverse()) deactivatePlugin(name);
+  const dispose = builtinBleDispose;
+  builtinBleDispose = null;
+  try {
+    dispose?.();
+  } catch {
+    // 卸载失败静默忽略。
+  }
+}
+
+/** 强制卸载已安装的全部插件与 BLE 旁路订阅（重置/测试用）。 */
 export function uninstallSchedulePlugins(): void {
-  if (!installed && activeDisposers.length === 0) return;
-  const disposers = activeDisposers;
-  activeDisposers = [];
-  installed = false;
-  for (const dispose of disposers.reverse()) {
-    try {
-      dispose();
-    } catch {
-      // 卸载失败静默忽略。
-    }
+  installCount = 0;
+  for (const name of [...activePluginDisposers.keys()].reverse()) deactivatePlugin(name);
+  const dispose = builtinBleDispose;
+  builtinBleDispose = null;
+  try {
+    dispose?.();
+  } catch {
+    // 卸载失败静默忽略。
   }
 }
 

@@ -16,20 +16,49 @@ class ScheduleBootReceiver : BroadcastReceiver() {
             return
         }
         val appCtx = context.applicationContext ?: context
-        try {
-            AutomationBootCoordinator.onBootEvent(appCtx, action)
-            val summary = ScheduleAlarmScheduler.rescheduleAll(appCtx)
-            Log.i(
-                TAG,
-                "boot reschedule action=$action total=${summary.total} exact=${summary.exact} " +
-                    "inexact=${summary.inexact} failed=${summary.failed} skipped=${summary.skipped}",
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "boot reschedule failed action=$action: ${e.javaClass.simpleName} ${e.message}")
-        }
+        handleBootEvent(
+            action = action,
+            onCoordinator = { AutomationBootCoordinator.onBootEvent(appCtx, action) },
+            onReschedule = { ScheduleAlarmScheduler.rescheduleAll(appCtx) },
+            onCoordinatorFailure = { error ->
+                Log.w(TAG, "boot coordinator failed action=$action: ${error.javaClass.simpleName} ${error.message}")
+            },
+            onRescheduleSuccess = { summary ->
+                Log.i(
+                    TAG,
+                    "boot reschedule action=$action total=${summary.total} exact=${summary.exact} " +
+                        "inexact=${summary.inexact} failed=${summary.failed} skipped=${summary.skipped}",
+                )
+            },
+            onRescheduleFailure = { error ->
+                Log.w(TAG, "boot reschedule failed action=$action: ${error.javaClass.simpleName} ${error.message}")
+            },
+        )
     }
 
     companion object {
         private const val TAG = "XPSchedule"
+
+        /** 协调器与重载互相隔离：任一抛异常都不得阻断另一条恢复路径。 */
+        internal fun handleBootEvent(
+            action: String?,
+            onCoordinator: () -> Unit,
+            onReschedule: () -> ScheduleAlarmScheduler.RescheduleSummary,
+            onCoordinatorFailure: (Exception) -> Unit = {},
+            onRescheduleSuccess: (ScheduleAlarmScheduler.RescheduleSummary) -> Unit = {},
+            onRescheduleFailure: (Exception) -> Unit = {},
+        ): ScheduleAlarmScheduler.RescheduleSummary? {
+            try {
+                onCoordinator()
+            } catch (e: Exception) {
+                onCoordinatorFailure(e)
+            }
+            return try {
+                onReschedule().also(onRescheduleSuccess)
+            } catch (e: Exception) {
+                onRescheduleFailure(e)
+                null
+            }
+        }
     }
 }

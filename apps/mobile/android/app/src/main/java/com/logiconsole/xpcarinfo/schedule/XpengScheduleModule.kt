@@ -54,33 +54,31 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                             optString(map, "triggerId").isNotEmpty()
                     }.getOrDefault(false)
                 if (!entry.enabled) {
-                    val didRemove = if (explicitTriggerId) {
-                        store.removeAlarm(entry.taskId, entry.triggerId)
-                    } else {
-                        store.removeAlarm(entry.taskId)
-                    }
+                    val didRemove = cancelBeforeRemove(
+                        taskId = entry.taskId,
+                        triggerId = entry.triggerId,
+                        explicitTriggerId = explicitTriggerId,
+                        cancelOne = { id -> ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, id) },
+                        cancelAll = { ScheduleAlarmScheduler.cancel(appCtx, entry.taskId) },
+                        removeOne = { id -> store.removeAlarm(entry.taskId, id) },
+                        removeAll = { store.removeAlarm(entry.taskId) },
+                    )
                     if (didRemove) removed += 1
-                    if (explicitTriggerId) {
-                        ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, entry.triggerId)
-                    } else {
-                        ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
-                    }
                     handledRemovals.add(composite)
                     continue
                 }
-                // 双保险：once 已停用，不写入也不排程，清理并取消旧闹钟。
+                // 双保险：once 已停用，不写入也不排程，先取消系统闹钟再删存储。
                 if (ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
-                    val didRemove = if (explicitTriggerId) {
-                        store.removeAlarm(entry.taskId, entry.triggerId)
-                    } else {
-                        store.removeAlarm(entry.taskId)
-                    }
+                    val didRemove = cancelBeforeRemove(
+                        taskId = entry.taskId,
+                        triggerId = entry.triggerId,
+                        explicitTriggerId = explicitTriggerId,
+                        cancelOne = { id -> ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, id) },
+                        cancelAll = { ScheduleAlarmScheduler.cancel(appCtx, entry.taskId) },
+                        removeOne = { id -> store.removeAlarm(entry.taskId, id) },
+                        removeAll = { store.removeAlarm(entry.taskId) },
+                    )
                     if (didRemove) removed += 1
-                    if (explicitTriggerId) {
-                        ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, entry.triggerId)
-                    } else {
-                        ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
-                    }
                     handledRemovals.add(composite)
                     continue
                 }
@@ -126,33 +124,31 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                     optString(alarm, "triggerId").isNotEmpty()
             }.getOrDefault(false)
             if (!entry.enabled) {
-                val didRemove = if (explicitTriggerId) {
-                    store.removeAlarm(entry.taskId, entry.triggerId)
-                } else {
-                    store.removeAlarm(entry.taskId)
-                }
+                val didRemove = cancelBeforeRemove(
+                    taskId = entry.taskId,
+                    triggerId = entry.triggerId,
+                    explicitTriggerId = explicitTriggerId,
+                    cancelOne = { id -> ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, id) },
+                    cancelAll = { ScheduleAlarmScheduler.cancel(appCtx, entry.taskId) },
+                    removeOne = { id -> store.removeAlarm(entry.taskId, id) },
+                    removeAll = { store.removeAlarm(entry.taskId) },
+                )
                 val removed = if (didRemove) 1 else 0
-                if (explicitTriggerId) {
-                    ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, entry.triggerId)
-                } else {
-                    ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
-                }
                 promise.resolve(syncResultMap(0, 0, 0, 0, removed))
                 return
             }
-            // 双保险：once 已停用，不写入也不排程，清理并取消旧闹钟。
+            // 双保险：once 已停用，不写入也不排程，先取消系统闹钟再删存储。
             if (ScheduleTime.normalizeKind(entry.triggerKind) == ScheduleTime.KIND_ONCE) {
-                val didRemove = if (explicitTriggerId) {
-                    store.removeAlarm(entry.taskId, entry.triggerId)
-                } else {
-                    store.removeAlarm(entry.taskId)
-                }
+                val didRemove = cancelBeforeRemove(
+                    taskId = entry.taskId,
+                    triggerId = entry.triggerId,
+                    explicitTriggerId = explicitTriggerId,
+                    cancelOne = { id -> ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, id) },
+                    cancelAll = { ScheduleAlarmScheduler.cancel(appCtx, entry.taskId) },
+                    removeOne = { id -> store.removeAlarm(entry.taskId, id) },
+                    removeAll = { store.removeAlarm(entry.taskId) },
+                )
                 val removed = if (didRemove) 1 else 0
-                if (explicitTriggerId) {
-                    ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, entry.triggerId)
-                } else {
-                    ScheduleAlarmScheduler.cancel(appCtx, entry.taskId)
-                }
                 promise.resolve(syncResultMap(0, 0, 0, 0, removed))
                 return
             }
@@ -180,8 +176,17 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 return
             }
             val appCtx = ctx.applicationContext ?: ctx
-            val removed = ScheduleStore.get(appCtx).removeAlarm(id)
-            ScheduleAlarmScheduler.cancel(appCtx, id)
+            val store = ScheduleStore.get(appCtx)
+            // 先取消全部 triggerId 的系统 PendingIntent，再从存储删除，避免非 default 触发器泄漏。
+            val removed = cancelBeforeRemove(
+                taskId = id,
+                triggerId = ScheduleAlarmKeys.DEFAULT_TRIGGER_ID,
+                explicitTriggerId = false,
+                cancelOne = { trigger -> ScheduleAlarmScheduler.cancel(appCtx, id, trigger) },
+                cancelAll = { ScheduleAlarmScheduler.cancel(appCtx, id) },
+                removeOne = { trigger -> store.removeAlarm(id, trigger) },
+                removeAll = { store.removeAlarm(id) },
+            )
             promise.resolve(removed)
         } catch (e: Exception) {
             promise.reject("E_SCHEDULE_CANCEL", e.message ?: e.javaClass.simpleName, e)
@@ -193,6 +198,10 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
         try {
             val appCtx = ctx.applicationContext ?: ctx
             val store = ScheduleStore.get(appCtx)
+            val droppedOnce = runCatching { store.consumeDroppedOnceTaskIds() }.getOrDefault(emptyList())
+            for (taskId in droppedOnce) {
+                ScheduleAlarmScheduler.cancel(appCtx, taskId)
+            }
             val alarms = store.listAlarms()
             for (entry in alarms) {
                 ScheduleAlarmScheduler.cancel(appCtx, entry.taskId, entry.triggerId)
@@ -200,6 +209,74 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
             promise.resolve(store.clearAlarms())
         } catch (e: Exception) {
             promise.reject("E_SCHEDULE_CANCEL_ALL", e.message ?: e.javaClass.simpleName, e)
+        }
+    }
+
+    /** Wave 2 预埋：BLE 自动化事件转发至 [BleAutomationHandler]（参数与 native-schedule.ts 对齐）。 */
+    @ReactMethod
+    fun reportBleEvent(event: ReadableMap?, promise: Promise) {
+        try {
+            if (event == null) {
+                promise.resolve(false)
+                return
+            }
+            val type = optString(event, "event")
+            if (type !in BLE_AUTOMATION_EVENT_TYPES) {
+                promise.resolve(false)
+                return
+            }
+            val payload = LinkedHashMap<String, Any?>()
+            val hash = runCatching { event.toHashMap() }.getOrNull() ?: emptyMap()
+            for ((key, value) in hash) {
+                val name = key as? String ?: continue
+                payload[name] = normalizeJsValue(value)
+            }
+            promise.resolve(BleAutomationHandler.handle(type, payload))
+        } catch (e: Exception) {
+            promise.reject("E_SCHEDULE_BLE_EVENT", e.message ?: e.javaClass.simpleName, e)
+        }
+    }
+
+    /** Wave 2 预埋：低频轮询调度转发至 [PollingAutomationHandler]。 */
+    @ReactMethod
+    fun schedulePoll(input: ReadableMap?, promise: Promise) {
+        try {
+            if (input == null) {
+                promise.resolve(false)
+                return
+            }
+            val taskId = optString(input, "taskId")
+            val interval = optFiniteInt(input, "intervalMinutes")
+            if (taskId.isEmpty() || interval == null || interval !in POLL_INTERVAL_MINUTES) {
+                promise.resolve(false)
+                return
+            }
+            val triggerId = optString(input, "triggerId").takeIf { it.isNotEmpty() }
+            val fields = optStringList(input, "fields")
+            promise.resolve(
+                PollingAutomationHandler.schedulePoll(taskId, triggerId, interval, fields),
+            )
+        } catch (e: Exception) {
+            promise.reject("E_SCHEDULE_POLL", e.message ?: e.javaClass.simpleName, e)
+        }
+    }
+
+    @ReactMethod
+    fun cancelPoll(taskId: String?, promise: Promise) {
+        try {
+            val id = taskId?.trim()?.takeIf { it.isNotEmpty() }
+            promise.resolve(PollingAutomationHandler.cancelPoll(id))
+        } catch (e: Exception) {
+            promise.reject("E_SCHEDULE_POLL", e.message ?: e.javaClass.simpleName, e)
+        }
+    }
+
+    @ReactMethod
+    fun getPollStatus(promise: Promise) {
+        try {
+            promise.resolve(writableMapOf(PollingAutomationHandler.getPollStatus()))
+        } catch (e: Exception) {
+            promise.reject("E_SCHEDULE_POLL", e.message ?: e.javaClass.simpleName, e)
         }
     }
 
@@ -300,8 +377,12 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
     // ── eventHistory.v1：原生 AutomationEventHistoryStore 是唯一同步写者 ──
 
     @ReactMethod
-    fun appendEventHistory(entry: ReadableMap, promise: Promise) {
+    fun appendEventHistory(entry: ReadableMap?, promise: Promise) {
         try {
+            if (entry == null) {
+                promise.resolve(false)
+                return
+            }
             val parsed = parseEventHistoryEntry(entry)
             if (parsed == null) {
                 promise.resolve(false)
@@ -314,9 +395,9 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun listEventHistory(query: ReadableMap, promise: Promise) {
+    fun listEventHistory(query: ReadableMap?, promise: Promise) {
         try {
-            val parsed = parseEventHistoryQuery(query)
+            val parsed = if (query == null) AutomationEventHistoryStore.Query() else parseEventHistoryQuery(query)
             val page = eventHistoryStore(appCtx()).list(parsed)
             val out = Arguments.createMap().apply {
                 putString("schemaVersion", page.schemaVersion)
@@ -332,9 +413,14 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun readEventHistory(eventId: String, promise: Promise) {
+    fun readEventHistory(eventId: String?, promise: Promise) {
         try {
-            val entry = eventHistoryStore(appCtx()).read(eventId)
+            val id = eventId?.trim().orEmpty()
+            if (id.isEmpty()) {
+                promise.resolve(null)
+                return
+            }
+            val entry = eventHistoryStore(appCtx()).read(id)
             promise.resolve(entry?.let { eventHistoryEntryMap(it) })
         } catch (e: Exception) {
             promise.reject("E_SCHEDULE_EVENT_HISTORY_READ", e.message ?: e.javaClass.simpleName, e)
@@ -385,10 +471,11 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
     /** 同步 CSPRNG：返回 `byteLength` 字节的 hex 字符串（供 JS 封装为 Uint8Array）。 */
     @ReactMethod(isBlockingSynchronousMethod = true)
     fun randomBytesHex(byteLength: Double): String {
-        val length = byteLength.toInt()
-        require(length > 0 && length <= 1024 && length.toDouble() == byteLength) {
+        require(byteLength.isFinite() && byteLength > 0.0 && byteLength <= 1024.0) {
             "byteLength out of range"
         }
+        val length = byteLength.toInt()
+        require(length.toDouble() == byteLength) { "byteLength out of range" }
         return ScheduleCrypto.randomBytesHex(length)
     }
 
@@ -408,13 +495,7 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
             )
         }
         val slot = optString(map, "slot")
-        val triggerAt = runCatching {
-            if (map.hasKey("triggerAt") && !map.isNull("triggerAt")) {
-                map.getDouble("triggerAt").toLong()
-            } else {
-                0L
-            }
-        }.getOrDefault(0L)
+        val triggerAt = optFiniteLong(map, "triggerAt") ?: 0L
         if (slot.isEmpty() || triggerAt <= 0L) return null
         val weekdays = ArrayList<Int>()
         runCatching {
@@ -423,8 +504,11 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 for (i in 0 until arr.size()) {
                     runCatching {
                         if (!arr.isNull(i)) {
-                            val value = arr.getDouble(i).toInt()
-                            if (value in 0..6) weekdays.add(value)
+                            val raw = arr.getDouble(i)
+                            if (raw.isFinite() && raw == raw.toInt().toDouble()) {
+                                val value = raw.toInt()
+                                if (value in 0..6) weekdays.add(value)
+                            }
                         }
                     }
                 }
@@ -463,32 +547,35 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
             if (map.hasKey(key) && !map.isNull(key)) map.getBoolean(key) else default
         }.getOrDefault(default)
 
-    private fun appCtx(): Context = ctx.applicationContext ?: ctx
-
-    private fun eventHistoryStore(ctx: Context): AutomationEventHistoryStore {
-        val existing = eventHistoryStoreRef
-        if (existing != null) return existing
-        return synchronized(this) {
-            eventHistoryStoreRef ?: run {
-                val prefs = ctx.getSharedPreferences(ScheduleStore.PREFS_NAME, Context.MODE_PRIVATE)
-                AutomationEventHistoryStore(
-                    AutomationEventHistoryStore.SharedPreferencesStorage(prefs),
-                ).also { eventHistoryStoreRef = it }
+    private fun optStringList(map: ReadableMap, key: String): List<String> {
+        val arr = runCatching {
+            if (map.hasKey(key) && !map.isNull(key)) map.getArray(key) else null
+        }.getOrNull() ?: return emptyList()
+        val out = ArrayList<String>()
+        for (i in 0 until arr.size()) {
+            runCatching {
+                if (!arr.isNull(i)) {
+                    val item = arr.getString(i)?.trim().orEmpty()
+                    if (item.isNotEmpty()) out.add(item)
+                }
             }
         }
+        return out
     }
 
+    private fun appCtx(): Context = ctx.applicationContext ?: ctx
+
+    private fun eventHistoryStore(ctx: Context): AutomationEventHistoryStore =
+        AutomationEventHistoryStore.get(ctx)
+
     private fun parseEventHistoryEntry(map: ReadableMap): AutomationEventHistoryStore.Entry? {
+        if (map.hasKey("schemaVersion") && !map.isNull("schemaVersion")) {
+            if (optString(map, "schemaVersion") != AutomationEventHistoryStore.SCHEMA) return null
+        }
         val eventId = optString(map, "eventId")
         val source = optString(map, "source")
         val type = optString(map, "type")
-        val occurredAt = runCatching {
-            if (map.hasKey("occurredAt") && !map.isNull("occurredAt")) {
-                map.getDouble("occurredAt").toLong()
-            } else {
-                Long.MIN_VALUE
-            }
-        }.getOrDefault(Long.MIN_VALUE)
+        val occurredAt = optFiniteLong(map, "occurredAt") ?: return null
         if (eventId.isEmpty() || source.isEmpty() || type.isEmpty() || occurredAt < 0L) return null
         val payload = LinkedHashMap<String, Any?>()
         val rawPayload = runCatching { map.getMap("payload") }.getOrNull()
@@ -509,13 +596,7 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
     }
 
     private fun parseEventHistoryCursor(map: ReadableMap): AutomationEventHistoryStore.Cursor? {
-        val occurredAt = runCatching {
-            if (map.hasKey("occurredAt") && !map.isNull("occurredAt")) {
-                map.getDouble("occurredAt").toLong()
-            } else {
-                Long.MIN_VALUE
-            }
-        }.getOrDefault(Long.MIN_VALUE)
+        val occurredAt = optFiniteLong(map, "occurredAt") ?: return null
         val eventId = optString(map, "eventId")
         if (occurredAt < 0L || eventId.isEmpty()) return null
         return AutomationEventHistoryStore.Cursor(occurredAt = occurredAt, eventId = eventId)
@@ -529,17 +610,12 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 null
             }
         }.getOrNull()
-        val limit = runCatching {
-            if (map.hasKey("limit") && !map.isNull("limit")) map.getDouble("limit").toInt() else null
-        }.getOrNull()
+        val rawLimit = optFiniteInt(map, "limit")
+        val limit = rawLimit?.takeIf { it > 0 }
         val source = optString(map, "source").takeIf { it.isNotEmpty() }
         val type = optString(map, "type").takeIf { it.isNotEmpty() }
-        val since = runCatching {
-            if (map.hasKey("since") && !map.isNull("since")) map.getDouble("since").toLong() else null
-        }.getOrNull()
-        val until = runCatching {
-            if (map.hasKey("until") && !map.isNull("until")) map.getDouble("until").toLong() else null
-        }.getOrNull()
+        val since = optFiniteLong(map, "since")
+        val until = optFiniteLong(map, "until")
         return AutomationEventHistoryStore.Query(
             cursor = cursor,
             limit = limit,
@@ -550,12 +626,33 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
         )
     }
 
+    private fun optFiniteLong(map: ReadableMap, key: String): Long? = runCatching {
+        if (!map.hasKey(key) || map.isNull(key)) return@runCatching null
+        val value = map.getDouble(key)
+        if (!value.isFinite()) return@runCatching null
+        if (value < Long.MIN_VALUE.toDouble() || value > Long.MAX_VALUE.toDouble()) {
+            return@runCatching null
+        }
+        value.toLong()
+    }.getOrNull()
+
+    private fun optFiniteInt(map: ReadableMap, key: String): Int? = runCatching {
+        if (!map.hasKey(key) || map.isNull(key)) return@runCatching null
+        val value = map.getDouble(key)
+        if (!value.isFinite()) return@runCatching null
+        if (value < Int.MIN_VALUE.toDouble() || value > Int.MAX_VALUE.toDouble()) {
+            return@runCatching null
+        }
+        value.toInt()
+    }.getOrNull()
+
     private fun normalizeJsValue(value: Any?): Any? = when (value) {
         null, is Boolean, is String -> value
         is Int -> value.toLong()
-        is Long, is Double -> value
-        is Float -> value.toDouble()
-        is Number -> value.toDouble()
+        is Long -> value
+        is Double -> if (value.isFinite()) value else null
+        is Float -> if (value.isFinite()) value.toDouble() else null
+        is Number -> value.toDouble().takeIf { it.isFinite() }
         is Map<*, *> -> {
             val out = LinkedHashMap<String, Any?>()
             for ((key, item) in value) {
@@ -600,9 +697,13 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
             is Boolean -> target.putBoolean(key, value)
             is Int -> target.putInt(key, value)
             is Long -> target.putDouble(key, value.toDouble())
-            is Double -> target.putDouble(key, value)
-            is Float -> target.putDouble(key, value.toDouble())
-            is Number -> target.putDouble(key, value.toDouble())
+            is Double -> if (value.isFinite()) target.putDouble(key, value) else target.putNull(key)
+            is Float ->
+                if (value.isFinite()) target.putDouble(key, value.toDouble()) else target.putNull(key)
+            is Number -> {
+                val number = value.toDouble()
+                if (number.isFinite()) target.putDouble(key, number) else target.putNull(key)
+            }
             is String -> target.putString(key, value)
             is Map<*, *> -> {
                 val nested = LinkedHashMap<String, Any?>()
@@ -612,23 +713,39 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
                 }
                 target.putMap(key, writableMapOf(nested))
             }
-            is List<*> -> {
-                val arr = Arguments.createArray()
-                for (item in value) {
-                    when (item) {
-                        null -> arr.pushNull()
-                        is Boolean -> arr.pushBoolean(item)
-                        is Int -> arr.pushInt(item)
-                        is Long -> arr.pushDouble(item.toDouble())
-                        is Double -> arr.pushDouble(item)
-                        is Number -> arr.pushDouble(item.toDouble())
-                        is String -> arr.pushString(item)
-                        else -> arr.pushString(item.toString())
-                    }
-                }
-                target.putArray(key, arr)
-            }
+            is List<*> -> target.putArray(key, writableArrayOf(value))
             else -> target.putString(key, value.toString())
+        }
+    }
+
+    private fun writableArrayOf(values: List<*>): WritableArray =
+        Arguments.createArray().apply {
+            for (item in values) pushWritableValue(this, item)
+        }
+
+    private fun pushWritableValue(target: WritableArray, value: Any?) {
+        when (value) {
+            null -> target.pushNull()
+            is Boolean -> target.pushBoolean(value)
+            is Int -> target.pushInt(value)
+            is Long -> target.pushDouble(value.toDouble())
+            is Double -> if (value.isFinite()) target.pushDouble(value) else target.pushNull()
+            is Float -> if (value.isFinite()) target.pushDouble(value.toDouble()) else target.pushNull()
+            is Number -> {
+                val number = value.toDouble()
+                if (number.isFinite()) target.pushDouble(number) else target.pushNull()
+            }
+            is String -> target.pushString(value)
+            is Map<*, *> -> {
+                val nested = LinkedHashMap<String, Any?>()
+                for ((k, v) in value) {
+                    val name = k as? String ?: continue
+                    nested[name] = v
+                }
+                target.pushMap(writableMapOf(nested))
+            }
+            is List<*> -> target.pushArray(writableArrayOf(value))
+            else -> target.pushString(value.toString())
         }
     }
 
@@ -655,8 +772,34 @@ class XpengScheduleModule(private val ctx: ReactApplicationContext) :
 
     companion object {
         private const val TAG = "XPSchedule"
+        private val BLE_AUTOMATION_EVENT_TYPES = setOf(
+            "connected",
+            "disconnected",
+            "near",
+            "leave",
+            "auto_unlock",
+            "auto_lock",
+            "unlock",
+            "lock",
+        )
+        private val POLL_INTERVAL_MINUTES = setOf(15, 30, 60)
 
-        @Volatile
-        private var eventHistoryStoreRef: AutomationEventHistoryStore? = null
+        /** 先取消系统 PendingIntent 再删存储；供多触发器取消路径与单测复用。 */
+        internal fun cancelBeforeRemove(
+            taskId: String,
+            triggerId: String,
+            explicitTriggerId: Boolean,
+            cancelOne: (String) -> Unit,
+            cancelAll: () -> Unit,
+            removeOne: (String) -> Boolean,
+            removeAll: () -> Boolean,
+        ): Boolean {
+            if (explicitTriggerId) {
+                cancelOne(triggerId)
+                return removeOne(triggerId)
+            }
+            cancelAll()
+            return removeAll()
+        }
     }
 }

@@ -126,10 +126,19 @@ object ScheduleAlarmScheduler {
         appCtx: Context,
         taskId: String,
         triggerId: String?,
+    ): List<String> = resolveCancelTriggerIds(taskId, triggerId) {
+        ScheduleStore.get(appCtx).listAlarms()
+    }
+
+    /** 纯逻辑：给定当前闹钟表，计算需要取消的全部 triggerId（测试可注入）。 */
+    internal fun resolveCancelTriggerIds(
+        taskId: String,
+        triggerId: String?,
+        alarms: () -> List<ScheduleAlarmEntry>,
     ): List<String> {
         if (triggerId != null) return listOf(ScheduleAlarmKeys.normalizeTriggerId(triggerId))
         val ids = runCatching {
-            ScheduleStore.get(appCtx).listAlarms()
+            alarms()
                 .filter { it.taskId == taskId }
                 .map { it.triggerId }
                 .distinct()
@@ -137,25 +146,40 @@ object ScheduleAlarmScheduler {
         return ids.ifEmpty { listOf(ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) }
     }
 
+    /** 消费升级迁移丢弃的旧 once 任务 id，逐个取消其系统 PendingIntent。 */
+    internal fun cancelDroppedOnceAlarms(
+        store: ScheduleStore,
+        cancelTask: (String) -> Unit,
+    ): List<String> {
+        val ids = runCatching { store.consumeDroppedOnceTaskIds() }.getOrDefault(emptyList())
+        for (taskId in ids) {
+            runCatching { cancelTask(taskId) }
+        }
+        return ids
+    }
+
     /** 重启后重载所有启用任务；已过期的一次性任务跳过，周期任务推进到下一次。 */
     fun rescheduleAll(ctx: Context): RescheduleSummary {
         val appCtx = ctx.applicationContext ?: ctx
         val store = ScheduleStore.get(appCtx)
         val now = System.currentTimeMillis()
+        // 先读一次触发 v1→v2 迁移，确保丢弃的旧 once id 已持久化后再消费并取消。
+        val alarms = store.listAlarms()
+        cancelDroppedOnceAlarms(store) { taskId -> cancel(appCtx, taskId) }
         var exact = 0
         var inexact = 0
         var failed = 0
         var skipped = 0
-        for (entry in store.listAlarms()) {
+        for (entry in alarms) {
             if (!entry.enabled) {
                 skipped += 1
                 continue
             }
             val kind = ScheduleTime.normalizeKind(entry.triggerKind)
-            // 双保险：存量 once 任务绝不排程，清理并取消旧闹钟。
+            // 双保险：存量 once 任务绝不排程，先取消旧闹钟再清理。
             if (kind == ScheduleTime.KIND_ONCE) {
-                store.removeAlarm(entry.taskId, entry.triggerId)
                 cancel(appCtx, entry.taskId, entry.triggerId)
+                store.removeAlarm(entry.taskId, entry.triggerId)
                 skipped += 1
                 continue
             }
@@ -163,8 +187,8 @@ object ScheduleAlarmScheduler {
                 val zone = ZoneId.systemDefault()
                 val next = ScheduleCron.nextTriggerAt(entry.cronExpr, now, zone)
                 if (next == null) {
-                    store.removeAlarm(entry.taskId, entry.triggerId)
                     cancel(appCtx, entry.taskId, entry.triggerId)
+                    store.removeAlarm(entry.taskId, entry.triggerId)
                     skipped += 1
                     continue
                 }
@@ -178,16 +202,16 @@ object ScheduleAlarmScheduler {
                 if (ScheduleTime.isRecurring(entry.triggerKind)) {
                     val next = ScheduleAlarmPlanner.nextEntry(entry, now)
                     if (next == null) {
-                        store.removeAlarm(entry.taskId, entry.triggerId)
                         cancel(appCtx, entry.taskId, entry.triggerId)
+                        store.removeAlarm(entry.taskId, entry.triggerId)
                         skipped += 1
                         continue
                     }
                     store.upsertAlarm(next)
                     next
                 } else {
-                    store.removeAlarm(entry.taskId, entry.triggerId)
                     cancel(appCtx, entry.taskId, entry.triggerId)
+                    store.removeAlarm(entry.taskId, entry.triggerId)
                     skipped += 1
                     continue
                 }

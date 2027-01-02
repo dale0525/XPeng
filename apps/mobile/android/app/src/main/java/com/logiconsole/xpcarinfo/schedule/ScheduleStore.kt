@@ -101,6 +101,18 @@ class ScheduleStore internal constructor(
         count
     }
 
+    /** 读取尚未取消系统闹钟的旧 once 任务 id（不消费，供启动恢复/测试观测）。 */
+    fun pendingDroppedOnceTaskIds(): List<String> = synchronized(lock) {
+        parseStringList(prefs.getString(KEY_PENDING_ONCE_CLEANUP))
+    }
+
+    /** 取出并清空待清理的旧 once 任务 id；调用方负责 cancel 其 PendingIntent。 */
+    fun consumeDroppedOnceTaskIds(): List<String> = synchronized(lock) {
+        val ids = parseStringList(prefs.getString(KEY_PENDING_ONCE_CLEANUP))
+        if (ids.isNotEmpty()) prefs.remove(KEY_PENDING_ONCE_CLEANUP)
+        ids
+    }
+
     /** 兼容旧调用：第 4 个位置参数为 now。 */
     fun claimSlot(
         taskId: String,
@@ -117,13 +129,9 @@ class ScheduleStore internal constructor(
         now: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(lock) {
         val slots = readSlotsLocked().toMutableMap()
-        val key = ScheduleDedupe.slotKey(taskId, slot, vin, triggerId)
-        val normalizedTrigger = triggerId?.trim()?.takeIf { it.isNotEmpty() }
-        if (normalizedTrigger == ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) {
-            val legacyKey = ScheduleDedupe.slotKey(taskId, slot, vin)
-            if (ScheduleDedupe.isClaimed(slots, legacyKey, now)) return@synchronized false
-        }
-        val claimed = ScheduleDedupe.claim(slots, key, now)
+        val keys = compatSlotKeys(taskId, slot, vin, triggerId)
+        if (keys.any { ScheduleDedupe.isClaimed(slots, it, now) }) return@synchronized false
+        val claimed = ScheduleDedupe.claim(slots, keys.first(), now)
         if (claimed) writeSlotsLocked(slots)
         claimed
     }
@@ -144,12 +152,26 @@ class ScheduleStore internal constructor(
         now: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(lock) {
         val slots = readSlotsLocked()
-        if (ScheduleDedupe.isClaimed(slots, ScheduleDedupe.slotKey(taskId, slot, vin, triggerId), now)) {
-            return@synchronized true
+        compatSlotKeys(taskId, slot, vin, triggerId).any {
+            ScheduleDedupe.isClaimed(slots, it, now)
         }
-        val normalizedTrigger = triggerId?.trim()?.takeIf { it.isNotEmpty() }
-        normalizedTrigger == ScheduleAlarmKeys.DEFAULT_TRIGGER_ID &&
-            ScheduleDedupe.isClaimed(slots, ScheduleDedupe.slotKey(taskId, slot, vin), now)
+    }
+
+    /** 旧 3 元组与 default 4 元组双向兼容，避免存量缺省触发器双键分裂。 */
+    private fun compatSlotKeys(
+        taskId: String,
+        slot: String,
+        vin: String,
+        triggerId: String?,
+    ): List<String> {
+        val primary = ScheduleDedupe.slotKey(taskId, slot, vin, triggerId)
+        val trimmed = triggerId?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmed != null && trimmed != ScheduleAlarmKeys.DEFAULT_TRIGGER_ID) {
+            return listOf(primary)
+        }
+        val legacy = ScheduleDedupe.slotKey(taskId, slot, vin)
+        val defaultV2 = ScheduleDedupe.slotKey(taskId, slot, vin, ScheduleAlarmKeys.DEFAULT_TRIGGER_ID)
+        return listOf(primary, legacy, defaultV2).distinct()
     }
 
     fun recordStatus(
@@ -243,10 +265,31 @@ class ScheduleStore internal constructor(
         val migration = ScheduleAlarmMigration.migrate(v1, v2)
         val canonical = encodeAlarms(migration.alarms)
         if (v1Raw != null || v2Raw != canonical) {
-            prefs.putString(KEY_ALARMS_V2, canonical)
-            if (v1Raw != null) prefs.remove(KEY_ALARMS_V1)
+            val v2Ready = v2Raw == canonical || prefs.putString(KEY_ALARMS_V2, canonical)
+            val droppedReady = if (migration.droppedOnceTaskIds.isNotEmpty()) {
+                persistDroppedOnceLocked(migration.droppedOnceTaskIds)
+            } else {
+                true
+            }
+            // 原子性门禁：v2 与待清理列表都成功落盘后才删除 v1；写失败保留 v1 绝不丢数据。
+            if (v2Ready && droppedReady && v1Raw != null) {
+                prefs.remove(KEY_ALARMS_V1)
+            }
         }
         return migration.alarms
+    }
+
+    private fun persistDroppedOnceLocked(taskIds: List<String>): Boolean {
+        val existing = parseStringList(prefs.getString(KEY_PENDING_ONCE_CLEANUP))
+        val merged = (existing + taskIds).filter { it.isNotEmpty() }.distinct()
+        if (merged.isEmpty()) return true
+        return prefs.putString(KEY_PENDING_ONCE_CLEANUP, MiniJson.stringify(merged))
+    }
+
+    private fun parseStringList(raw: String?): List<String> {
+        if (raw == null) return emptyList()
+        val parsed = runCatching { MiniJson.parse(raw) }.getOrNull() as? List<*> ?: return emptyList()
+        return parsed.mapNotNull { (it as? String)?.trim()?.takeIf { value -> value.isNotEmpty() } }
     }
 
     private fun parseAlarms(raw: String?): List<ScheduleAlarmEntry> {
@@ -361,6 +404,7 @@ class ScheduleStore internal constructor(
         const val JS_PREFS_NAME = "xpeng"
         const val KEY_ALARMS_V2 = "alarms.v2"
         const val KEY_ALARMS_V1 = "alarms.v1"
+        const val KEY_PENDING_ONCE_CLEANUP = "alarms.once.cleanup"
         /** 兼容别名：新写入一律落 `alarms.v2`。 */
         const val KEY_ALARMS = KEY_ALARMS_V2
         const val KEY_SLOTS = "slots.v1"

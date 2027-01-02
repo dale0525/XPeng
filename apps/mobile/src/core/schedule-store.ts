@@ -37,6 +37,7 @@ import {
 import { validateConditionExprJson, validateTriggerExprJson } from '@xpeng/protocol/src/schedule-expr.ts';
 import { StorageKey } from './storage-keys.ts';
 import {
+  SCHEDULE_DEFAULT_TRIGGER_ID,
   normalizeScheduleGuards,
   normalizeScheduleTask,
 } from './schedule-normalize.ts';
@@ -337,24 +338,44 @@ export async function setBoundPileMac(mac: string | null | undefined): Promise<s
 interface ParsedTasks {
   tasks: ScheduleTask[];
   changed: boolean;
+  /** 仅当原始数组所有条目都合法解析时才允许读路径回写，避免损坏条目被截断抹除。 */
+  allValid: boolean;
 }
 
-/** 反序列化时逐条懒迁移旧结构；非法/损坏条目丢弃，避免一条坏数据拖垮列表。 */
+/** 键序无关的稳定序列化，避免仅键顺序差异触发无意义回写。 */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort();
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** 反序列化时逐条懒迁移旧结构；非法/损坏条目仅在内存跳过，不触发磁盘回写。 */
 function parseTasks(raw: string | null): ParsedTasks {
   const parsed = parseJson(raw);
-  if (!Array.isArray(parsed)) return { tasks: [], changed: false };
+  if (!Array.isArray(parsed)) return { tasks: [], changed: false, allValid: false };
   const tasks: ScheduleTask[] = [];
   let changed = false;
+  let allValid = true;
   for (const item of parsed) {
     const normalized = normalizeScheduleTask(item);
     if (!normalized) {
-      changed = true;
+      allValid = false;
       continue;
     }
-    if (JSON.stringify(normalized) !== JSON.stringify(item)) changed = true;
+    if (stableStringify(normalized) !== stableStringify(item)) changed = true;
     tasks.push(normalized);
   }
-  return { tasks, changed };
+  return { tasks, changed, allValid };
 }
 
 function validateTask(task: ScheduleTask, now: number): void {
@@ -475,9 +496,9 @@ export async function listScheduleTasks(): Promise<ScheduleTask[]> {
 
 async function listScheduleTasksInner(): Promise<ScheduleTask[]> {
   const raw = await safeGet(StorageKey.scheduleTasks);
-  const { tasks, changed } = parseTasks(raw);
-  if (changed && raw !== null) {
-    // 懒迁移：首次读到旧结构时回写归一化结果；写失败不阻塞读取。
+  const { tasks, changed, allValid } = parseTasks(raw);
+  if (changed && allValid && raw !== null) {
+    // 懒迁移：仅在所有条目均合法且确实发生归一化补全时回写；写失败不阻塞读取。
     try {
       await writeSet(StorageKey.scheduleTasks, JSON.stringify(tasks));
     } catch {
@@ -560,6 +581,21 @@ function slotKey(
   );
 }
 
+/** 旧 3 元组与 `default` 4 元组双向兼容：同一任务的缺省触发器不得双键重复触发。 */
+function compatSlotKeys(
+  taskId: string,
+  slot: string,
+  vin: string,
+  triggerId?: string | null,
+): string[] {
+  const primary = slotKey(taskId, slot, vin, triggerId);
+  const trimmed = typeof triggerId === 'string' ? triggerId.trim() : '';
+  if (trimmed && trimmed !== SCHEDULE_DEFAULT_TRIGGER_ID) return [primary];
+  const legacy = slotKey(taskId, slot, vin);
+  const defaultV2 = slotKey(taskId, slot, vin, SCHEDULE_DEFAULT_TRIGGER_ID);
+  return [...new Set([primary, legacy, defaultV2])];
+}
+
 /** 任务更新是否影响在途授权（禁用 / 模式 / 动作 / 提示词变化）。 */
 function taskGrantRelevantChanged(previous: ScheduleTask, next: ScheduleTask): boolean {
   if (previous.mode !== next.mode) return true;
@@ -597,17 +633,16 @@ export async function claimScheduleSlot(input: {
   return runExclusive(async () => {
     const now = runtime().now();
     const slots = parseSlots(await safeGet(StorageKey.scheduleSlots));
-    const key = slotKey(
-      String(input.taskId),
-      String(input.slot),
-      String(input.vin),
-      input.triggerId,
-    );
+    const taskId = String(input.taskId);
+    const slot = String(input.slot);
+    const vin = String(input.vin);
+    const key = slotKey(taskId, slot, vin, input.triggerId);
+    const compatKeys = compatSlotKeys(taskId, slot, vin, input.triggerId);
     const cutoff = now - SLOT_RETENTION_MS;
     for (const [existingKey, claimedAt] of Object.entries(slots)) {
       if (claimedAt < cutoff) delete slots[existingKey];
     }
-    if (slots[key] !== undefined) return false;
+    if (compatKeys.some((candidate) => slots[candidate] !== undefined)) return false;
     slots[key] = now;
     await writeSet(StorageKey.scheduleSlots, JSON.stringify(slots));
     return true;
@@ -624,16 +659,13 @@ export async function isScheduleSlotClaimed(input: {
   return runExclusive(async () => {
     const now = runtime().now();
     const slots = parseSlots(await safeGet(StorageKey.scheduleSlots));
-    const claimedAt =
-      slots[
-        slotKey(
-          String(input.taskId),
-          String(input.slot),
-          String(input.vin),
-          input.triggerId,
-        )
-      ];
-    return claimedAt !== undefined && claimedAt >= now - SLOT_RETENTION_MS;
+    const taskId = String(input.taskId);
+    const slot = String(input.slot);
+    const vin = String(input.vin);
+    return compatSlotKeys(taskId, slot, vin, input.triggerId).some((candidate) => {
+      const claimedAt = slots[candidate];
+      return claimedAt !== undefined && claimedAt >= now - SLOT_RETENTION_MS;
+    });
   });
 }
 

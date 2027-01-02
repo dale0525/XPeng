@@ -16,7 +16,6 @@ import { AppRegistry } from 'react-native';
 import type { ScheduleHeadlessPayload, ScheduleTaskRunResult } from '@xpeng/protocol';
 import type { ControlAuthContext } from '@xpeng/protocol/src/ai-control-gate.ts';
 import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
-import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location.ts';
 import { xpLog, native, readSelectedVin } from './native';
 import { ScheduleTaskRegistryError, runScheduleTask } from './schedule-task-registry.ts';
 import {
@@ -46,6 +45,7 @@ import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
 import { buildScheduleAlarmInputs } from '../ui/schedule/schedule-ui-model.ts';
 import { installSchedulePlugins } from './schedule-plugins.ts';
+import { resolveScheduleVehicleLocation } from './schedule-normalize.ts';
 
 /** 比原生 shortService 90s 硬超时早 5s 收尾，留出清理与日志时间。 */
 const HEADLESS_TIMEOUT_GUARD_MS = 85_000;
@@ -133,7 +133,7 @@ function currentStatus(): VehicleStatus | null {
   return statusProvider?.() ?? carLink.status ?? null;
 }
 
-const scheduleContextTools: ContextToolDeps = {
+export const scheduleContextTools: ContextToolDeps = {
   getPrivacySettings: () => aiConfigStore.getPrivacySettings(),
   weatherClient,
   getVehicles: () => [],
@@ -187,11 +187,10 @@ const scheduleContextTools: ContextToolDeps = {
   getVehicleLocation: async () => {
     try {
       const privacy = await aiConfigStore.getPrivacySettings();
-      if (privacy?.allowLocation !== true) return null;
+      return resolveScheduleVehicleLocation(currentStatus(), privacy?.allowLocation === true);
     } catch {
       return null;
     }
-    return vehicleLocationFromStatus(currentStatus());
   },
   locationPermission: async () => {
     try {

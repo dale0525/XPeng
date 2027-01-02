@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -10,6 +11,7 @@ import {
 import {
   guardsToConditionExpr,
   normalizeScheduleTask,
+  resolveScheduleVehicleLocation,
 } from '../apps/mobile/src/core/schedule-normalize.ts';
 import {
   ScheduleStoreError,
@@ -18,6 +20,7 @@ import {
   appendScheduleLog,
   claimScheduleSlot,
   getScheduleTask,
+  isScheduleSlotClaimed,
   listScheduleLogs,
   listScheduleTasks,
   saveScheduleTask,
@@ -136,6 +139,7 @@ test('旧 once 保留反序列化兼容但不生成 triggerExpr；非法结构�
     makeLegacyTask({
       triggerExpr: {
         type: 'and',
+        windowMinutes: 5,
         children: [
           { type: 'time', triggerId: 'dup', kind: 'daily', time: '07:30' },
           { type: 'time', triggerId: 'dup', kind: 'daily', time: '08:30' },
@@ -144,6 +148,37 @@ test('旧 once 保留反序列化兼容但不生成 triggerExpr；非法结构�
     }),
   );
   assert.equal(duplicate, null);
+  const trimmedDuplicate = normalizeScheduleTask(
+    makeLegacyTask({
+      triggerExpr: {
+        type: 'and',
+        windowMinutes: 5,
+        children: [
+          { type: 'time', triggerId: 'dup', kind: 'daily', time: '07:30' },
+          { type: 'time', triggerId: ' dup ', kind: 'daily', time: '08:30' },
+        ],
+      },
+    }),
+  );
+  assert.equal(trimmedDuplicate, null);
+  const trimmedId = normalizeScheduleTask(
+    makeLegacyTask({
+      triggerExpr: {
+        type: 'time',
+        triggerId: '  t1  ',
+        kind: 'daily',
+        time: '07:30',
+      },
+    }),
+  );
+  assert.equal((trimmedId?.triggerExpr as { triggerId?: string } | undefined)?.triggerId, 't1');
+
+  const onceWithWindow = normalizeScheduleTask(
+    makeLegacyTask({ trigger: { kind: 'once', time: '07:30', windowSeconds: 120 } }),
+  );
+  assert.ok(onceWithWindow);
+  assert.equal(onceWithWindow!.trigger.windowSeconds, 120);
+  assert.equal(onceWithWindow!.triggerExpr, undefined);
 });
 
 test('guardsToConditionExpr 覆盖边界映射且空 guards 不产生表达式', () => {
@@ -200,12 +235,13 @@ test('日志白名单放行 ble/poll/phone 来源与 triggerId', async () => {
       triggerSource: source,
       triggerId: 'trigger-a',
       slot: '2027-01-02T07:30',
-      status: 'ok',
+      status: 'success',
       steps: [],
       durationMs: 1,
       redactedSummary: 'ok',
       createdAt: BASE_TIME,
     });
+    assert.equal(entry.status, 'success');
     assert.equal(entry.triggerSource, source);
     assert.equal(entry.triggerId, 'trigger-a');
   }
@@ -311,6 +347,280 @@ test('事件历史桥接构造 schema 记录并透传原生读写/游标/清空'
     assert.equal(cleared, true);
   } finally {
     __setScheduleNativeForTest(null);
+  }
+});
+
+test('存量 once windowSeconds 可读且不删库；含损坏条目的读路径不回写截断', async () => {
+  const fake = setupStore();
+  const once = makeLegacyTask({
+    id: 'legacy-once',
+    trigger: { kind: 'once', time: '07:30', windowSeconds: 120 },
+    guards: undefined,
+  });
+  const broken = { id: 'broken', mode: 'rule' };
+  fake.map.set(StorageKey.scheduleTasks, JSON.stringify([once, broken]));
+  const rawBefore = fake.map.get(StorageKey.scheduleTasks);
+  const tasks = await listScheduleTasks();
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0]!.id, 'legacy-once');
+  assert.equal(tasks[0]!.trigger.windowSeconds, 120);
+  assert.equal(tasks[0]!.triggerExpr, undefined);
+  assert.equal(fake.map.get(StorageKey.scheduleTasks), rawBefore, '损坏条目存在时不得回写截断磁盘');
+
+  fake.map.set(StorageKey.scheduleTasks, JSON.stringify([once]));
+  const single = await listScheduleTasks();
+  assert.equal(single.length, 1);
+  assert.equal(single[0]!.trigger.windowSeconds, 120);
+  const persisted = JSON.parse(fake.map.get(StorageKey.scheduleTasks) ?? '[]') as Array<
+    Record<string, unknown>
+  >;
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]!.id, 'legacy-once');
+  assert.equal(
+    (persisted[0]!.trigger as Record<string, unknown>).windowSeconds,
+    120,
+  );
+});
+
+test('槽位 triggerId trim 与 null/default 双向兼容且与 Kotlin 同构', async () => {
+  const fake = setupStore();
+  assert.equal(
+    await claimScheduleSlot({
+      taskId: 'task-1',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: ' a ',
+    }),
+    true,
+  );
+  assert.equal(
+    await claimScheduleSlot({
+      taskId: 'task-1',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: 'a',
+    }),
+    false,
+  );
+  assert.equal(
+    await isScheduleSlotClaimed({
+      taskId: 'task-1',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: 'a',
+    }),
+    true,
+  );
+  assert.equal(
+    await claimScheduleSlot({
+      taskId: 'task-null',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+    }),
+    true,
+  );
+  assert.equal(
+    await isScheduleSlotClaimed({
+      taskId: 'task-null',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: 'default',
+    }),
+    true,
+  );
+  assert.equal(
+    await claimScheduleSlot({
+      taskId: 'task-null',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: 'default',
+    }),
+    false,
+  );
+  assert.equal(
+    await claimScheduleSlot({
+      taskId: 'task-default',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+      triggerId: 'default',
+    }),
+    true,
+  );
+  assert.equal(
+    await isScheduleSlotClaimed({
+      taskId: 'task-default',
+      slot: '2027-01-02T07:30',
+      vin: 'VIN123',
+    }),
+    true,
+  );
+  const slots = JSON.parse(fake.map.get(StorageKey.scheduleSlots) ?? '{}') as Record<string, number>;
+  assert.ok('["task-1","2027-01-02T07:30","VIN123","a"]' in slots);
+  assert.ok('["task-null","2027-01-02T07:30","VIN123"]' in slots);
+  assert.ok('["task-default","2027-01-02T07:30","VIN123","default"]' in slots);
+});
+
+let scheduleHooksInstalled = false;
+function ensureScheduleHooks(): void {
+  if (scheduleHooksInstalled) return;
+  scheduleHooksInstalled = true;
+  const fakeBleUrl = `data:text/javascript,${encodeURIComponent(`
+const state = {
+  listeners: new Set(),
+  subscribeCalls: 0,
+  emit(event) { for (const listener of [...state.listeners]) listener(event); },
+};
+globalThis.__xpengFakeBle = state;
+export const bleLink = {};
+export function subscribeBleAutomationEvent(listener) {
+  state.subscribeCalls += 1;
+  state.listeners.add(listener);
+  return () => { state.listeners.delete(listener); };
+}
+`)}`;
+  const reactNativeUrl = `data:text/javascript,${encodeURIComponent(`
+const dummy = new Proxy({}, { get: (_t, prop) => prop === 'then' ? undefined : () => Promise.resolve(null) });
+const aiConfig = {
+  getPrivacySettings: async () => globalThis.__xpengTestPrivacy ?? { allowLocation: false, allowWifi: false },
+};
+export const NativeModules = new Proxy({ XpengNet: dummy, XpengAiConfig: aiConfig }, {
+  get: (target, prop) => prop in target ? target[prop] : dummy,
+});
+export class NativeEventEmitter { addListener() { return { remove() {} }; } }
+export const AppRegistry = { registerHeadlessTask() {} };
+export const AppState = { currentState: 'active', addEventListener: () => ({ remove() {} }) };
+export const PermissionsAndroid = { PERMISSIONS: {}, RESULTS: {}, check: async () => true, request: async () => 'granted', requestMultiple: async () => ({}) };
+export const LogBox = { ignoreLogs() {} };
+export default { NativeModules, AppRegistry, AppState, NativeEventEmitter, PermissionsAndroid, LogBox };
+`)}`;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'react-native') return { url: reactNativeUrl, shortCircuit: true };
+      if (
+        (specifier === './ble.ts' || specifier === './ble') &&
+        context.parentURL &&
+        (context.parentURL.endsWith('/schedule-task.ts') ||
+          context.parentURL.endsWith('/schedule-plugins.ts'))
+      ) {
+        return { url: fakeBleUrl, shortCircuit: true };
+      }
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (!specifier.endsWith('.ts')) {
+          try {
+            return nextResolve(`${specifier}.ts`, context);
+          } catch {
+            // 保留原始解析错误。
+          }
+        }
+        throw error;
+      }
+    },
+  });
+}
+
+test('schedule-task getVehicleLocation 隐私门控真实行为', async () => {
+  const status = {
+    interval: { drive: { latitude: 31.2, longitude: 121.4, angle: 90 } },
+  } as never;
+  assert.equal(resolveScheduleVehicleLocation(status, false), null);
+  assert.deepEqual(resolveScheduleVehicleLocation(status, true), {
+    lat: 31.2,
+    lon: 121.4,
+    headingDeg: 90,
+  });
+
+  ensureScheduleHooks();
+  const ai = await import('../apps/mobile/src/core/ai-config-store.ts');
+  const mod = await import('../apps/mobile/src/core/schedule-task.ts');
+  mod.setScheduleStatusProvider(() => status);
+  await ai.aiConfigStore.setPrivacySettings({ allowLocation: false, allowWifi: false });
+  try {
+    assert.equal(await mod.scheduleContextTools.getVehicleLocation!(), null);
+    await ai.aiConfigStore.setPrivacySettings({ allowLocation: true });
+    assert.deepEqual(await mod.scheduleContextTools.getVehicleLocation!(), {
+      lat: 31.2,
+      lon: 121.4,
+      headingDeg: 90,
+    });
+    mod.setScheduleStatusProvider(
+      () => ({ interval: { drive: { latitude: 31.2, longitude: 121.4, coordValid: 0 } } }) as never,
+    );
+    assert.equal(await mod.scheduleContextTools.getVehicleLocation!(), null);
+  } finally {
+    mod.setScheduleStatusProvider(null);
+    await ai.aiConfigStore.setPrivacySettings({ allowLocation: false });
+  }
+});
+
+test('schedule-plugins 引用计数、晚注册与卸载生命周期行为', async () => {
+  ensureScheduleHooks();
+  const plugins = await import('../apps/mobile/src/core/schedule-plugins.ts');
+  plugins.__resetSchedulePluginsForTest();
+  const fakeBle = (globalThis as Record<string, unknown>).__xpengFakeBle as {
+    listeners: Set<unknown>;
+    subscribeCalls: number;
+    emit(event: Record<string, unknown>): void;
+  };
+  fakeBle.listeners.clear();
+  fakeBle.subscribeCalls = 0;
+  const reported: Array<Record<string, unknown>> = [];
+  __setScheduleNativeForTest(
+    () =>
+      ({
+        reportBleEvent: async (input: Record<string, unknown>) => {
+          reported.push(input);
+          return true;
+        },
+      }) as never,
+  );
+  try {
+    let installs = 0;
+    let disposes = 0;
+    plugins.registerSchedulePlugin({
+      name: 'p1',
+      install() {
+        installs += 1;
+        return () => {
+          disposes += 1;
+        };
+      },
+    });
+    const uninstall1 = plugins.installSchedulePlugins();
+    const uninstall2 = plugins.installSchedulePlugins();
+    assert.equal(fakeBle.subscribeCalls, 1);
+    assert.equal(installs, 1);
+    fakeBle.emit({ event: 'connected', occurredAt: 123, vin: 'VIN1', deviceAddress: 'AA', source: 'link' });
+    await Promise.resolve();
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0]!.event, 'connected');
+
+    uninstall2();
+    assert.equal(fakeBle.listeners.size, 1, '释放重复句柄不得误伤主运行时订阅');
+    assert.equal(disposes, 0);
+
+    let lateInstalls = 0;
+    let lateDisposes = 0;
+    const unregisterLate = plugins.registerSchedulePlugin({
+      name: 'late',
+      install() {
+        lateInstalls += 1;
+        return () => {
+          lateDisposes += 1;
+        };
+      },
+    });
+    assert.equal(lateInstalls, 1, '安装后晚注册插件应立即激活');
+    unregisterLate();
+    assert.equal(lateDisposes, 1);
+
+    uninstall1();
+    assert.equal(fakeBle.listeners.size, 0);
+    assert.equal(disposes, 1);
+  } finally {
+    __setScheduleNativeForTest(null);
+    plugins.__resetSchedulePluginsForTest();
   }
 });
 

@@ -395,7 +395,7 @@ function logKeepAliveFailure(stage: string, error: unknown): void {
 }
 
 const transport = new NativeBleTransport();
-let lastAutomationLinkConnected = false;
+let lastAutomationLinkMac: string | null = null;
 const link = new BleLink(transport, authMaterialFor, {
   timers: nativeTimers,
   // 握手/指令回执超时也必须原生计时：后台 JS setTimeout 停摆会让 execute() 永久挂起。
@@ -413,8 +413,15 @@ const link = new BleLink(transport, authMaterialFor, {
   },
   onStateChange: (state) => {
     if (state.kind === 'connected') {
-      if (!lastAutomationLinkConnected) {
-        lastAutomationLinkConnected = true;
+      if (lastAutomationLinkMac !== state.mac) {
+        if (lastAutomationLinkMac) {
+          emitBleAutomationEvent('disconnected', {
+            deviceAddress: lastAutomationLinkMac,
+            vin: holdTarget?.vin ?? currentVehicleVin,
+            source: 'link',
+          });
+        }
+        lastAutomationLinkMac = state.mac;
         emitBleAutomationEvent('connected', {
           deviceAddress: state.mac,
           vin: holdTarget?.vin ?? currentVehicleVin,
@@ -431,10 +438,11 @@ const link = new BleLink(transport, authMaterialFor, {
       // 用户站在车旁 0 个有效 RSSI，只能手动解锁。
       void onLinkEstablished(state.mac);
     } else if (state.kind === 'backoff') {
-      if (lastAutomationLinkConnected) {
-        lastAutomationLinkConnected = false;
+      if (lastAutomationLinkMac) {
+        const disconnectedMac = lastAutomationLinkMac;
+        lastAutomationLinkMac = null;
         emitBleAutomationEvent('disconnected', {
-          deviceAddress: state.mac,
+          deviceAddress: disconnectedMac,
           vin: holdTarget?.vin ?? currentVehicleVin,
           source: 'link',
         });
@@ -445,9 +453,11 @@ const link = new BleLink(transport, authMaterialFor, {
         state.attempts <= 1 ? '未发现车辆蓝牙，正在重试' : '连接已断开，正在重连',
       );
     } else if (state.kind === 'idle') {
-      if (lastAutomationLinkConnected) {
-        lastAutomationLinkConnected = false;
+      if (lastAutomationLinkMac) {
+        const disconnectedMac = lastAutomationLinkMac;
+        lastAutomationLinkMac = null;
         emitBleAutomationEvent('disconnected', {
+          deviceAddress: disconnectedMac,
           vin: holdTarget?.vin ?? currentVehicleVin,
           source: 'link',
         });
@@ -1806,6 +1816,12 @@ async function executePreparedV2(vin: string, commandCode: number, expectCommand
   // 车端回了非 200 且非 163（163 = 已动作但语义未定）：落一条 ack 回退诊断。
   if (ack.code !== 200 && ack.code !== 163) {
     diagBleFallback({ reason: 'ack', elapsedMs: Date.now() - startedAt });
+  } else if (commandCode === 1 || commandCode === 2) {
+    emitBleAutomationEvent(commandCode === 1 ? 'unlock' : 'lock', {
+      deviceAddress: context.mac,
+      vin,
+      source: 'manual',
+    });
   }
   return ack;
 }
@@ -2558,6 +2574,7 @@ async function runProximityActionWithRetry(action: ProximityAction, attempt = 1,
       void bridge.notifyEvent('已自动锁车', '离开车辆后已通过云端上锁').catch(() => {});
       // 同上：云端锁成功也要立刻清缓存并进入沉降窗，否则会连续重复下发。
       markActionLockSettling('lock');
+      emitBleAutomationEvent('auto_lock', { ...(mac ? { deviceAddress: mac } : {}), vin, source: 'proximity' });
       // 云端兜底成功也是操作成功：executeV2 失败时留下的 operationError 不清，
       // uiState() 会恒返回 phase:'error'，走远后蓝牙状态一直显示「异常」。
       operationError = undefined;

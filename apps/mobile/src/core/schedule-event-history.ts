@@ -75,10 +75,18 @@ export function buildScheduleEventHistoryEntry(
   if (!isValidSource(source)) return null;
   const type = typeof input.type === 'string' ? input.type.trim() : '';
   if (!type) return null;
-  const occurredAt =
-    typeof input.occurredAt === 'number' && Number.isFinite(input.occurredAt)
-      ? input.occurredAt
-      : Date.now();
+  let occurredAt: number;
+  if (input.occurredAt === undefined) {
+    occurredAt = Date.now();
+  } else if (
+    typeof input.occurredAt === 'number' &&
+    Number.isFinite(input.occurredAt) &&
+    input.occurredAt >= 0
+  ) {
+    occurredAt = input.occurredAt;
+  } else {
+    return null;
+  }
   const eventId =
     typeof input.eventId === 'string' && input.eventId.trim()
       ? input.eventId.trim()

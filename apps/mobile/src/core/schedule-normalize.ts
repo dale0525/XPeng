@@ -29,6 +29,8 @@ import {
   type ScheduleConditionLeafExpr,
   type TriggerExpr,
 } from '@xpeng/protocol/src/schedule-expr.ts';
+import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location.ts';
+import type { VehicleStatus } from '@xpeng/protocol/src/vehicles.ts';
 
 /** 旧单触发器迁移到 `triggerExpr` 时使用的稳定 triggerId，与 Android 端缺省值一致。 */
 export const SCHEDULE_DEFAULT_TRIGGER_ID = 'default';
@@ -308,15 +310,31 @@ function parseLegacyTrigger(raw: unknown): TriggerParseResult {
   if (typeof kind !== 'string') return { ok: false };
 
   if (kind === 'once') {
-    if (raw.expr !== undefined || raw.weekdays !== undefined || raw.windowSeconds !== undefined) {
+    if (raw.expr !== undefined || raw.weekdays !== undefined) {
       return { ok: false };
     }
     if (raw.time !== undefined && (typeof raw.time !== 'string' || !TIME_RE.test(raw.time))) {
       return { ok: false };
     }
+    if (raw.windowSeconds !== undefined) {
+      if (
+        typeof raw.windowSeconds !== 'number' ||
+        !Number.isInteger(raw.windowSeconds) ||
+        raw.windowSeconds < 0 ||
+        raw.windowSeconds > 3600
+      ) {
+        return { ok: false };
+      }
+    }
     return {
       ok: true,
-      trigger: { kind: 'once', ...(raw.time !== undefined ? { time: raw.time } : {}) },
+      trigger: {
+        kind: 'once',
+        ...(raw.time !== undefined ? { time: raw.time } : {}),
+        ...(raw.windowSeconds !== undefined
+          ? { windowSeconds: raw.windowSeconds as number }
+          : {}),
+      },
     };
   }
 
@@ -349,9 +367,10 @@ export function triggerToTriggerExpr(
   if (!trigger || typeof trigger !== 'object' || !isActiveScheduleTriggerKind(trigger.kind)) {
     return null;
   }
+  const normalizedTriggerId = triggerId.trim() || SCHEDULE_DEFAULT_TRIGGER_ID;
   const leaf: Record<string, unknown> = {
     type: 'time',
-    triggerId,
+    triggerId: normalizedTriggerId,
     kind: trigger.kind,
   };
   if (trigger.kind === 'cron') {
@@ -393,8 +412,10 @@ function normalizeTriggerIds(input: TriggerExpr): TriggerExpr | null {
     if (record.triggerId === undefined) continue;
     const id = record.triggerId;
     if (typeof id !== 'string' || !id.trim()) return null;
-    if (used.has(id)) return null;
-    used.add(id);
+    const normalizedId = id.trim();
+    if (used.has(normalizedId)) return null;
+    used.add(normalizedId);
+    record.triggerId = normalizedId;
   }
 
   for (let index = 0; index < leaves.length; index += 1) {
@@ -563,6 +584,18 @@ export const normalizeTask = normalizeScheduleTask;
 export const normalizeStoredScheduleTask = normalizeScheduleTask;
 export const migrateLegacyScheduleTask = normalizeScheduleTask;
 export const normalizeLegacyScheduleTask = normalizeScheduleTask;
+
+/**
+ * 定时任务车位置注入门控：隐私开关未显式开启时绝不解析/暴露坐标；
+ * 开启时从当前车况状态帧按协议层同一规则解析。
+ */
+export function resolveScheduleVehicleLocation(
+  status: VehicleStatus | null | undefined,
+  allowLocation: boolean,
+): ReturnType<typeof vehicleLocationFromStatus> {
+  if (allowLocation !== true) return null;
+  return vehicleLocationFromStatus(status);
+}
 
 /** 批量归一化：丢弃非法条目，返回合法任务与是否发生迁移。 */
 export function normalizeScheduleTasks(raw: unknown): {

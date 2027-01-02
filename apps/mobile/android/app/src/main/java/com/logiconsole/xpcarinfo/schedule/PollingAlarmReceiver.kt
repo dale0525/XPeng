@@ -11,7 +11,19 @@ import android.util.Log
  */
 class PollingAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        Log.d(TAG, "polling alarm received action=${intent.action}")
+        val taskId = intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_TASK_ID)?.trim().orEmpty()
+        val triggerId = intent.getStringExtra(ScheduleAlarmScheduler.EXTRA_TRIGGER_ID)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        try {
+            if (taskId.isNotEmpty()) {
+                PollingAutomationHandler.onPoll(taskId, triggerId)
+            } else {
+                Log.d(TAG, "polling alarm received without taskId action=${intent.action}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "polling alarm forward failed: ${e.javaClass.simpleName} ${e.message}")
+        }
     }
 
     companion object {
