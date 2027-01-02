@@ -12,18 +12,34 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_SCHEDULE_POLICY,
+  SCHEDULE_ACTIVE_TRIGGER_KINDS,
+  SCHEDULE_ALARM_KEY_V2_PREFIX,
   SCHEDULE_ALLOWED_WAIT_SECONDS,
   SCHEDULE_BUDGET_MS,
   SCHEDULE_DEFAULT_COOLDOWN_MS,
+  SCHEDULE_EVENT_HISTORY_SCHEMA,
   SCHEDULE_HEADLESS_TIMEOUT_MS,
   SCHEDULE_LOG_RETENTION_DAYS,
   SCHEDULE_MAX_LOGS,
   SCHEDULE_MAX_TOOL_STEPS,
   SCHEDULE_MAX_TOTAL_WAIT_MS,
   SCHEDULE_PENDING_CONFIRM_TTL_MS,
+  SCHEDULE_POLL_DEFAULT_INTERVAL_MINUTES,
+  SCHEDULE_POLL_INTERVAL_MINUTES,
+  SCHEDULE_TRIGGER_SOURCES,
+  encodeScheduleAlarmKeyV2,
+  encodeScheduleSlotKeyV1,
+  encodeScheduleSlotKeyV2,
+  isLegacyScheduleTriggerKind,
+  isScheduleAlarmKeyV2,
   normalizePileMac,
   normalizeSchedulePolicy,
+  parseLegacyScheduleSlotKey,
+  parseScheduleAlarmKeyV2,
+  parseScheduleSlotKey,
+  parseScheduleSlotKeyV2,
   sanitizeSchedulePendingArgs,
+  validateNewScheduleTriggerKind,
   validateScheduleActionWaits,
   validateScheduleWaitSeconds,
 } from '../packages/protocol/src/schedule-contracts.ts';
@@ -75,6 +91,23 @@ import {
   unregisterScheduleTaskRunner,
 } from '../apps/mobile/src/core/schedule-task-registry.ts';
 import { StorageKey } from '../apps/mobile/src/core/storage-keys.ts';
+import {
+  __setScheduleNativeForTest,
+  appendEventHistory,
+  cancelPoll,
+  checkPhonePermission,
+  clearEventHistory,
+  getEventHistoryCursor,
+  getPairedBluetoothDevices,
+  getPollStatus,
+  listEventHistory,
+  readEventHistory,
+  reportBleEvent,
+  schedulePoll,
+  setEventHistoryCursor,
+  startPhoneEventListener,
+  stopPhoneEventListener,
+} from '../apps/mobile/src/core/native-schedule.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const UID = 'uid-1001';
@@ -1102,4 +1135,141 @@ test('P2-2 日志 7 天窗口：旧 createdAt 拒绝落盘、读路径过滤过�
     logs.map((log) => log.id),
     ['new'],
   );
+});
+
+test('T0 契约：once 仅用于旧数据识别，新建/新排程拒绝且保留 active 列表', () => {
+  assert.equal(isLegacyScheduleTriggerKind('once'), true);
+  assert.equal(isLegacyScheduleTriggerKind('daily'), false);
+  assert.equal(SCHEDULE_ACTIVE_TRIGGER_KINDS.includes('once' as never), false);
+  assert.deepEqual(SCHEDULE_ACTIVE_TRIGGER_KINDS, [
+    'daily',
+    'workdays',
+    'weekends',
+    'custom',
+    'cron',
+  ]);
+  assert.equal(validateNewScheduleTriggerKind('cron').ok, true);
+  const legacy = validateNewScheduleTriggerKind('once');
+  assert.equal(legacy.ok, false);
+  assert.equal(legacy.code, 'E_TRIGGER_ONCE_LEGACY');
+  const invalid = validateNewScheduleTriggerKind('moon');
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'E_TRIGGER_KIND_INVALID');
+});
+
+test('T0 契约：ScheduleTriggerSource 扩展、alarms.v2 复合键与 slots 键兼容旧 3 元组', () => {
+  assert.deepEqual([...SCHEDULE_TRIGGER_SOURCES], [
+    'alarm',
+    'external',
+    'manual',
+    'ble',
+    'poll',
+    'phone',
+  ]);
+
+  const alarmKey = encodeScheduleAlarmKeyV2({ taskId: 'task|1', triggerId: 't-1' });
+  assert.ok(alarmKey);
+  assert.ok(alarmKey!.startsWith(SCHEDULE_ALARM_KEY_V2_PREFIX));
+  assert.equal(alarmKey, encodeScheduleAlarmKeyV2({ taskId: 'task|1', triggerId: 't-1' }));
+  assert.deepEqual(parseScheduleAlarmKeyV2(alarmKey), { taskId: 'task|1', triggerId: 't-1' });
+  assert.equal(isScheduleAlarmKeyV2(alarmKey), true);
+  // 旧版单键（裸 taskId）不会被误识别为 v2 复合键。
+  assert.equal(parseScheduleAlarmKeyV2('task|1'), null);
+  assert.equal(isScheduleAlarmKeyV2('task|1'), false);
+  assert.equal(encodeScheduleAlarmKeyV2({ taskId: '', triggerId: 't-1' }), null);
+  assert.equal(parseScheduleAlarmKeyV2(`${SCHEDULE_ALARM_KEY_V2_PREFIX}[1,2,3]`), null);
+
+  const legacySlotKey = encodeScheduleSlotKeyV1({ taskId: 'task-1', slot: '2026-01-01T07:30', vin: 'VIN1' });
+  assert.equal(legacySlotKey, JSON.stringify(['task-1', '2026-01-01T07:30', 'VIN1']));
+  const v2SlotKey = encodeScheduleSlotKeyV2({
+    taskId: 'task-1',
+    slot: '2026-01-01T07:30',
+    vin: 'VIN1',
+    triggerId: 't-1',
+  });
+  assert.equal(
+    v2SlotKey,
+    JSON.stringify(['task-1', '2026-01-01T07:30', 'VIN1', 't-1']),
+  );
+  assert.deepEqual(parseScheduleSlotKey(legacySlotKey), {
+    version: 1,
+    taskId: 'task-1',
+    slot: '2026-01-01T07:30',
+    vin: 'VIN1',
+  });
+  assert.deepEqual(parseScheduleSlotKey(v2SlotKey), {
+    version: 2,
+    taskId: 'task-1',
+    slot: '2026-01-01T07:30',
+    vin: 'VIN1',
+    triggerId: 't-1',
+  });
+  assert.deepEqual(parseLegacyScheduleSlotKey(legacySlotKey), {
+    taskId: 'task-1',
+    slot: '2026-01-01T07:30',
+    vin: 'VIN1',
+  });
+  assert.equal(parseLegacyScheduleSlotKey(v2SlotKey), null);
+  assert.deepEqual(parseScheduleSlotKeyV2(v2SlotKey), {
+    taskId: 'task-1',
+    slot: '2026-01-01T07:30',
+    vin: 'VIN1',
+    triggerId: 't-1',
+  });
+  assert.equal(parseScheduleSlotKeyV2(legacySlotKey), null);
+  assert.equal(parseScheduleSlotKey('[1,2]'), null);
+  assert.equal(encodeScheduleSlotKeyV2({ taskId: 'a', slot: 'b', vin: 'c', triggerId: '' }), null);
+
+  assert.equal(SCHEDULE_EVENT_HISTORY_SCHEMA, 'eventHistory.v1');
+  assert.deepEqual([...SCHEDULE_POLL_INTERVAL_MINUTES], [15, 30, 60]);
+  assert.equal(SCHEDULE_POLL_DEFAULT_INTERVAL_MINUTES, 30);
+});
+
+test('T0 桥接预留：native-schedule eventHistory/poll/phone/ble 在原生缺失时安全 no-op 回退', async () => {
+  const entry = {
+    schemaVersion: SCHEDULE_EVENT_HISTORY_SCHEMA,
+    eventId: 'evt-1',
+    source: 'phone' as const,
+    type: 'wifi.connected',
+    occurredAt: BASE_TIME,
+    payload: { ssid: 'Home' },
+  };
+  for (const resolver of [() => null, () => ({} as never)]) {
+    __setScheduleNativeForTest(resolver);
+    try {
+      assert.equal(await appendEventHistory(entry), false);
+      assert.deepEqual(await listEventHistory(), {
+        schemaVersion: 'eventHistory.v1',
+        entries: [],
+        nextCursor: null,
+      });
+      assert.equal(await readEventHistory('evt-1'), null);
+      assert.equal(await getEventHistoryCursor(), null);
+      assert.equal(await setEventHistoryCursor({ occurredAt: BASE_TIME, eventId: 'evt-1' }), false);
+      assert.equal(await clearEventHistory(), false);
+
+      assert.equal(
+        await schedulePoll({ taskId: 'task-1', intervalMinutes: 30, fields: ['vehicle.locked'] }),
+        false,
+      );
+      assert.equal(await cancelPoll('task-1'), false);
+      assert.deepEqual(await getPollStatus(), {
+        supported: false,
+        scheduled: false,
+        taskIds: [],
+        intervalMinutes: null,
+        lastPolledAt: null,
+        nextPollAt: null,
+      });
+
+      assert.equal(await checkPhonePermission('bluetooth'), false);
+      assert.deepEqual(await getPairedBluetoothDevices(), []);
+      assert.equal(await startPhoneEventListener({ wifi: true, charging: true }), false);
+      assert.equal(await stopPhoneEventListener(), false);
+
+      assert.equal(await reportBleEvent({ event: 'connected', taskId: 'task-1' }), false);
+    } finally {
+      __setScheduleNativeForTest(null);
+    }
+  }
 });

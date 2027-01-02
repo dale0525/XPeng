@@ -69,6 +69,8 @@ export interface ScheduleGuardSnapshotSummary {
   vehicleOnline: boolean | null;
   pileConnected: boolean | null;
   outsideTempC: number | null;
+  /** 真实体感温度；缺失 apparentTemperatureC 时安全回退室外气温 temperatureC（evaluate 输出恒有值，可选以兼容既有构造方）。 */
+  apparentTempC?: number | null;
   weatherText: string | null;
   precipitationProbabilityPercent: number | null;
   phoneBatteryPercent: number | null;
@@ -92,6 +94,7 @@ const EMPTY_SNAPSHOT: ScheduleGuardSnapshotSummary = {
   vehicleOnline: null,
   pileConnected: null,
   outsideTempC: null,
+  apparentTempC: null,
   weatherText: null,
   precipitationProbabilityPercent: null,
   phoneBatteryPercent: null,
@@ -322,8 +325,11 @@ export async function evaluateScheduleGuards(
       } else {
         const data = result.data;
         const temp = finiteNumber(data.temperatureC);
+        const apparentRaw = finiteNumber(data.apparentTemperatureC);
+        const apparentTemp = apparentRaw ?? temp;
         const precip = finiteNumber(data.precipitationProbabilityPercent);
         snapshot.outsideTempC = temp;
+        snapshot.apparentTempC = apparentTemp;
         snapshot.weatherText = data.weatherText;
         snapshot.precipitationProbabilityPercent = precip;
         if (!data.ok) {
@@ -344,53 +350,77 @@ export async function evaluateScheduleGuards(
             limitRaw: unknown,
             wording: '未低于' | '未低于或等于' = '未低于',
             inclusive = false,
+            actualTemp: number | null = temp,
+            label = '室外',
           ) => {
             const limit = finiteNumber(limitRaw);
             evaluated.push(guardName);
             if (limit === null) {
-              violations.push(violation('invalid_guard', guardName, '室外温度守卫配置无效，已跳过本定时任务'));
-              return;
-            }
-            if (temp === null) {
               violations.push(
-                violation('weather_unavailable', guardName, '未获取到室外温度，已跳过本定时任务', limit, null),
+                violation('invalid_guard', guardName, `${label}温度守卫配置无效，已跳过本定时任务`),
               );
               return;
             }
-            const tooHot = inclusive ? temp > limit : temp >= limit;
+            if (actualTemp === null) {
+              violations.push(
+                violation(
+                  'weather_unavailable',
+                  guardName,
+                  `未获取到${label}温度，已跳过本定时任务`,
+                  limit,
+                  null,
+                ),
+              );
+              return;
+            }
+            const tooHot = inclusive ? actualTemp > limit : actualTemp >= limit;
             if (tooHot) {
               violations.push(
                 violation(
                   'outside_too_hot',
                   guardName,
-                  `室外 ${formatNumber(temp)}℃ ${wording} ${formatNumber(limit)}℃`,
+                  `${label} ${formatNumber(actualTemp)}℃ ${wording} ${formatNumber(limit)}℃`,
                   limit,
-                  temp,
+                  actualTemp,
                 ),
               );
             }
           };
-          const checkMin = (guardName: string, limitRaw: unknown, wording = '未高于') => {
+          const checkMin = (
+            guardName: string,
+            limitRaw: unknown,
+            wording = '未高于',
+            actualTemp: number | null = temp,
+            label = '室外',
+          ) => {
             const limit = finiteNumber(limitRaw);
             evaluated.push(guardName);
             if (limit === null) {
-              violations.push(violation('invalid_guard', guardName, '室外温度守卫配置无效，已跳过本定时任务'));
-              return;
-            }
-            if (temp === null) {
               violations.push(
-                violation('weather_unavailable', guardName, '未获取到室外温度，已跳过本定时任务', limit, null),
+                violation('invalid_guard', guardName, `${label}温度守卫配置无效，已跳过本定时任务`),
               );
               return;
             }
-            if (temp <= limit) {
+            if (actualTemp === null) {
+              violations.push(
+                violation(
+                  'weather_unavailable',
+                  guardName,
+                  `未获取到${label}温度，已跳过本定时任务`,
+                  limit,
+                  null,
+                ),
+              );
+              return;
+            }
+            if (actualTemp <= limit) {
               violations.push(
                 violation(
                   'outside_too_cold',
                   guardName,
-                  `室外 ${formatNumber(temp)}℃ ${wording} ${formatNumber(limit)}℃`,
+                  `${label} ${formatNumber(actualTemp)}℃ ${wording} ${formatNumber(limit)}℃`,
                   limit,
-                  temp,
+                  actualTemp,
                 ),
               );
             }
@@ -403,10 +433,23 @@ export async function evaluateScheduleGuards(
           }
           if (weatherGuards && typeof weatherGuards === 'object') {
             if (weatherGuards.maxTempC !== undefined) {
-              checkMax('weather.maxTempC', weatherGuards.maxTempC, '未低于或等于', true);
+              checkMax(
+                'weather.maxTempC',
+                weatherGuards.maxTempC,
+                '未低于或等于',
+                true,
+                apparentTemp,
+                '体感',
+              );
             }
             if (weatherGuards.minTempC !== undefined) {
-              checkMin('weather.minTempC', weatherGuards.minTempC);
+              checkMin(
+                'weather.minTempC',
+                weatherGuards.minTempC,
+                '未高于',
+                apparentTemp,
+                '体感',
+              );
             }
             if (weatherGuards.allowRain === false) {
               evaluated.push('weather.allowRain');

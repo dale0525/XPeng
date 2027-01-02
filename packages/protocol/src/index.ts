@@ -34,6 +34,10 @@ export * from './ai-contracts.ts';
 export * from './ai-control-gate.ts';
 // 定时任务公共契约（Issue #62）；ControlOrigin / ControlAuthContext 已由 ai-control-gate.ts 扩展含 schedule。
 export * from './schedule-contracts.ts';
+// 自动化表达式纯校验器与 Tier-A 条件枚举（Issue #73）。
+export * from './schedule-expr.ts';
+// 车辆位置 GCJ-02 解析共用纯函数（Issue #73）。
+export * from './vehicle-location.ts';
 export type { ControlOrigin, ControlAuthContext } from './ai-control-gate.ts';
 export * from './llm-status-projection.ts';
 export * from './ai-config.ts';

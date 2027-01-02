@@ -153,6 +153,7 @@ import { aiConfigStore } from './src/core/ai-config-store';
 import type { AiConfigSummary, AiControllerState } from '@xpeng/protocol/src/ai-contracts';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
+import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location.ts';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
 import {
   availabilityMessage,
@@ -390,33 +391,11 @@ const aiRuntimeContext: {
   appVersion: '',
 };
 
-/** 从最新遥测提取车辆位置（GCJ-02，仅有限合法坐标；coordValid=0 视为不可信）。 */
+/** 从最新遥测提取车辆位置（GCJ-02，复用 `vehicle-location.ts` 共用纯函数）。 */
 function vehicleLocationFromAiStatus(
   status: VehicleStatus | null,
 ): { lat: number; lon: number; headingDeg: number | null } | null {
-  const drive = status?.interval?.drive;
-  if (!drive) return null;
-  if (typeof drive.coordValid === 'number' && drive.coordValid === 0) return null;
-  const lat = drive.latitude;
-  const lon = drive.longitude;
-  if (
-    typeof lat !== 'number' ||
-    typeof lon !== 'number' ||
-    !Number.isFinite(lat) ||
-    !Number.isFinite(lon) ||
-    lat < -90 ||
-    lat > 90 ||
-    lon < -180 ||
-    lon > 180
-  ) {
-    return null;
-  }
-  const angle = drive.angle;
-  return {
-    lat,
-    lon,
-    headingDeg: typeof angle === 'number' && Number.isFinite(angle) ? angle : null,
-  };
+  return vehicleLocationFromStatus(status);
 }
 
 /** 判权前仅轻量存在性判断（共用引擎逻辑），不触碰 lat/lon getter；精确坐标只在授权后读取校验。 */

@@ -124,6 +124,52 @@ export type ScheduleNotifyMode = 'every' | 'failure_only' | 'silent';
  */
 export type ScheduleTriggerKind = 'cron' | 'daily' | 'workdays' | 'weekends' | 'custom' | 'once';
 
+/** 可新建/可排程的触发类型（不含仅用于存量反序列化识别的 `once`）。 */
+export const SCHEDULE_ACTIVE_TRIGGER_KINDS = [
+  'daily',
+  'workdays',
+  'weekends',
+  'custom',
+  'cron',
+] as const;
+
+export type ScheduleActiveTriggerKind = (typeof SCHEDULE_ACTIVE_TRIGGER_KINDS)[number];
+
+/** 已停用的旧版触发类型；仅允许旧数据读取，禁止新建/新排程。 */
+export const SCHEDULE_LEGACY_TRIGGER_KINDS = ['once'] as const;
+
+export type ScheduleLegacyTriggerKind = (typeof SCHEDULE_LEGACY_TRIGGER_KINDS)[number];
+
+export function isLegacyScheduleTriggerKind(kind: unknown): kind is ScheduleLegacyTriggerKind {
+  return kind === 'once';
+}
+
+export function isActiveScheduleTriggerKind(kind: unknown): kind is ScheduleActiveTriggerKind {
+  return (
+    typeof kind === 'string' &&
+    (SCHEDULE_ACTIVE_TRIGGER_KINDS as readonly string[]).includes(kind)
+  );
+}
+
+/** 新建/新排程触发类型校验：`once` 与未知类型一律拒绝，不抛异常。 */
+export function validateNewScheduleTriggerKind(
+  kind: unknown,
+): { ok: boolean; code?: string; message?: string } {
+  if (isActiveScheduleTriggerKind(kind)) return { ok: true };
+  if (isLegacyScheduleTriggerKind(kind)) {
+    return {
+      ok: false,
+      code: 'E_TRIGGER_ONCE_LEGACY',
+      message: '旧版一次性触发 once 仅用于存量数据识别，禁止新建或新排程',
+    };
+  }
+  return {
+    ok: false,
+    code: 'E_TRIGGER_KIND_INVALID',
+    message: `不支持的触发类型：${String(kind)}`,
+  };
+}
+
 /** 标准 5 段 Cron 统一错误码（Kotlin 侧镜像同字面量）。 */
 export const SCHEDULE_CRON_ERROR_CODES = [
   'E_CRON_FIELD_COUNT',
@@ -204,8 +250,214 @@ export interface AgentScheduleTask extends ScheduleTaskBase {
 /** 定时任务联合类型。 */
 export type ScheduleTask = RuleScheduleTask | AgentScheduleTask;
 
-/** 日志触发来源。 */
-export type ScheduleTriggerSource = 'alarm' | 'external' | 'manual';
+/** 触发来源（Wave 0 冻结全集；新增来源不得破坏旧日志反序列化）。 */
+export const SCHEDULE_TRIGGER_SOURCES = [
+  'alarm',
+  'external',
+  'manual',
+  'ble',
+  'poll',
+  'phone',
+] as const;
+
+export type ScheduleTriggerSource = (typeof SCHEDULE_TRIGGER_SOURCES)[number];
+
+/** `alarms.v2` 复合键：(taskId, triggerId)。 */
+export interface ScheduleAlarmKeyV2 {
+  taskId: string;
+  triggerId: string;
+}
+
+/** 前缀保证 v2 复合键与旧版单键（裸 taskId）永不冲突。 */
+export const SCHEDULE_ALARM_KEY_V2_PREFIX = 'alarms.v2:';
+
+function isNonEmptyKeyPart(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** 确定性编码 `alarms.v2` 复合键；非法入参返回 null。 */
+export function encodeScheduleAlarmKeyV2(
+  input: ScheduleAlarmKeyV2 | null | undefined,
+): string | null {
+  if (
+    !input ||
+    typeof input !== 'object' ||
+    !isNonEmptyKeyPart(input.taskId) ||
+    !isNonEmptyKeyPart(input.triggerId)
+  ) {
+    return null;
+  }
+  return `${SCHEDULE_ALARM_KEY_V2_PREFIX}${JSON.stringify([input.taskId, input.triggerId])}`;
+}
+
+/** 解析 `alarms.v2` 复合键；旧版单键/非法格式一律返回 null。 */
+export function parseScheduleAlarmKeyV2(key: unknown): ScheduleAlarmKeyV2 | null {
+  if (typeof key !== 'string' || !key.startsWith(SCHEDULE_ALARM_KEY_V2_PREFIX)) return null;
+  try {
+    const parsed: unknown = JSON.parse(key.slice(SCHEDULE_ALARM_KEY_V2_PREFIX.length));
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    if (!isNonEmptyKeyPart(parsed[0]) || !isNonEmptyKeyPart(parsed[1])) return null;
+    return { taskId: parsed[0], triggerId: parsed[1] };
+  } catch {
+    return null;
+  }
+}
+
+export function isScheduleAlarmKeyV2(key: unknown): boolean {
+  return parseScheduleAlarmKeyV2(key) !== null;
+}
+
+/** 旧版 3 元组 slots key：`[taskId, slot, vin]`。 */
+export interface ScheduleSlotKeyV1 {
+  taskId: string;
+  slot: string;
+  vin: string;
+}
+
+/** 新版 4 元组 slots key：`[taskId, slot, vin, triggerId]`（前 3 位与旧版同构兼容）。 */
+export interface ScheduleSlotKeyV2 extends ScheduleSlotKeyV1 {
+  triggerId: string;
+}
+
+export type ParsedScheduleSlotKey =
+  | ({ version: 1 } & ScheduleSlotKeyV1)
+  | ({ version: 2 } & ScheduleSlotKeyV2);
+
+/** 编码旧版 3 元组 slots key（与 `schedule-store.ts` 既有格式一致）；非法入参返回 null。 */
+export function encodeScheduleSlotKeyV1(
+  input: ScheduleSlotKeyV1 | null | undefined,
+): string | null {
+  if (
+    !input ||
+    typeof input !== 'object' ||
+    !isNonEmptyKeyPart(input.taskId) ||
+    !isNonEmptyKeyPart(input.slot) ||
+    !isNonEmptyKeyPart(input.vin)
+  ) {
+    return null;
+  }
+  return JSON.stringify([input.taskId, input.slot, input.vin]);
+}
+
+/** 编码新版 4 元组 slots key；非法入参返回 null。 */
+export function encodeScheduleSlotKeyV2(
+  input: ScheduleSlotKeyV2 | null | undefined,
+): string | null {
+  if (
+    !input ||
+    typeof input !== 'object' ||
+    !isNonEmptyKeyPart(input.taskId) ||
+    !isNonEmptyKeyPart(input.slot) ||
+    !isNonEmptyKeyPart(input.vin) ||
+    !isNonEmptyKeyPart(input.triggerId)
+  ) {
+    return null;
+  }
+  return JSON.stringify([input.taskId, input.slot, input.vin, input.triggerId]);
+}
+
+/** 解析 slots key：明确区分旧 3 元组（version=1）与新 4 元组（version=2），非法返回 null。 */
+export function parseScheduleSlotKey(key: unknown): ParsedScheduleSlotKey | null {
+  if (typeof key !== 'string') return null;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (!Array.isArray(parsed)) return null;
+    if (parsed.length === 3) {
+      if (
+        !isNonEmptyKeyPart(parsed[0]) ||
+        !isNonEmptyKeyPart(parsed[1]) ||
+        !isNonEmptyKeyPart(parsed[2])
+      ) {
+        return null;
+      }
+      return { version: 1, taskId: parsed[0], slot: parsed[1], vin: parsed[2] };
+    }
+    if (parsed.length === 4) {
+      if (
+        !isNonEmptyKeyPart(parsed[0]) ||
+        !isNonEmptyKeyPart(parsed[1]) ||
+        !isNonEmptyKeyPart(parsed[2]) ||
+        !isNonEmptyKeyPart(parsed[3])
+      ) {
+        return null;
+      }
+      return {
+        version: 2,
+        taskId: parsed[0],
+        slot: parsed[1],
+        vin: parsed[2],
+        triggerId: parsed[3],
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseLegacyScheduleSlotKey(key: unknown): ScheduleSlotKeyV1 | null {
+  const parsed = parseScheduleSlotKey(key);
+  return parsed && parsed.version === 1
+    ? { taskId: parsed.taskId, slot: parsed.slot, vin: parsed.vin }
+    : null;
+}
+
+export function parseScheduleSlotKeyV2(key: unknown): ScheduleSlotKeyV2 | null {
+  const parsed = parseScheduleSlotKey(key);
+  return parsed && parsed.version === 2
+    ? {
+        taskId: parsed.taskId,
+        slot: parsed.slot,
+        vin: parsed.vin,
+        triggerId: parsed.triggerId,
+      }
+    : null;
+}
+
+/** 低频车况轮询档位（#72：15 / 30 默认 / 60 分钟）。 */
+export const SCHEDULE_POLL_INTERVAL_MINUTES = [15, 30, 60] as const;
+
+export type SchedulePollIntervalMinutes = (typeof SCHEDULE_POLL_INTERVAL_MINUTES)[number];
+
+export const SCHEDULE_POLL_DEFAULT_INTERVAL_MINUTES: SchedulePollIntervalMinutes = 30;
+
+/** `eventHistory.v1` 事件历史 schema 版本常量。 */
+export const SCHEDULE_EVENT_HISTORY_SCHEMA = 'eventHistory.v1' as const;
+
+export type ScheduleEventHistorySchemaVersion = typeof SCHEDULE_EVENT_HISTORY_SCHEMA;
+
+/** 事件历史游标：按 `(occurredAt, eventId)` 稳定分页，避免同毫秒事件重复/漏读。 */
+export interface ScheduleEventHistoryCursor {
+  occurredAt: number;
+  eventId: string;
+}
+
+/** 单条事件历史记录（`eventHistory.v1`）。 */
+export interface ScheduleEventHistoryEntry {
+  schemaVersion: ScheduleEventHistorySchemaVersion;
+  eventId: string;
+  source: ScheduleTriggerSource;
+  type: string;
+  occurredAt: number;
+  payload: Record<string, unknown>;
+}
+
+/** 事件历史查询参数（cursor 为上一页返回的 nextCursor）。 */
+export interface ScheduleEventHistoryQuery {
+  cursor?: ScheduleEventHistoryCursor | null;
+  limit?: number;
+  source?: ScheduleTriggerSource;
+  type?: string;
+  since?: number;
+  until?: number;
+}
+
+/** 事件历史分页结果。 */
+export interface ScheduleEventHistoryPage {
+  schemaVersion: ScheduleEventHistorySchemaVersion;
+  entries: ScheduleEventHistoryEntry[];
+  nextCursor: ScheduleEventHistoryCursor | null;
+}
 
 /** 日志执行状态。 */
 export type ScheduleRunStatus = 'success' | 'skipped' | 'needs_confirmation' | 'failed';
@@ -281,6 +533,8 @@ export interface ScheduleRunLog {
   taskTitle: string;
   mode: ScheduleMode;
   triggerSource: ScheduleTriggerSource;
+  /** 命中的具体触发器 id（多触发器/表达式树归因；旧日志缺省）。 */
+  triggerId?: string;
   slot: string;
   status: ScheduleRunStatus;
   skippedReason?: string;
@@ -341,6 +595,10 @@ export interface ScheduleHeadlessPayload {
   taskId: string;
   slot: string;
   triggerSource: ScheduleTriggerSource;
+  /** 命中的具体触发器 id（可选，兼容旧原生 payload）。 */
+  triggerId?: string;
+  /** 对应 eventHistory.v1 事件 id（可选）。 */
+  eventId?: string;
   vin: string;
   uid: string;
   token?: string;
@@ -364,6 +622,7 @@ export type ScheduleTaskRunner = (
 export interface NativeScheduleBridge {
   scheduleAlarm(input: {
     taskId: string;
+    triggerId?: string;
     triggerAt: number;
     slot: string;
     title?: string;
