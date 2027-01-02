@@ -301,6 +301,11 @@ function cloneState(state: AiControllerState): AiControllerState {
           ...state.pendingConfirmation,
           ticket: { ...state.pendingConfirmation.ticket },
           args: clonePlain(state.pendingConfirmation.args) as Record<string, unknown>,
+          ...(state.pendingConfirmation.semanticArgs
+            ? {
+                semanticArgs: clonePlain(state.pendingConfirmation.semanticArgs) as Record<string, unknown>,
+              }
+            : {}),
         }
       : null,
     configSummary: { ...state.configSummary },
@@ -1625,6 +1630,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       riskLevel: call.action.riskLevel,
       summary,
       args: clonePlain(ticketArgs) as Record<string, unknown>,
+      semanticArgs: clonePlain(call.semanticArgs) as Record<string, unknown>,
       createdAt: now,
       expiresAt,
     };

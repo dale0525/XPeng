@@ -17,4 +17,8 @@
     <string name="widget_verb_defrost_rear">后挡除霜</string>
     <!-- 组件点尾门时的反馈：不在组件直接下发，拉起 App 二次确认。 -->
     <string name="widget_feedback_confirm_in_app">请在 App 中确认</string>
+
+    <!-- 定时任务桌面快捷方式标签（shortcuts.xml 引用，禁止回落 app_name）。 -->
+    <string name="schedule_shortcut_short_label">定时任务</string>
+    <string name="schedule_shortcut_long_label">定时任务 · 新建与查看</string>
 </resources>

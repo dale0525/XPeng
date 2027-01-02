@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>安全与外部连招 - 小鹏友 XPeng</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#7e894c",
+            "on-surface": "#1c1c18",
+            "on-error": "#ffffff",
+            "secondary-fixed": "#ffdbd1",
+            "surface": "#fcf9f2",
+            "surface-dim": "#dddad3",
+            "error-container": "#ffdad6",
+            "on-secondary-fixed": "#3a0a00",
+            "on-tertiary-fixed-variant": "#414b14",
+            "on-secondary": "#ffffff",
+            "on-primary": "#ffffff",
+            "primary-fixed": "#e5e2e1",
+            "on-primary-container": "#858383",
+            "on-secondary-container": "#fffbff",
+            "surface-container-high": "#ebe8e1",
+            "secondary-fixed-dim": "#ffb59f",
+            "background": "#fcf9f2",
+            "inverse-primary": "#c8c6c5",
+            "surface-variant": "#e5e2db",
+            "on-primary-fixed-variant": "#474746",
+            "surface-container-low": "#f7f3ec",
+            "tertiary-container": "#181e00",
+            "tertiary-fixed-dim": "#c1cd88",
+            "secondary": "#ab2f00",
+            "on-tertiary": "#ffffff",
+            "primary": "#000000",
+            "surface-container": "#f1eee6",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-error-container": "#93000a",
+            "outline-variant": "#c4c7c7",
+            "on-primary-fixed": "#1c1b1b",
+            "outline": "#747878",
+            "on-secondary-fixed-variant": "#862300",
+            "primary-container": "#1c1b1b",
+            "error": "#ba1a1a",
+            "surface-tint": "#5f5e5e",
+            "inverse-on-surface": "#f4f0e9",
+            "on-background": "#1c1c18",
+            "tertiary-fixed": "#dde9a2",
+            "on-surface-variant": "#444748",
+            "on-tertiary-fixed": "#181e00",
+            "surface-container-highest": "#e5e2db",
+            "surface-bright": "#fcf9f2",
+            "secondary-container": "#d63d00",
+            "surface-container-lowest": "#ffffff",
+            "tertiary": "#000000",
+            "inverse-surface": "#31312c"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-md": "1rem",
+            "space-lg": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "label-lg": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Space Grotesk"],
+            "title-lg": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-lg-mobile": ["Space Grotesk"],
+            "headline-lg": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "headline-sm": ["Space Grotesk"],
+            "body-md": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-md": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "title-lg": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "title-md": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-lg-mobile": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-lg": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "headline-sm": ["20px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .keycap-btn {
+      border: 1px solid #1c1b1b;
+      border-bottom-width: 3px;
+      transition: transform 80ms ease, border-bottom-width 80ms ease;
+    }
+    .keycap-btn:active {
+      transform: translateY(2px);
+      border-bottom-width: 1px;
+    }
+    .amber-preview-card {
+      background-color: #FEF3C7;
+      border: 1px solid #B45309;
+      color: #78350F;
+    }
+    .amber-btn-primary {
+      background-color: #B45309;
+      color: #FFFFFF;
+      border: 1px solid #78350F;
+      border-bottom-width: 3px;
+    }
+    .amber-btn-primary:active {
+      transform: translateY(2px);
+      border-bottom-width: 1px;
+    }
+    .amber-btn-secondary {
+      background-color: #FEF3C7;
+      color: #78350F;
+      border: 1px solid #78350F;
+      border-bottom-width: 3px;
+    }
+    .amber-btn-secondary:active {
+      transform: translateY(2px);
+      border-bottom-width: 1px;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased min-h-screen flex justify-center">
+<div class="w-full max-w-[390px] min-h-screen bg-surface flex flex-col border-x border-outline-variant">
+<!-- TopAppBar (56px) -->
+<header class="sticky top-0 z-30 flex items-center justify-between w-full h-14 px-4 bg-surface border-b border-outline-variant">
+<button aria-label="返回" class="w-12 h-12 -ml-2 flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-high active:translate-y-0.5 transition-transform duration-100" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<h1 class="text-title-lg font-title-lg text-on-surface tracking-tight">安全与外部连招</h1>
+<div class="w-12 h-12 -mr-2"></div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 px-4 py-5 space-y-6">
+<!-- Section 01 // 高敏动作后台执行策略 -->
+<section class="space-y-3">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1.5">
+<span class="font-label-md text-label-md text-on-surface-variant">01 // 高敏动作后台执行策略</span>
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container"></span>
+            SAFETY_LOCK
+          </span>
+</div>
+<!-- Info Bar -->
+<div class="bg-surface-container border border-outline-variant rounded-lg px-3 py-2.5 flex items-start gap-2">
+<span class="material-symbols-outlined text-on-surface-variant text-[18px] mt-0.5 shrink-0">info</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+            高敏动作含：解锁车门、电动尾门、降窗、寻车鸣笛、临时停车、远程启动
+          </p>
+</div>
+<!-- 3-tier Industrial Radio Cards -->
+<div class="space-y-2.5" id="policy-radio-group">
+<!-- Option 1: Selected -->
+<button class="policy-card w-full min-h-[64px] text-left bg-surface-container-low border-2 border-primary-container rounded-lg p-3.5 flex items-start gap-3 transition-colors" data-policy="forbid" type="button">
+<span class="radio-dot mt-1 w-4 h-4 rounded-full border-2 border-primary-container flex items-center justify-center shrink-0">
+<span class="radio-inner w-2 h-2 rounded-full bg-primary-container"></span>
+</span>
+<div class="space-y-0.5">
+<div class="font-title-md text-title-md text-on-surface">禁止（默认）</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                后台定时任务绝不自动执行高敏动作，触发时仅发通知待手动确认
+              </p>
+</div>
+</button>
+<!-- Option 2: Unselected -->
+<button class="policy-card w-full min-h-[64px] text-left bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex items-start gap-3 transition-colors hover:bg-surface-container" data-policy="fixed_only" type="button">
+<span class="radio-dot mt-1 w-4 h-4 rounded-full border border-outline flex items-center justify-center shrink-0">
+<span class="radio-inner w-2 h-2 rounded-full bg-transparent"></span>
+</span>
+<div class="space-y-0.5">
+<div class="font-title-md text-title-md text-on-surface">在固定规则中允许</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                仅允许您手动编排的固定规则自动执行，AI 助手仍严格禁止
+              </p>
+</div>
+</button>
+<!-- Option 3: Unselected -->
+<button class="policy-card w-full min-h-[64px] text-left bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex items-start gap-3 transition-colors hover:bg-surface-container" data-policy="allow_all" type="button">
+<span class="radio-dot mt-1 w-4 h-4 rounded-full border border-outline flex items-center justify-center shrink-0">
+<span class="radio-inner w-2 h-2 rounded-full bg-transparent"></span>
+</span>
+<div class="space-y-0.5">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">全都允许</span>
+<span class="font-label-sm text-label-sm text-secondary border border-secondary px-1.5 py-0.5 rounded">高风险</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                固定规则与 AI 助手均可在后台直接执行高敏动作（高风险）
+              </p>
+</div>
+</button>
+</div>
+</section>
+<!-- Section 02 // 外部连招接入 -->
+<section class="space-y-3">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1.5">
+<span class="font-label-md text-label-md text-on-surface-variant">02 // 外部连招接入（小米澎湃自动连招 / 小爱 / Tasker）</span>
+</div>
+<div class="bg-surface-container-low border border-outline-variant rounded-lg divide-y divide-outline-variant">
+<!-- Top Toggle Row -->
+<div class="p-3.5 flex items-center justify-between gap-3">
+<div>
+<div class="font-title-md text-title-md text-on-surface">允许外部连招触发定时任务</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mt-0.5">EXTERNAL_TRIGGER_BUS</div>
+</div>
+<button aria-checked="true" aria-label="允许外部连招触发定时任务" class="min-w-[56px] min-h-[48px] flex items-center justify-end" id="external-toggle" role="switch" type="button"><span class="min-w-[56px] h-8 px-1 bg-secondary-container border border-primary-container rounded flex items-center justify-end transition-colors"><span class="w-6 h-6 bg-surface border border-primary-container rounded-sm flex items-center justify-center"><span class="w-0.5 h-3 bg-primary-container"></span></span></span></button>
+</div>
+<!-- Token Row -->
+<div class="p-3.5 space-y-2">
+<div class="font-label-sm text-label-sm text-on-surface-variant">安全调用口令</div>
+<div class="flex items-center gap-2">
+<div class="flex-1 h-12 bg-surface-dim border border-primary-container rounded-lg px-3 flex items-center justify-between">
+<code class="font-label-lg text-label-lg text-on-surface tabular-nums select-all" id="token-display">xp_tok_9f4a••••82c1</code>
+</div>
+<button class="keycap-btn h-12 min-w-[56px] px-3 bg-surface-container-low rounded-lg font-label-md text-label-md text-on-surface flex items-center justify-center" id="copy-token-btn" type="button">
+                复制
+              </button>
+<button class="keycap-btn h-12 min-w-[56px] px-3 bg-surface-container-low rounded-lg font-label-md text-label-md text-on-surface flex items-center justify-center" id="reset-token-btn" type="button">
+                重置
+              </button>
+</div>
+</div>
+<!-- Quick Invocation Example Row -->
+<div class="p-3.5 flex items-center justify-between gap-3">
+<p class="font-body-sm text-body-sm text-on-surface-variant flex-1">
+              支持小米澎湃自动连招、小爱快捷方式及 Tasker 通过 Intent/URI 安全触发指定任务
+            </p>
+<button class="keycap-btn h-12 min-w-[84px] px-3 bg-surface-container-low rounded-lg font-label-md text-label-md text-on-surface shrink-0 flex items-center justify-center" id="copy-template-btn" type="button">
+              复制模板
+            </button>
+</div>
+</div>
+</section>
+<!-- Bottom Preview // 风险二次确认弹窗（样式预览） -->
+<section class="pt-2 space-y-3">
+<div class="border-t border-dashed border-outline pt-3 flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">PREVIEW // 切换至允许档时的风险二次确认弹窗</span>
+</div>
+<div class="amber-preview-card rounded-lg p-4 space-y-3.5">
+<div class="flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[22px] shrink-0 mt-0.5" style="color: #B45309;">warning</span>
+<h2 class="font-title-lg text-title-lg" style="color: #78350F;">确认允许后台执行高敏动作？</h2>
+</div>
+<p class="font-body-md text-body-md" style="color: #78350F;">
+            开启后，定时任务可能在您不在车旁时自动执行解锁、开尾门、降窗、鸣笛、临停或远程启动，存在财产与人身安全风险。
+          </p>
+<div class="grid grid-cols-2 gap-2.5 pt-1">
+<button class="amber-btn-secondary h-12 rounded-lg font-label-lg text-label-lg flex items-center justify-center" type="button">
+              保持禁止
+            </button>
+<button class="amber-btn-primary h-12 rounded-lg font-label-lg text-label-lg flex items-center justify-center px-2 text-center" type="button">
+              已知晓风险，确认开启
+            </button>
+</div>
+</div>
+</section>
+</main>
+</div>
+<script>
+    // Radio card selection logic
+    const policyCards = document.querySelectorAll('.policy-card');
+    policyCards.forEach(card => {
+      card.addEventListener('click', () => {
+        policyCards.forEach(c => {
+          c.classList.remove('border-2', 'border-primary-container');
+          c.classList.add('border', 'border-outline-variant');
+          const dot = c.querySelector('.radio-dot');
+          const inner = c.querySelector('.radio-inner');
+          dot.classList.remove('border-2', 'border-primary-container');
+          dot.classList.add('border', 'border-outline');
+          inner.classList.remove('bg-primary-container');
+          inner.classList.add('bg-transparent');
+        });
+        card.classList.remove('border', 'border-outline-variant');
+        card.classList.add('border-2', 'border-primary-container');
+        const dot = card.querySelector('.radio-dot');
+        const inner = card.querySelector('.radio-inner');
+        dot.classList.remove('border', 'border-outline');
+        dot.classList.add('border-2', 'border-primary-container');
+        inner.classList.remove('bg-transparent');
+        inner.classList.add('bg-primary-container');
+      });
+    });
+
+    // Mechanical toggle switch
+    const toggleBtn = document.getElementById('external-toggle');
+    toggleBtn.addEventListener('click', () => {
+      const isChecked = toggleBtn.getAttribute('aria-checked') === 'true';
+      toggleBtn.setAttribute('aria-checked', String(!isChecked));
+      if (isChecked) {
+        toggleBtn.classList.remove('bg-secondary-container', 'justify-end');
+        toggleBtn.classList.add('bg-surface-dim', 'justify-start');
+      } else {
+        toggleBtn.classList.remove('bg-surface-dim', 'justify-start');
+        toggleBtn.classList.add('bg-secondary-container', 'justify-end');
+      }
+    });
+
+    // Copy feedback
+    const copyTokenBtn = document.getElementById('copy-token-btn');
+    copyTokenBtn.addEventListener('click', () => {
+      const orig = copyTokenBtn.textContent;
+      copyTokenBtn.textContent = '已复制';
+      setTimeout(() => { copyTokenBtn.textContent = orig; }, 1200);
+    });
+
+    const copyTemplateBtn = document.getElementById('copy-template-btn');
+    copyTemplateBtn.addEventListener('click', () => {
+      const orig = copyTemplateBtn.textContent;
+      copyTemplateBtn.textContent = '已复制';
+      setTimeout(() => { copyTemplateBtn.textContent = orig; }, 1200);
+    });
+  </script>
+</body></html>

@@ -376,6 +376,8 @@ export interface PendingConfirmation {
   summary: string;
   /** 规范化前的原始参数（用于 UI 展示与哈希复算）。 */
   args: Record<string, unknown>;
+  /** 语义动作参数（可选；用于人工确认后按原参数重新解析命令）。 */
+  semanticArgs?: Record<string, unknown>;
   createdAt: number;
   expiresAt: number;
 }

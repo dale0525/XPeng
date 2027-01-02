@@ -34,7 +34,8 @@ import {
 } from '@xpeng/protocol/src/ai-contracts';
 import type { CloudCapabilities } from '@xpeng/protocol/src/cloud-capability';
 import { aiConfigStore } from '../../core/ai-config-store';
-import { usePalette } from '../../core/theme';
+import { usePalette, useScheme } from '../../core/theme';
+import { scheduleTheme } from '../schedule/schedule-theme';
 import { Icon } from '../icons';
 import { SpinnerIcon } from '../atoms';
 import { AiConfirmCard } from '../AiConfirmCard';
@@ -48,6 +49,7 @@ import {
   isNearConversationBottom,
 } from '../assistant-composer-layout';
 import { AssistantMarkdown } from '../AssistantMarkdown';
+import { ScheduleTabView } from './ScheduleTabView';
 
 /** 步骤工具名 → 中文短标题（仅展示用途，引擎侧是唯一事实来源）。 */
 const TOOL_LABELS: Record<AiToolName, string> = {
@@ -294,6 +296,8 @@ export function AssistantScreen({
   onConfirm,
   onOpenConfig,
   onGoControl,
+  openScheduleSignal = 0,
+  openLogsSignal = 0,
 }: {
   bottomInset: number;
   bottomOverlayInset: number;
@@ -310,8 +314,14 @@ export function AssistantScreen({
   onConfirm: (approve: boolean) => void;
   onOpenConfig: () => void;
   onGoControl: () => void;
+  openScheduleSignal?: number;
+  openLogsSignal?: number;
 }): React.JSX.Element {
+  const [assistantTab, setAssistantTab] = useState<'chat' | 'schedule'>('chat');
+  const [scheduleLogsSignal, setScheduleLogsSignal] = useState(0);
+  const [scheduleSecuritySignal, setScheduleSecuritySignal] = useState(0);
   const palette = usePalette();
+  const scheduleColors = scheduleTheme(useScheme());
   const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState('');
   const [inputHeight, setInputHeight] = useState(COMPOSER_INPUT_MIN_HEIGHT);
@@ -407,6 +417,16 @@ export function AssistantScreen({
     if (nearBottomRef.current) scrollRef.current?.scrollToEnd({ animated: false });
   }, [effectiveInputHeight]);
 
+  // 深链通知拉起待确认层后，切到「定时任务」页签；确认执行后打开并刷新执行记录。
+  useEffect(() => {
+    if (openScheduleSignal > 0) setAssistantTab('schedule');
+  }, [openScheduleSignal]);
+  useEffect(() => {
+    if (openLogsSignal <= 0) return;
+    setAssistantTab('schedule');
+    setScheduleLogsSignal((prev) => prev + 1);
+  }, [openLogsSignal]);
+
   // 切车即清除已结算确认历史（App 切车会同步清空控制器，这里兜底清本地记录）。
   useEffect(() => {
     setSettledConfirm(null);
@@ -417,7 +437,7 @@ export function AssistantScreen({
     if (!summary.configured) setSettledConfirm(null);
   }, [summary.configured]);
 
-  const showComposer = summary.configured && !legacyUnsupported;
+  const showComposer = assistantTab === 'chat' && summary.configured && !legacyUnsupported;
   const quickPrompts = buildQuickPrompts(caps, trunkSupported, privacy.allowLocation === true);
   const hasConversation = state.messages.length > 0 || state.steps.length > 0 || state.pendingConfirmation !== null;
   const streamingMessage = state.messages.some((message) => message.streaming);
@@ -449,11 +469,99 @@ export function AssistantScreen({
   return (
     <Animated.View
       className="flex-1 bg-background"
-      style={{ paddingBottom: bottomPadding }}
+      style={{ paddingBottom: assistantTab === 'chat' ? bottomPadding : 0 }}
       onLayout={(event) => {
         const next = event.nativeEvent.layout.height;
         setContainerHeight((prev) => (prev === next ? prev : next));
       }}>
+      {/* S1 单行顶栏：左侧双页签（对话 | 定时任务），右侧执行记录 / 安全设置（均 ≥48dp） */}
+      <View
+        testID="assistant-dual-tab"
+        className="flex-row items-center gap-2 px-4 border-b border-hairline"
+        style={{
+          minHeight: 64,
+          backgroundColor: assistantTab === 'schedule' ? scheduleColors.canvas : palette['surface-container'],
+          borderBottomColor: assistantTab === 'schedule' ? scheduleColors.hairline : undefined,
+        }}>
+        <View
+          className="flex-1 flex-row items-center rounded-lg border border-outline-variant bg-surface-container p-0.5"
+          style={assistantTab === 'schedule' ? { backgroundColor: scheduleColors.card } : undefined}>
+          {(['chat', 'schedule'] as const).map((key) => {
+            const active = assistantTab === key;
+            const label = key === 'chat' ? '对话' : '定时任务';
+            return (
+              <Pressable
+                key={key}
+                testID={`assistant-tab-${key}`}
+                onPress={() => setAssistantTab(key)}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={label}
+                className="flex-1 min-h-[48px] items-center justify-center rounded"
+                style={
+                  assistantTab === 'schedule' && active
+                    ? {
+                        borderWidth: 1,
+                        borderColor: scheduleColors.hairline,
+                        backgroundColor: scheduleColors.cardAlt,
+                      }
+                    : undefined
+                }>
+                {active ? (
+                  <View
+                    pointerEvents="none"
+                    className="absolute top-0 left-0 right-0 h-[2px]"
+                    style={{ backgroundColor: scheduleColors.indicator }}
+                  />
+                ) : null}
+                <Text
+                  className="text-[14px] font-body"
+                  style={{
+                    color:
+                      assistantTab === 'schedule'
+                        ? active
+                          ? scheduleColors.text
+                          : scheduleColors.textMuted
+                        : active
+                          ? palette['on-surface']
+                          : palette['on-surface-variant'],
+                    fontWeight: active ? '700' : '400',
+                  }}>
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {assistantTab === 'schedule' ? (
+          <View className="flex-row items-center gap-2">
+            <Pressable
+              testID="schedule-open-logs"
+              onPress={() => setScheduleLogsSignal((prev) => prev + 1)}
+              accessibilityRole="button"
+              accessibilityLabel="执行记录"
+              className="w-12 h-12 items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low active:translate-y-[1px]"
+              style={{ backgroundColor: scheduleColors.card, borderColor: scheduleColors.hairline }}>
+              <Text className="text-[18px] font-icon" style={{ color: scheduleColors.text }}>
+                {Icon.history}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="schedule-open-security"
+              onPress={() => setScheduleSecuritySignal((prev) => prev + 1)}
+              accessibilityRole="button"
+              accessibilityLabel="安全与外部连招"
+              className="w-12 h-12 items-center justify-center rounded-lg border border-outline-variant bg-surface-container-low active:translate-y-[1px]"
+              style={{ backgroundColor: scheduleColors.card, borderColor: scheduleColors.hairline }}>
+              <Text className="text-[18px] font-icon" style={{ color: scheduleColors.text }}>
+                {Icon.shield}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
+      {assistantTab === 'chat' ? (
+        <>
       <ScrollView
         ref={scrollRef}
         className="flex-1 bg-background"
@@ -789,6 +897,18 @@ export function AssistantScreen({
           )}
         </View>
       ) : null}
+        </>
+      ) : (
+        <ScheduleTabView
+          vehicle={vehicle}
+          bottomInset={bottomInset}
+          bottomOverlayInset={bottomOverlayInset}
+          onGoControl={onGoControl}
+          onOpenConfig={onOpenConfig}
+          openLogsSignal={scheduleLogsSignal}
+          openSecuritySignal={scheduleSecuritySignal}
+        />
+      )}
     </Animated.View>
   );
 }

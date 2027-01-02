@@ -19,8 +19,10 @@ import {
   SCHEDULE_MAX_LOGS,
   normalizePileMac,
   normalizeSchedulePolicy,
+  sanitizeSchedulePendingArgs,
   validateScheduleActionWaits,
   type ScheduleMode,
+  type SchedulePendingOutcome,
   type SchedulePolicy,
   type ScheduleRunLog,
   type ScheduleRunStatus,
@@ -620,6 +622,18 @@ function buildLogEntry(input: ScheduleRunLog, now: number): ScheduleRunLog {
   if (input.skippedReason !== undefined) entry.skippedReason = redactText(input.skippedReason);
   if (input.errorCode !== undefined) entry.errorCode = redactText(input.errorCode);
   if (input.pendingAction !== undefined) entry.pendingAction = redactText(input.pendingAction);
+  const pendingArgs = sanitizeSchedulePendingArgs(input.pendingActionArgs);
+  if (pendingArgs) entry.pendingActionArgs = pendingArgs;
+  if (typeof input.pendingResolvedAt === 'number' && Number.isFinite(input.pendingResolvedAt)) {
+    entry.pendingResolvedAt = input.pendingResolvedAt;
+  }
+  if (
+    input.pendingOutcome === 'confirmed' ||
+    input.pendingOutcome === 'dismissed' ||
+    input.pendingOutcome === 'expired'
+  ) {
+    entry.pendingOutcome = input.pendingOutcome;
+  }
   return entry;
 }
 
@@ -648,6 +662,45 @@ export async function appendScheduleLog(input: ScheduleRunLog): Promise<Schedule
     const trimmed = merged.slice(-SCHEDULE_MAX_LOGS);
     await writeSet(StorageKey.scheduleLogs, JSON.stringify(trimmed));
     return entry;
+  });
+}
+
+export interface ScheduleLogUpdate {
+  status?: ScheduleRunStatus;
+  skippedReason?: string;
+  errorCode?: string;
+  redactedSummary?: string;
+  pendingOutcome?: SchedulePendingOutcome;
+  pendingResolvedAt?: number;
+}
+
+/** 更新指定日志的状态/待确认处置标记（用于人工确认结果回写与防重放）。 */
+export async function updateScheduleLog(
+  id: string,
+  patch: ScheduleLogUpdate,
+): Promise<ScheduleRunLog | null> {
+  return runExclusive(async () => {
+    const logs = parseLogs(await safeGet(StorageKey.scheduleLogs));
+    const index = logs.findIndex((log) => log.id === id);
+    if (index < 0) return null;
+    const current = logs[index]!;
+    const merged = buildLogEntry(
+      {
+        ...current,
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.skippedReason !== undefined ? { skippedReason: patch.skippedReason } : {}),
+        ...(patch.errorCode !== undefined ? { errorCode: patch.errorCode } : {}),
+        ...(patch.redactedSummary !== undefined ? { redactedSummary: patch.redactedSummary } : {}),
+        ...(patch.pendingOutcome !== undefined ? { pendingOutcome: patch.pendingOutcome } : {}),
+        ...(patch.pendingResolvedAt !== undefined
+          ? { pendingResolvedAt: patch.pendingResolvedAt }
+          : {}),
+      },
+      runtime().now(),
+    );
+    logs[index] = merged;
+    await writeSet(StorageKey.scheduleLogs, JSON.stringify(logs));
+    return merged;
   });
 }
 

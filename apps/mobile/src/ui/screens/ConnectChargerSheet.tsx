@@ -1,13 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type * as React from 'react';
-import { ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View } from 'react-native';
 import { Keycap, SheetShell, SpinnerIcon } from '../components';
 import { Icon } from '../icons';
 import { bleLink } from '../../core/ble';
 import { connectPile } from '../../core/pile';
+import { normalizePileMac } from '@xpeng/protocol/src/schedule-contracts';
+import { getBoundPileMac, setBoundPileMac } from '../../core/schedule-store';
 import { usePalette } from '../../core/theme';
 
 const PILE_NAME_PREFIX = 'XPAC';
+
+function maskPileMac(mac: string | null | undefined): string {
+  const clean = String(mac ?? '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
+  if (!clean) return '—';
+  return `••••••••${clean.slice(-4)}`;
+}
 
 type PileState =
   | { kind: 'idle' }
@@ -65,6 +73,10 @@ export function ConnectChargerSheet(props: {
   const onSettled = useRef(props.onChargingSettled);
   onSettled.current = props.onChargingSettled;
   const [pile, setPile] = useState<PileState>({ kind: 'idle' });
+  const [boundMac, setBoundMac] = useState<string | null>(null);
+  const [binding, setBinding] = useState(false);
+  const boundLoadSeq = useRef(0);
+  const [bindNotice, setBindNotice] = useState<string | null>(null);
   const pileRef = useRef<PileState>(pile);
   pileRef.current = pile;
   const live = useRef<Awaited<ReturnType<typeof connectPile>> | null>(null);
@@ -161,10 +173,24 @@ export function ConnectChargerSheet(props: {
 
   useEffect(() => {
     if (!visible) return;
-    if (opening.current) return;
+    const seq = ++boundLoadSeq.current;
+    setBindNotice(null);
+    void getBoundPileMac()
+      .then((mac) => {
+        if (seq === boundLoadSeq.current) setBoundMac(mac);
+      })
+      .catch(() => {
+        if (seq === boundLoadSeq.current) setBoundMac(null);
+      });
+    if (opening.current) {
+      return () => {
+        boundLoadSeq.current += 1;
+      };
+    }
     opening.current = true;
     void connect();
     return () => {
+      boundLoadSeq.current += 1;
       opening.current = false;
       sessionToken.current += 1;
       const session = live.current;
@@ -179,10 +205,46 @@ export function ConnectChargerSheet(props: {
     void connect();
   }, [connect]);
 
+  const saveAsCommonPile = useCallback(async () => {
+    const current = pileRef.current;
+    const target =
+      current.kind === 'connecting' || current.kind === 'connected' || current.kind === 'starting' ||
+      current.kind === 'started' || current.kind === 'stopping'
+        ? current.mac
+        : null;
+    if (!target || binding) return;
+    setBinding(true);
+    try {
+      const saved = await setBoundPileMac(target);
+      setBoundMac(saved);
+      setBindNotice(`已保存为常用私桩 ${maskPileMac(saved)}`);
+    } catch (error) {
+      setBindNotice(`保存失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setBinding(false);
+    }
+  }, [binding]);
+
+  const unbindCommonPile = useCallback(async () => {
+    if (binding) return;
+    setBinding(true);
+    try {
+      await setBoundPileMac(null);
+      setBoundMac(null);
+      setBindNotice('已解除常用私桩绑定');
+    } catch (error) {
+      setBindNotice(`解除失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setBinding(false);
+    }
+  }, [binding]);
+
   const named = pile.kind === 'connecting' || pile.kind === 'connected'
     || pile.kind === 'starting' || pile.kind === 'started' || pile.kind === 'stopping'
     ? pile
     : null;
+  const normalizedBoundMac = normalizePileMac(boundMac);
+  const namedMac = named ? normalizePileMac(named.mac) : null;
   const name = named?.name ?? '—';
   const mac = named?.mac ?? '—';
   const connected = pile.kind === 'connected' || pile.kind === 'started';
@@ -275,10 +337,57 @@ export function ConnectChargerSheet(props: {
             <Text className="text-[12px] font-body text-on-surface-variant">设备编号</Text>
             <Text className="text-[11px] font-label text-on-surface" numberOfLines={1}>{mac}</Text>
           </View>
-          <View className="flex-row items-center justify-between px-3.5 py-2.5">
+          <View className="flex-row items-center justify-between px-3.5 py-2.5 border-b border-outline-variant">
             <Text className="text-[12px] font-body text-on-surface-variant">连接状态</Text>
             <Text className="text-[11px] font-label text-on-surface">{connectionText}</Text>
           </View>
+          <View className="flex-row items-center justify-between px-3.5 py-2.5">
+            <Text className="text-[12px] font-body text-on-surface-variant">常用私桩</Text>
+            <Text className="text-[11px] font-label text-on-surface" numberOfLines={1}>
+              {boundMac ? `已绑定 ${maskPileMac(boundMac)}` : '未绑定'}
+            </Text>
+          </View>
+        </View>
+
+        <View className="gap-2">
+          {normalizedBoundMac && namedMac && normalizedBoundMac === namedMac ? (
+            <Keycap
+              onPress={() => void unbindCommonPile()}
+              disabled={binding}
+              accessibilityLabel="解除绑定常用私桩"
+              className="w-full min-h-[48px] rounded bg-surface-container-low border border-outline items-center justify-center flex-row gap-2">
+              <Text className="text-[14px] font-icon text-on-surface">{Icon.lock_open}</Text>
+              <Text className="text-[12px] font-label text-on-surface">
+                {binding ? '处理中…' : '解除绑定'}
+              </Text>
+            </Keycap>
+          ) : (
+            <Keycap
+              onPress={() => void saveAsCommonPile()}
+              disabled={!named || binding}
+              accessibilityLabel="保存为常用私桩"
+              className="w-full min-h-[48px] rounded bg-surface-container-low border border-outline items-center justify-center flex-row gap-2">
+              <Text className="text-[14px] font-icon text-on-surface">{Icon.ev_station}</Text>
+              <Text className="text-[12px] font-label text-on-surface">
+                {binding ? '保存中…' : '保存为常用私桩'}
+              </Text>
+            </Keycap>
+          )}
+          {normalizedBoundMac && (!namedMac || normalizedBoundMac !== namedMac) ? (
+            <Pressable
+              onPress={() => void unbindCommonPile()}
+              disabled={binding}
+              accessibilityRole="button"
+              accessibilityLabel="解除绑定当前常用私桩"
+              className="min-h-[48px] items-center justify-center">
+              <Text className="text-[11px] font-label text-on-surface-variant">
+                {`当前已绑定 ${maskPileMac(normalizedBoundMac)} · 点击解除绑定`}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Text className="text-[11px] font-label text-on-surface-variant">
+            {bindNotice ?? '保存为常用私桩后，AI 助手与定时任务可在近车蓝牙范围启停该私桩'}
+          </Text>
         </View>
 
         <View className="gap-2.5">

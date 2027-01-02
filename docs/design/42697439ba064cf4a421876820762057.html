@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>新建定时任务 - 小鹏友</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed": "#181e00",
+            "secondary": "#ab2f00",
+            "surface-container-low": "#f7f3ec",
+            "surface-container": "#f1eee6",
+            "on-error": "#ffffff",
+            "on-error-container": "#93000a",
+            "tertiary-fixed-dim": "#c1cd88",
+            "inverse-primary": "#c8c6c5",
+            "on-secondary-fixed": "#3a0a00",
+            "secondary-fixed": "#ffdbd1",
+            "primary-container": "#1c1b1b",
+            "on-primary-container": "#858383",
+            "primary-fixed": "#e5e2e1",
+            "surface-dim": "#dddad3",
+            "surface-container-high": "#ebe8e1",
+            "on-background": "#1c1c18",
+            "outline-variant": "#c4c7c7",
+            "surface": "#fcf9f2",
+            "tertiary-fixed": "#dde9a2",
+            "inverse-on-surface": "#f4f0e9",
+            "surface-variant": "#e5e2db",
+            "on-tertiary-container": "#7e894c",
+            "on-surface": "#1c1c18",
+            "tertiary-container": "#181e00",
+            "error": "#ba1a1a",
+            "secondary-container": "#d63d00",
+            "error-container": "#ffdad6",
+            "on-tertiary-fixed-variant": "#414b14",
+            "background": "#fcf9f2",
+            "on-secondary-fixed-variant": "#862300",
+            "on-primary": "#ffffff",
+            "surface-bright": "#fcf9f2",
+            "on-surface-variant": "#444748",
+            "surface-container-highest": "#e5e2db",
+            "on-primary-fixed": "#1c1b1b",
+            "outline": "#747878",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary": "#ffffff",
+            "on-primary-fixed-variant": "#474746",
+            "secondary-fixed-dim": "#ffb59f",
+            "tertiary": "#000000",
+            "on-secondary-container": "#fffbff",
+            "surface-tint": "#5f5e5e",
+            "inverse-surface": "#31312c",
+            "on-tertiary": "#ffffff",
+            "primary": "#000000",
+            "primary-fixed-dim": "#c8c6c5"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1.5rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem",
+            "space-md": "1rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "headline-lg-mobile": ["Space Grotesk"],
+            "headline-lg": ["Space Grotesk"],
+            "title-lg": ["Inter"],
+            "label-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "body-md": ["Inter"],
+            "label-lg": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "headline-sm": ["Space Grotesk"],
+            "label-md": ["JetBrains Mono"],
+            "headline-md": ["Space Grotesk"],
+            "body-sm": ["Inter"]
+          },
+          "fontSize": {
+            "headline-lg-mobile": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-lg": ["40px", { "lineHeight": "44px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "title-lg": ["18px", { "lineHeight": "24px", "fontWeight": "600" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.06em", "fontWeight": "500" }],
+            "body-lg": ["16px", { "lineHeight": "24px", "fontWeight": "400" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.04em", "fontWeight": "500" }],
+            "title-md": ["15px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-sm": ["20px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.05em", "fontWeight": "500" }],
+            "headline-md": ["28px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+      user-select: none;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .keycap-press:active {
+      transform: translateY(2px);
+    }
+    /* Custom scrollbar hiding for clean horizontal pill row on 390px */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased selection:bg-secondary-fixed selection:text-on-secondary-fixed">
+<!-- 390px Mobile Chassis Container -->
+<div class="mx-auto max-w-[390px] min-h-screen bg-surface flex flex-col relative border-x border-outline-variant">
+<!-- 1. 二级页顶栏 (56px / h-14) -->
+<header class="sticky top-0 z-30 w-full h-14 bg-surface border-b border-outline-variant flex justify-between items-center px-space-md">
+<button aria-label="返回" class="w-12 h-12 -ml-2 flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-low active:translate-y-0.5 transition-transform duration-75" type="button">
+<span class="material-symbols-outlined text-[22px]">arrow_back</span>
+</button>
+<h1 class="text-title-lg font-title-lg text-on-surface tracking-tight">新建定时任务</h1>
+<div aria-hidden="true" class="w-12 h-12 -mr-2"></div>
+</header>
+<!-- Main Scrollable Canvas -->
+<main class="flex-1 px-space-md pt-space-md pb-[88px] space-y-5">
+<!-- 2. 顶部「一句话生成草稿」快捷栏 -->
+<section aria-label="一句话生成草稿">
+<div class="flex items-center gap-2">
+<div class="flex-1 relative">
+<input class="w-full h-12 px-3 bg-surface-dim border border-primary-container rounded-lg text-body-sm font-body-sm text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:border-secondary-container focus:ring-0" id="draft-input" placeholder="说一句想法，如：工作日7点半天冷就开空调" type="text"/>
+</div>
+<button class="h-12 px-4 bg-secondary-container text-on-secondary-container border border-primary-container border-b-[3px] rounded-lg font-label-lg text-label-lg tracking-wider shrink-0 flex items-center justify-center active:translate-y-0.5 active:border-b transition-all duration-75" id="draft-generate-btn" type="button">
+            生成
+          </button>
+</div>
+</section>
+<!-- 3. 双模式分段切换控件 -->
+<section aria-label="模式切换">
+<div class="grid grid-cols-2 p-1 bg-surface-dim border border-outline-variant rounded-lg gap-1">
+<button class="relative h-12 rounded bg-primary-container text-on-primary font-label-lg text-label-lg flex items-center justify-center overflow-hidden transition-colors" type="button">
+<span>固定规则</span>
+<span class="absolute bottom-0 left-0 right-0 h-[3px] bg-secondary-container"></span>
+</button>
+<button class="h-12 rounded bg-surface-container-low text-on-surface-variant hover:text-on-surface font-label-lg text-label-lg flex items-center justify-center border border-transparent hover:border-outline-variant transition-colors" onclick="showToast('已切换至 AI 助手模式（演示）')" type="button">
+<span>AI 助手</span>
+</button>
+</div>
+</section>
+<!-- 4. 触发方式区 (01 // 触发方式) -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg overflow-hidden">
+<!-- Section Header -->
+<div class="px-3.5 py-2.5 border-b border-outline-variant bg-surface-container flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface-variant tracking-wider">01 // 触发方式</span>
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container"></span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">SCHEDULE</span>
+</div>
+</div>
+<div class="p-3.5 space-y-4">
+<!-- 重复周期单选胶囊行 -->
+<div>
+<div class="flex items-center justify-between gap-1.5 overflow-x-auto no-scrollbar" id="repeat-cycle-group">
+<button class="cycle-btn h-12 flex-1 min-w-[60px] px-2 rounded border border-outline-variant bg-surface text-on-surface-variant font-body-sm text-body-sm font-medium flex items-center justify-center transition-all" data-cycle="once" type="button">一次性</button>
+<button class="cycle-btn h-12 flex-1 min-w-[54px] px-2 rounded border border-outline-variant bg-surface text-on-surface-variant font-body-sm text-body-sm font-medium flex items-center justify-center transition-all" data-cycle="daily" type="button">每天</button>
+<button class="cycle-btn h-12 flex-1 min-w-[60px] px-2 rounded border border-primary-container border-b-[3px] bg-primary-container text-on-primary font-body-sm text-body-sm font-semibold flex items-center justify-center transition-all" data-cycle="workday" type="button">工作日</button>
+<button class="cycle-btn h-12 flex-1 min-w-[54px] px-2 rounded border border-outline-variant bg-surface text-on-surface-variant font-body-sm text-body-sm font-medium flex items-center justify-center transition-all" data-cycle="weekend" type="button">周末</button>
+<button class="cycle-btn h-12 flex-1 min-w-[60px] px-2 rounded border border-outline-variant bg-surface text-on-surface-variant font-body-sm text-body-sm font-medium flex items-center justify-center transition-all" data-cycle="custom" type="button">自定义</button>
+</div>
+</div>
+<!-- 时间选择展示行 -->
+<button class="w-full min-h-[56px] px-3.5 py-2.5 bg-surface border border-outline-variant rounded-lg flex items-center justify-between hover:bg-surface-container active:translate-y-0.5 transition-all" onclick="showToast('打开时间滚轮选择器')" type="button">
+<div class="flex flex-col items-start">
+<span class="font-label-sm text-label-sm text-on-surface-variant">触发时间</span>
+<span class="font-headline-lg-mobile text-headline-lg-mobile font-label-lg tabular-nums text-on-surface tracking-tight">07:30</span>
+</div>
+<div class="flex items-center gap-1 text-on-surface-variant">
+<span class="font-label-sm text-label-sm">调整</span>
+<span class="material-symbols-outlined text-[20px]">chevron_right</span>
+</div>
+</button>
+<!-- 精度选择分段 -->
+<div class="grid grid-cols-2 gap-2" id="precision-group">
+<button class="precision-btn h-12 px-3 rounded-lg bg-primary-container text-on-primary border border-primary-container border-b-[3px] font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 transition-all" data-precision="exact" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container"></span>
+<span>准点模式</span>
+</button>
+<button class="precision-btn h-12 px-3 rounded-lg bg-surface text-on-surface-variant border border-outline-variant font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 transition-all" data-precision="eco" type="button">
+<span>省电窗口</span>
+</button>
+</div>
+<!-- 外部连招触发标识条 -->
+<div class="pt-3 border-t border-outline-variant flex items-center justify-between gap-2">
+<div class="min-w-0 flex-1 space-y-1">
+<div class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-surface-container-high border border-outline-variant rounded">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed-variant"></span>
+<span class="font-label-sm text-label-sm text-on-surface">支持外部连招触发</span>
+</div>
+<p class="font-label-md text-label-md text-on-surface-variant truncate tabular-nums">xpeng://task/morning_heat</p>
+</div>
+<button class="h-12 px-3.5 rounded-lg bg-surface border border-outline-variant hover:border-primary-container text-on-surface font-label-md text-label-md flex items-center gap-1 shrink-0 active:translate-y-0.5 transition-all" onclick="copyScheme()" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+<span>复制</span>
+</button>
+</div>
+</div>
+</section>
+<!-- 5. 前置条件区 (02 // 前置条件，可折叠) -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg overflow-hidden">
+<button class="w-full h-12 px-3.5 bg-surface-container border-b border-outline-variant flex items-center justify-between text-left" id="precondition-toggle" type="button">
+<span class="font-label-md text-label-md text-on-surface-variant tracking-wider">02 // 前置条件</span>
+<div class="flex items-center gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums" id="condition-count">4 项</span>
+<span class="material-symbols-outlined text-[20px] text-on-surface-variant transition-transform duration-150" id="precondition-chevron">expand_more</span>
+</div>
+</button>
+<div class="p-3.5 space-y-3" id="precondition-body">
+<div class="flex flex-wrap gap-2" id="condition-tags">
+<div class="condition-tag inline-flex items-center pl-2.5 pr-1 bg-surface border border-outline-variant rounded min-h-[44px]">
+<span class="font-body-sm text-body-sm text-on-surface">车况 · 电量 ≥ 20%</span>
+<button aria-label="删除条件" class="flex items-center justify-center text-on-surface-variant hover:text-secondary w-11 h-11 min-w-[44px] min-h-[44px]" onclick="removeCondition(this)" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<div class="condition-tag inline-flex items-center pl-2.5 pr-1 bg-surface border border-outline-variant rounded min-h-[44px]">
+<span class="font-body-sm text-body-sm text-on-surface">车况 · P档无人</span>
+<button aria-label="删除条件" class="flex items-center justify-center text-on-surface-variant hover:text-secondary w-11 h-11 min-w-[44px] min-h-[44px]" onclick="removeCondition(this)" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<div class="condition-tag inline-flex items-center pl-2.5 pr-1 bg-surface border border-outline-variant rounded min-h-[44px]">
+<span class="font-body-sm text-body-sm text-on-surface">天气 · 室外 &lt; 10℃</span>
+<button aria-label="删除条件" class="flex items-center justify-center text-on-surface-variant hover:text-secondary w-11 h-11 min-w-[44px] min-h-[44px]" onclick="removeCondition(this)" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<div class="condition-tag inline-flex items-center pl-2.5 pr-1 bg-surface border border-outline-variant rounded min-h-[44px]">
+<span class="font-body-sm text-body-sm text-on-surface">手机 · 已连 Home_5G</span>
+<button aria-label="删除条件" class="flex items-center justify-center text-on-surface-variant hover:text-secondary w-11 h-11 min-w-[44px] min-h-[44px]" onclick="removeCondition(this)" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+</div>
+<button class="w-full h-12 rounded-lg bg-surface border border-outline-variant hover:border-primary-container text-on-surface font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 active:translate-y-0.5 transition-all" onclick="showToast('选择条件类型：车况 / 天气 / 手机环境')" type="button">
+<span class="material-symbols-outlined text-[18px]">add</span>
+<span>添加条件</span>
+</button>
+</div>
+</section>
+<!-- 6. 执行内容区 (03 // 执行动作 · 按顺序执行) -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg overflow-hidden">
+<div class="px-3.5 py-2.5 border-b border-outline-variant bg-surface-container flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface-variant tracking-wider">03 // 执行动作 · 按顺序执行</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">4 STEPS</span>
+</div>
+<div class="p-3.5 space-y-2.5">
+<!-- 动作 1 -->
+<div class="action-row min-h-[48px] bg-surface border border-outline-variant rounded-lg flex items-center justify-between pl-1 pr-1">
+<div class="flex items-center gap-1.5 min-w-0 flex-1">
+<button aria-label="拖拽排序" class="h-12 flex items-center justify-center text-on-surface-variant cursor-grab active:cursor-grabbing shrink-0 w-12 min-w-[48px] min-h-[48px]" type="button">
+<span class="material-symbols-outlined text-[20px]">drag_indicator</span>
+</button>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums shrink-0">01</span>
+<span class="font-body-md text-body-md text-on-surface font-medium truncate">开启空调 · 24℃</span>
+</div>
+<button aria-label="删除动作" class="w-12 h-12 flex items-center justify-center text-on-surface-variant hover:text-secondary shrink-0 min-w-[48px] min-h-[48px]" onclick="removeAction(this)" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 动作 2 -->
+<div class="action-row min-h-[48px] bg-surface border border-outline-variant rounded-lg flex items-center justify-between pl-1 pr-1">
+<div class="flex items-center gap-1.5 min-w-0 flex-1">
+<button aria-label="拖拽排序" class="h-12 flex items-center justify-center text-on-surface-variant cursor-grab active:cursor-grabbing shrink-0 w-12 min-w-[48px] min-h-[48px]" type="button">
+<span class="material-symbols-outlined text-[20px]">drag_indicator</span>
+</button>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums shrink-0">02</span>
+<span class="font-body-md text-body-md text-on-surface font-medium truncate">主驾座椅加热 · 2 挡</span>
+</div>
+<button aria-label="删除动作" class="w-12 h-12 flex items-center justify-center text-on-surface-variant hover:text-secondary shrink-0 min-w-[48px] min-h-[48px]" onclick="removeAction(this)" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 动作 3 -->
+<div class="action-row min-h-[56px] bg-surface border border-outline-variant rounded-lg flex items-center justify-between pl-1 pr-1 py-1.5">
+<div class="flex items-center gap-1.5 min-w-0 flex-1">
+<button aria-label="拖拽排序" class="h-12 flex items-center justify-center text-on-surface-variant cursor-grab active:cursor-grabbing shrink-0 w-12 min-w-[48px] min-h-[48px]" type="button">
+<span class="material-symbols-outlined text-[20px]">drag_indicator</span>
+</button>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums shrink-0">03</span>
+<div class="min-w-0 flex-1">
+<p class="font-body-md text-body-md text-on-surface font-medium truncate">蓝牙私桩开启充电</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">仅近车蓝牙范围有效</p>
+</div>
+</div>
+<button aria-label="删除动作" class="w-12 h-12 flex items-center justify-center text-on-surface-variant hover:text-secondary shrink-0 min-w-[48px] min-h-[48px]" onclick="removeAction(this)" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 动作 4 -->
+<div class="action-row min-h-[56px] bg-surface border border-outline-variant rounded-lg flex items-center justify-between pl-1 pr-1 py-1.5">
+<div class="flex items-center gap-1.5 min-w-0 flex-1">
+<button aria-label="拖拽排序" class="h-12 flex items-center justify-center text-on-surface-variant cursor-grab active:cursor-grabbing shrink-0 w-12 min-w-[48px] min-h-[48px]" type="button">
+<span class="material-symbols-outlined text-[20px]">drag_indicator</span>
+</button>
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums shrink-0">04</span>
+<p class="font-body-md text-body-md text-on-surface font-medium leading-snug">等待 5 分钟 → 发送系统通知：座舱已预热完成</p>
+</div>
+<button aria-label="删除动作" class="w-12 h-12 flex items-center justify-center text-on-surface-variant hover:text-secondary shrink-0 min-w-[48px] min-h-[48px]" onclick="removeAction(this)" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- + 添加动作 虚线边框按钮 -->
+<button class="w-full h-12 rounded-lg border border-dashed border-outline bg-surface hover:bg-surface-container text-on-surface font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 active:translate-y-0.5 transition-all" onclick="showToast('打开车控动作选择面板')" type="button">
+<span class="material-symbols-outlined text-[18px]">add</span>
+<span>添加动作</span>
+</button>
+</div>
+</section>
+</main>
+<!-- 7. 底部吸底双操作栏 (68px fixed bottom, no bottom nav bar) -->
+<footer class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] h-[68px] bg-surface border-t border-outline-variant px-space-md flex items-center gap-3 z-30">
+<button class="flex-1 h-12 rounded-lg bg-surface-container-low border border-primary-container text-on-surface font-label-lg text-label-lg flex items-center justify-center active:translate-y-0.5 transition-transform" onclick="showToast('正在模拟试跑：条件校验通过，预计执行 4 项动作')" type="button">
+        模拟试跑
+      </button>
+<button class="flex-[1.35] h-12 rounded-lg bg-primary-container text-on-primary border border-primary-container border-b-[3px] font-label-lg text-label-lg flex items-center justify-center active:translate-y-0.5 active:border-b transition-all" onclick="showToast('定时任务已保存')" type="button">
+        保存任务
+      </button>
+</footer>
+<!-- Lightweight Feedback Toast -->
+<div class="pointer-events-none fixed bottom-[82px] left-1/2 -translate-x-1/2 px-4 py-2.5 bg-primary-container text-on-primary rounded-lg border border-outline font-body-sm text-body-sm opacity-0 transition-opacity duration-150 z-40 whitespace-nowrap max-w-[358px] truncate" id="toast">
+</div>
+</div>
+<script>
+    // Repeat cycle tactile selection
+    const cycleButtons = document.querySelectorAll('.cycle-btn');
+    cycleButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        cycleButtons.forEach(b => {
+          b.className = 'cycle-btn h-12 flex-1 min-w-[54px] px-2 rounded border border-outline-variant bg-surface text-on-surface-variant font-body-sm text-body-sm font-medium flex items-center justify-center transition-all';
+        });
+        btn.className = 'cycle-btn h-12 flex-1 min-w-[60px] px-2 rounded border border-primary-container border-b-[3px] bg-primary-container text-on-primary font-body-sm text-body-sm font-semibold flex items-center justify-center transition-all';
+      });
+    });
+
+    // Precision mode tactile selection
+    const precisionButtons = document.querySelectorAll('.precision-btn');
+    precisionButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        precisionButtons.forEach(b => {
+          b.className = 'precision-btn h-12 px-3 rounded-lg bg-surface text-on-surface-variant border border-outline-variant font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 transition-all';
+          const dot = b.querySelector('.bg-secondary-container');
+          if (dot) dot.remove();
+        });
+        btn.className = 'precision-btn h-12 px-3 rounded-lg bg-primary-container text-on-primary border border-primary-container border-b-[3px] font-body-sm text-body-sm font-medium flex items-center justify-center gap-1.5 transition-all';
+        const dot = document.createElement('span');
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-secondary-container';
+        btn.prepend(dot);
+      });
+    });
+
+    // Collapsible preconditions
+    const preToggle = document.getElementById('precondition-toggle');
+    const preBody = document.getElementById('precondition-body');
+    const preChevron = document.getElementById('precondition-chevron');
+    preToggle.addEventListener('click', () => {
+      const isHidden = preBody.classList.toggle('hidden');
+      preChevron.style.transform = isHidden ? 'rotate(-90deg)' : 'rotate(0deg)';
+    });
+
+    // Remove condition tag
+    function removeCondition(btn) {
+      const tag = btn.closest('.condition-tag');
+      if (tag) {
+        tag.remove();
+        const remaining = document.querySelectorAll('.condition-tag').length;
+        document.getElementById('condition-count').textContent = `${remaining} 项`;
+      }
+    }
+
+    // Remove action row
+    function removeAction(btn) {
+      const row = btn.closest('.action-row');
+      if (row) row.remove();
+    }
+
+    // Copy URL scheme
+    function copyScheme() {
+      const text = 'xpeng://task/morning_heat';
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      showToast('已复制连招口令：' + text);
+    }
+
+    // Draft generate feedback
+    document.getElementById('draft-generate-btn').addEventListener('click', () => {
+      const val = document.getElementById('draft-input').value.trim();
+      showToast(val ? '已根据描述生成固定规则草稿' : '请输入任务想法后再生成');
+    });
+
+    // Toast helper
+    let toastTimer;
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.classList.remove('opacity-0');
+      toast.classList.add('opacity-100');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toast.classList.remove('opacity-100');
+        toast.classList.add('opacity-0');
+      }, 2000);
+    }
+  </script>
+</body></html>
