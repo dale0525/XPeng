@@ -6,6 +6,7 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="xpeng_ai.xml" />
+    <exclude domain="sharedpref" path="xpeng_schedule.xml" />
     <exclude domain="file" path="ble_materials" />
     <exclude domain="file" path="ble_materials/" />
 </full-backup-content>
