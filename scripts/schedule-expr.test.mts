@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   SCHEDULE_EXPR_MAX_DEPTH,
   SCHEDULE_EXPR_MAX_NODES,
+  SCHEDULE_POLLABLE_VEHICLE_FIELDS,
   SCHEDULE_TIER_A_CONDITION_FIELDS,
   SCHEDULE_UNVERIFIED_B_FIELDS,
   validateConditionExprJson,
@@ -569,5 +570,53 @@ test('ConditionExpr：vehicle.online / vehicle.pileConnected 仅支持 eq/neq �
         assert.ok(badValue.retryHint.length > 0);
       }
     }
+  }
+});
+
+test('TriggerExpr：vehicle.poll 显式白名单排除 vehicle.online / vehicle.pileConnected', () => {
+  const pollable: readonly string[] = SCHEDULE_POLLABLE_VEHICLE_FIELDS;
+  assert.ok(pollable.includes('vehicle.locked'));
+  assert.ok(pollable.includes('vehicle.batteryPercent'));
+  assert.equal(pollable.includes('vehicle.online'), false);
+  assert.equal(pollable.includes('vehicle.pileConnected'), false);
+  const tierAFields = new Set<string>(SCHEDULE_TIER_A_CONDITION_FIELDS.map((item) => item.field));
+  for (const field of pollable) {
+    assert.ok(tierAFields.has(field), `${field} 必须在 Tier-A 条件枚举中`);
+  }
+
+  for (const field of ['vehicle.online', 'vehicle.pileConnected'] as const) {
+    const result = validateTriggerExprJson({
+      type: 'vehicle.poll',
+      field,
+      op: 'eq',
+      value: true,
+      intervalMinutes: 30,
+    });
+    assert.equal(result.ok, false, `${field} 不可用于 vehicle.poll`);
+    if (!result.ok) {
+      assert.equal(result.code, 'E_EXPR_INVALID_VALUE');
+      assert.equal(result.path, '$.field');
+      assert.match(result.retryHint, /仅支持作为限制条件/);
+      assert.match(result.retryHint, /不可用于低频云端车况轮询触发/);
+    }
+  }
+
+  const legalPolls = [
+    ['vehicle.locked', 'eq', true],
+    ['vehicle.batteryPercent', 'lte', 20],
+    ['vehicle.tirePressureWarning', 'eq', false],
+    ['vehicle.scheduledCharging', 'eq', true],
+    ['vehicle.climateOn', 'eq', true],
+    ['vehicle.remoteStartActive', 'eq', false],
+  ] as const;
+  for (const [field, op, value] of legalPolls) {
+    const result = validateTriggerExprJson({
+      type: 'vehicle.poll',
+      field,
+      op,
+      value,
+      intervalMinutes: 30,
+    });
+    assert.equal(result.ok, true, `${field} 应仍可轮询`);
   }
 });

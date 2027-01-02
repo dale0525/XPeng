@@ -155,8 +155,37 @@ export type ScheduleConditionField =
   | 'phone.network'
   | 'phone.wifiSsid';
 
-/** 低频车况轮询可用的车辆字段（仅 `vehicle.*` 已实证字段）。 */
-export type ScheduleVehiclePollField = Extract<ScheduleConditionField, `vehicle.${string}`>;
+/**
+ * 低频云端 `READ_STATUS` 轮询可用的车辆字段显式白名单。
+ * 注意：`vehicle.online`（MQTT/云端在线）与 `vehicle.pileConnected`（蓝牙私桩近场）
+ * 仅作为 `ConditionExpr` 限制条件，不属于云端 `READ_STATUS` 可获取字段，禁止用于 `vehicle.poll`。
+ */
+export const SCHEDULE_POLLABLE_VEHICLE_FIELDS = [
+  // 门窗安全
+  'vehicle.locked',
+  'vehicle.doorFrontLeftOpen',
+  'vehicle.doorFrontRightOpen',
+  'vehicle.doorRearLeftOpen',
+  'vehicle.doorRearRightOpen',
+  'vehicle.trunkOpen',
+  'vehicle.sentryEnabled',
+  'vehicle.abnormalVibration',
+  'vehicle.remoteStartActive',
+  // 能源健康
+  'vehicle.batteryPercent',
+  'vehicle.charging',
+  'vehicle.scheduledCharging',
+  'vehicle.tirePressureWarning',
+  // 空调舒适
+  'vehicle.climateOn',
+  'vehicle.climateAuto',
+  'vehicle.defrostOn',
+  'vehicle.rapidTempControlOn',
+  'vehicle.highTempSterilizationOn',
+] as const satisfies readonly ScheduleConditionField[];
+
+/** 低频车况轮询可用的车辆字段（显式白名单，排除仅限 ConditionExpr 的在线/私桩近场字段）。 */
+export type ScheduleVehiclePollField = (typeof SCHEDULE_POLLABLE_VEHICLE_FIELDS)[number];
 
 export interface ScheduleConditionFieldSpec {
   field: ScheduleConditionField;
@@ -1216,12 +1245,17 @@ function validateVehiclePollLeaf(
   }
   const field = validateConditionFieldName(obj.field, `${path}.field`);
   if (!field.ok) return field;
-  if (!field.spec.field.startsWith('vehicle.')) {
+  if (!(SCHEDULE_POLLABLE_VEHICLE_FIELDS as readonly string[]).includes(field.spec.field)) {
+    const isVehicleField = field.spec.field.startsWith('vehicle.');
     return fail(
       'E_EXPR_INVALID_VALUE',
       `${path}.field`,
-      `轮询触发不支持非车辆字段：${field.spec.field}`,
-      '低频车况轮询仅支持 vehicle.* 已实证字段（车锁/门尾门/充电/电量/空调/哨兵等）',
+      isVehicleField
+        ? `轮询触发不支持车辆字段：${field.spec.field}`
+        : `轮询触发不支持非车辆字段：${field.spec.field}`,
+      isVehicleField
+        ? '该字段仅支持作为限制条件（ConditionExpr），不可用于低频云端车况轮询触发；vehicle.poll 仅支持 READ_STATUS 可获取的车辆状态字段（车锁/门窗/尾门/充电/电量/胎压/空调/哨兵等）'
+        : '低频车况轮询仅支持 READ_STATUS 可获取的车辆状态字段（车锁/门窗/尾门/充电/电量/胎压/空调/哨兵等）',
       field.spec.field,
     );
   }
