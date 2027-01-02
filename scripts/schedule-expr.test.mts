@@ -195,6 +195,14 @@ test('ConditionExpr：Tier-A 五类条件全部放行，室外气温与体感温
   assert.ok(fieldNames.includes('weather.outsideTempC'));
   assert.ok(fieldNames.includes('weather.apparentTempC'));
   assert.notEqual('weather.outsideTempC', 'weather.apparentTempC');
+  assert.ok(fieldNames.includes('vehicle.online'));
+  assert.ok(fieldNames.includes('vehicle.pileConnected'));
+  for (const field of ['vehicle.online', 'vehicle.pileConnected']) {
+    const spec = SCHEDULE_TIER_A_CONDITION_FIELDS.find((item) => item.field === field);
+    assert.equal(spec?.category, 'energy');
+    assert.equal(spec?.valueKind, 'boolean');
+    assert.deepEqual([...spec!.operators], ['eq', 'neq']);
+  }
   for (const category of ['security', 'energy', 'climate', 'time_location', 'environment_phone']) {
     assert.ok(SCHEDULE_TIER_A_CONDITION_FIELDS.some((item) => item.category === category));
   }
@@ -217,6 +225,8 @@ test('ConditionExpr：Tier-A 五类条件全部放行，室外气温与体感温
           { type: 'condition', field: 'vehicle.batteryPercent', op: 'between', value: [20, 80] },
           { type: 'condition', field: 'vehicle.charging', op: 'eq', value: true },
           { type: 'condition', field: 'vehicle.scheduledCharging', op: 'eq', value: true },
+          { type: 'condition', field: 'vehicle.online', op: 'eq', value: true },
+          { type: 'condition', field: 'vehicle.pileConnected', op: 'eq', value: true },
           { type: 'condition', field: 'vehicle.tirePressureWarning', op: 'eq', value: false },
           { type: 'condition', field: 'vehicle.climateOn', op: 'eq', value: true },
           { type: 'condition', field: 'vehicle.climateAuto', op: 'eq', value: true },
@@ -516,4 +526,48 @@ test('表达式：原型污染对象与 Infinity 安全拒绝不抛异常', () =
   });
   assert.equal(infinityCondition.ok, false);
   if (!infinityCondition.ok) assert.equal(infinityCondition.code, 'E_EXPR_INVALID_VALUE');
+});
+
+test('ConditionExpr：vehicle.online / vehicle.pileConnected 仅支持 eq/neq 布尔校验', () => {
+  for (const field of ['vehicle.online', 'vehicle.pileConnected'] as const) {
+    for (const [op, value] of [
+      ['eq', true],
+      ['eq', false],
+      ['neq', true],
+      ['neq', false],
+    ] as const) {
+      const ok = validateConditionExprJson({ type: 'condition', field, op, value });
+      assert.equal(ok.ok, true, `${field} ${op} ${String(value)} 应合法`);
+    }
+
+    for (const op of ['lt', 'lte', 'gt', 'gte', 'between', 'in', 'notIn']) {
+      const badOp = validateConditionExprJson({
+        type: 'condition',
+        field,
+        op,
+        value: true,
+      });
+      assert.equal(badOp.ok, false, `${field} ${op} 应拒绝`);
+      if (!badOp.ok) {
+        assert.equal(badOp.code, 'E_EXPR_UNKNOWN_OPERATOR');
+        assert.equal(badOp.path, '$.op');
+        assert.ok(badOp.retryHint.length > 0);
+      }
+    }
+
+    for (const value of ['true', 1, 0, null, undefined, [], {}]) {
+      const badValue = validateConditionExprJson({
+        type: 'condition',
+        field,
+        op: 'eq',
+        value,
+      });
+      assert.equal(badValue.ok, false, `${field} 非法取值 ${String(value)} 应拒绝`);
+      if (!badValue.ok) {
+        assert.equal(badValue.code, 'E_EXPR_INVALID_VALUE');
+        assert.equal(badValue.path, '$.value');
+        assert.ok(badValue.retryHint.length > 0);
+      }
+    }
+  }
 });

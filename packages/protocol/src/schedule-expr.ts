@@ -128,6 +128,10 @@ export type ScheduleConditionField =
   | 'vehicle.batteryPercent'
   | 'vehicle.charging'
   | 'vehicle.scheduledCharging'
+  /** 旧 `ScheduleGuards.requireOnline`：车辆云端在线（true=online）。 */
+  | 'vehicle.online'
+  /** 旧 `ScheduleGuards.requirePileConnected`：蓝牙近距离检测到已绑定私桩并连接。 */
+  | 'vehicle.pileConnected'
   | 'vehicle.tirePressureWarning'
   // 空调舒适
   | 'vehicle.climateOn'
@@ -196,6 +200,10 @@ export const SCHEDULE_TIER_A_CONDITION_FIELDS: readonly ScheduleConditionFieldSp
   },
   { field: 'vehicle.charging', category: 'energy', valueKind: 'boolean', operators: BOOL_OPS },
   { field: 'vehicle.scheduledCharging', category: 'energy', valueKind: 'boolean', operators: BOOL_OPS },
+  // 旧 guards.requireOnline：车辆云端在线；T1 无损映射为 `vehicle.online eq true`。
+  { field: 'vehicle.online', category: 'energy', valueKind: 'boolean', operators: BOOL_OPS },
+  // 旧 guards.requirePileConnected：蓝牙近距离检测到已绑定私桩；T1 映射为 `vehicle.pileConnected eq true`。
+  { field: 'vehicle.pileConnected', category: 'energy', valueKind: 'boolean', operators: BOOL_OPS },
   { field: 'vehicle.tirePressureWarning', category: 'energy', valueKind: 'boolean', operators: BOOL_OPS },
 
   { field: 'vehicle.climateOn', category: 'climate', valueKind: 'boolean', operators: BOOL_OPS },
