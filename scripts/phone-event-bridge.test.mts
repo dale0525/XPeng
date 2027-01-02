@@ -3,18 +3,17 @@
  *
  * 纯 TS + fake native bridge：覆盖 6 个 phone 原生方法桥接与缺原生安全降级、
  * 权限状态映射（含 unavailable_no_permission）、事件归一化、过滤、
- * 电量阈值边沿滞回去抖、重复事件去抖、任务配置推导与按需启停。
+ * 电量阈值边沿滞回去抖、任务配置推导与按需启停。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { __setScheduleNativeForTest } from '../apps/mobile/src/core/native-schedule.ts';
 import {
   BATTERY_HYSTERESIS_PERCENT,
   PHONE_EVENT_TYPES,
-  buildPhoneEventListenerConfig,
   checkPhonePermission,
   createBatteryEdgeDebouncer,
-  createPhoneEventDebouncer,
   derivePhoneEventListenerConfig,
   getPairedBluetoothDevices,
   getPairedBluetoothDevicesWithStatus,
@@ -77,7 +76,7 @@ test('6 个 phone 原生方法桥接与参数/返回值透传', async () => {
     assert.equal(
       await startPhoneEventListener({
         wifi: true,
-        wifiSsids: [' Home ', '   '],
+        wifiSsids: [' Home '],
         charging: true,
       }),
       true,
@@ -261,7 +260,15 @@ test('事件结构归一化：白名单类型、payload 清洗与非法输入返
     type: 'battery.below',
     payload: { thresholdPercent: 120, batteryPercent: 18 },
   }, 100);
-  assert.deepEqual(battery?.payload, { direction: 'below', thresholdPercent: 100, batteryPercent: 18 });
+  assert.deepEqual(battery?.payload, { direction: 'below', batteryPercent: 18 });
+  assert.equal(
+    shouldEmitPhoneEvent(
+      battery!,
+      { battery: true, batteryThresholds: [{ direction: 'below', thresholdPercent: 100 }] },
+    ),
+    false,
+    '越界 thresholdPercent 不得钳位为 100 后误命中阈值',
+  );
 
   const charging = normalizePhoneEvent({ type: 'charging.started', charging: true }, 100);
   assert.equal(charging?.occurredAt, 100);
@@ -408,21 +415,7 @@ test('电量阈值边沿滞回去抖：粘性初值不误报、抖动不重复�
   assert.deepEqual(above.observe(90), []);
 });
 
-test('重复事件窗口去抖与配置归一化', () => {
-  let now = 1000;
-  const debouncer = createPhoneEventDebouncer(500, () => now);
-  const event = normalizePhoneEvent(
-    { type: 'wifi.connected', payload: { ssid: 'Home' } },
-    1,
-  )!;
-  assert.equal(debouncer.accept(event), true);
-  now = 1200;
-  assert.equal(debouncer.accept(event), false);
-  now = 1600;
-  assert.equal(debouncer.accept(event), true);
-  const other = normalizePhoneEvent({ type: 'wifi.connected', payload: { ssid: 'Office' } }, 1)!;
-  assert.equal(debouncer.accept(other), true);
-
+test('配置归一化纯函数与严格启动入口的区别', () => {
   assert.deepEqual(
     normalizePhoneEventListenerConfig({
       wifi: false,
@@ -475,7 +468,7 @@ test('任务配置推导仅统计启用任务，无启用手机任务时只 stop
       },
     },
   ];
-  assert.deepEqual(buildPhoneEventListenerConfig(tasks), {
+  assert.deepEqual(derivePhoneEventListenerConfig(tasks), {
     wifi: true,
     bluetooth: true,
     charging: true,
@@ -540,4 +533,125 @@ test('任务配置推导仅统计启用任务，无启用手机任务时只 stop
   } finally {
     __setScheduleNativeForTest(null);
   }
+});
+
+test('startPhoneEventListener 非法配置 fail-closed：不调用原生 start/stop', async () => {
+  let starts = 0;
+  let stops = 0;
+  __setScheduleNativeForTest(
+    () =>
+      ({
+        startPhoneEventListener: async () => {
+          starts += 1;
+          return true;
+        },
+        stopPhoneEventListener: async () => {
+          stops += 1;
+          return true;
+        },
+      }) as never,
+  );
+  try {
+    const invalid: unknown[] = [
+      null,
+      [],
+      {},
+      { wifi: false },
+      { wifi: 'yes' },
+      { wifi: true, wifiSsids: ['   '] },
+      { wifi: true, wifiSsids: ['<unknown ssid>'] },
+      { wifi: true, wifiSsids: ['"   "'] },
+      { wifi: true, wifiSsids: 'Home' },
+      { bluetooth: true, bluetoothDevices: [{}] },
+      { bluetooth: true, bluetoothDevices: [{ address: '   ' }] },
+      { bluetooth: true, bluetoothDevices: [{ address: 123 }] },
+      { battery: true, batteryThresholds: [{ direction: 'sideways', thresholdPercent: 20 }] },
+      { battery: true, batteryThresholds: [{ direction: 'below', thresholdPercent: -1 }] },
+      { battery: true, batteryThresholds: [{ direction: 'below', thresholdPercent: 101 }] },
+      { battery: true, batteryThresholds: [{ direction: 'below', thresholdPercent: Number.NaN }] },
+    ];
+    for (const item of invalid) {
+      assert.equal(
+        await startPhoneEventListener(item as never),
+        false,
+        `非法配置应返回 false: ${JSON.stringify(item)}`,
+      );
+    }
+    assert.equal(starts, 0, '非法配置不得透传原生 start（即便 fake 原生恒 true）');
+    assert.equal(stops, 0, '非法配置不得调用 stop 误停现有监听');
+
+    assert.equal(await startPhoneEventListener({ wifi: true, wifiSsids: [' Home '] }), true);
+    assert.equal(starts, 1);
+    assert.equal(stops, 0);
+  } finally {
+    __setScheduleNativeForTest(null);
+  }
+});
+
+test('电量滞回极值钳位与 prime(null) 首个真实读数建基线', () => {
+  const below100 = createBatteryEdgeDebouncer([{ direction: 'below', thresholdPercent: 100 }], 99);
+  assert.deepEqual(below100.observe(98), []);
+  assert.deepEqual(below100.observe(100), []);
+  assert.deepEqual(below100.observe(99), [
+    { direction: 'below', thresholdPercent: 100, batteryPercent: 99 },
+  ]);
+
+  const below99 = createBatteryEdgeDebouncer([{ direction: 'below', thresholdPercent: 99 }], 98);
+  assert.deepEqual(below99.observe(100), []);
+  assert.equal(below99.observe(98).length, 1);
+
+  const below1 = createBatteryEdgeDebouncer([{ direction: 'below', thresholdPercent: 1 }], 0);
+  assert.deepEqual(below1.observe(2), []);
+  assert.deepEqual(below1.observe(3), []);
+  assert.equal(below1.observe(0).length, 1);
+
+  const below0 = createBatteryEdgeDebouncer([{ direction: 'below', thresholdPercent: 0 }], 0);
+  assert.deepEqual(below0.observe(0), []);
+  assert.deepEqual(below0.observe(1), []);
+
+  const above0 = createBatteryEdgeDebouncer([{ direction: 'above', thresholdPercent: 0 }], 1);
+  assert.deepEqual(above0.observe(0), []);
+  assert.equal(above0.observe(1).length, 1);
+
+  const above1 = createBatteryEdgeDebouncer([{ direction: 'above', thresholdPercent: 1 }], 2);
+  assert.deepEqual(above1.observe(1), []);
+  assert.deepEqual(above1.observe(0), []);
+  assert.deepEqual(above1.observe(1), []);
+  assert.equal(above1.observe(2).length, 1);
+
+  const nullPrime = createBatteryEdgeDebouncer(
+    [{ direction: 'below', thresholdPercent: 20 }],
+    null,
+  );
+  assert.deepEqual(nullPrime.observe(19), []);
+  assert.deepEqual(nullPrime.observe(20), []);
+  assert.deepEqual(nullPrime.observe(19), []);
+  assert.deepEqual(nullPrime.observe(22), []);
+  assert.equal(nullPrime.observe(19).length, 1);
+});
+
+test('原生静态接缝：NetworkCallback、ACL EXPORTED、粘性电池查询无冗余 flag、协调器锁', () => {
+  const source = readFileSync(
+    new URL(
+      '../apps/mobile/android/app/src/main/java/com/logiconsole/xpcarinfo/schedule/PhoneAutomationHandler.kt',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  assert.match(source, /registerDefaultNetworkCallback/);
+  assert.match(source, /unregisterNetworkCallback/);
+  assert.doesNotMatch(source, /CONNECTIVITY_ACTION/);
+  assert.match(source, /RECEIVER_EXPORTED/);
+  const aclBlock = source.slice(
+    source.indexOf('override fun startBluetooth('),
+    source.indexOf('override fun stopBluetooth('),
+  );
+  assert.match(aclBlock, /registerReceiver\(receiver, filter, exported = true\)/);
+  const batteryQueryBlock = source.slice(
+    source.indexOf('override fun readBattery('),
+    source.indexOf('override fun hasBluetoothPermission('),
+  );
+  assert.match(batteryQueryBlock, /appCtx\.registerReceiver\(null, filter\)/);
+  assert.doesNotMatch(batteryQueryBlock, /RECEIVER_/);
+  assert.match(source, /private val stateLock = Any\(\)/);
 });

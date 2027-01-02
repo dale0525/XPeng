@@ -3,11 +3,12 @@
  *
  * - 6 个 phone 原生方法薄封装，全部复用 `native-schedule.ts` 的 fail-safe 解析与
  *   缺原生模块安全降级（原生缺失/抛异常返回 false / 空数组 / unsupported 结构化状态）；
- * - 权限状态映射、事件结构归一化、过滤、电量边沿滞回去抖与重复事件去抖；
+ * - 权限状态映射、事件结构归一化、过滤与电量边沿滞回去抖；
  * - 从启用任务的触发器表达式推导监听配置：无启用手机本地事件任务时只停止监听，不注册。
  *
  * 不直接依赖 react-native，可在 Node 单测中通过 fake native bridge 运行。
  */
+import { SCHEDULE_EVENT_HISTORY_SCHEMA } from '@xpeng/protocol';
 import {
   checkPhonePermission as checkNativePhonePermission,
   getPairedBluetoothDevices as getNativePairedBluetoothDevices,
@@ -39,7 +40,7 @@ export const PHONE_EVENT_TYPES = [
 
 export type PhoneEventType = (typeof PHONE_EVENT_TYPES)[number];
 
-export const PHONE_EVENT_HISTORY_SCHEMA = 'eventHistory.v1' as const;
+export const PHONE_EVENT_HISTORY_SCHEMA = SCHEDULE_EVENT_HISTORY_SCHEMA;
 export const BATTERY_HYSTERESIS_PERCENT = 2;
 
 export interface NormalizedPhoneEvent {
@@ -86,7 +87,62 @@ export async function getPairedBluetoothDevicesWithStatus(): Promise<SchedulePai
 export async function startPhoneEventListener(
   config: SchedulePhoneEventListenerConfig = {},
 ): Promise<boolean> {
-  return startNativePhoneEventListener(normalizePhoneEventListenerConfig(config));
+  if (!isValidPhoneEventListenerConfig(config)) return false;
+  // 原样交给 native-schedule.ts 的契约校验/透传，不预先清洗丢弃非法项。
+  return startNativePhoneEventListener(config);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidTargetSsid(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === '<unknown ssid>') return false;
+  return sanitizeSsid(value) !== null;
+}
+
+/** 严格 fail-closed 校验：非法项一律拒绝，绝不丢弃后放宽为任意监听或误停现有监听。 */
+function isValidPhoneEventListenerConfig(config: unknown): config is SchedulePhoneEventListenerConfig {
+  if (!isPlainRecord(config)) return false;
+  for (const key of ['wifi', 'bluetooth', 'charging', 'battery'] as const) {
+    const flag = config[key];
+    if (flag !== undefined && typeof flag !== 'boolean') return false;
+  }
+
+  if (config.wifiSsids !== undefined) {
+    if (!Array.isArray(config.wifiSsids)) return false;
+    for (const item of config.wifiSsids) {
+      if (!isValidTargetSsid(item)) return false;
+    }
+  }
+
+  if (config.bluetoothDevices !== undefined) {
+    if (!Array.isArray(config.bluetoothDevices)) return false;
+    for (const item of config.bluetoothDevices) {
+      if (!isPlainRecord(item)) return false;
+      const address = item.address;
+      const name = item.name;
+      if (address !== undefined && typeof address !== 'string') return false;
+      if (name !== undefined && typeof name !== 'string') return false;
+      const trimmedAddress = typeof address === 'string' ? address.trim() : '';
+      const trimmedName = typeof name === 'string' ? name.trim() : '';
+      if (!trimmedAddress && !trimmedName) return false;
+    }
+  }
+
+  if (config.batteryThresholds !== undefined) {
+    if (!Array.isArray(config.batteryThresholds)) return false;
+    for (const item of config.batteryThresholds) {
+      if (!isPlainRecord(item)) return false;
+      const direction = item.direction;
+      if (direction !== 'below' && direction !== 'above') return false;
+      if (validThresholdPercent(item.thresholdPercent) === null) return false;
+    }
+  }
+
+  return hasActivePhoneListeners(config);
 }
 
 /** 停止手机本地事件监听；原生缺失/异常时安全返回 false。 */
@@ -289,25 +345,6 @@ export function hasActivePhoneListeners(
 
 // ── 事件结构归一化 ──────────────────────────────────────────────────────────
 
-function sanitizePayloadValue(value: unknown, depth = 0): unknown {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'boolean' || typeof value === 'string') return value;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (depth >= 4) return '[truncated]';
-  if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitizePayloadValue(item, depth + 1));
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    let count = 0;
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (count >= 40) break;
-      out[key] = sanitizePayloadValue(item, depth + 1);
-      count += 1;
-    }
-    return out;
-  }
-  return String(value);
-}
-
 function normalizeEventPayload(
   type: PhoneEventType,
   source: Record<string, unknown>,
@@ -343,7 +380,7 @@ function normalizeEventPayload(
   }
   // battery.below / battery.above
   out.direction = type === 'battery.below' ? 'below' : 'above';
-  const threshold = normalizePercent(raw.thresholdPercent);
+  const threshold = validThresholdPercent(raw.thresholdPercent);
   if (threshold !== null) out.thresholdPercent = threshold;
   const batteryPercent = normalizePercent(raw.batteryPercent);
   if (batteryPercent !== null) out.batteryPercent = batteryPercent;
@@ -382,15 +419,6 @@ export function normalizePhoneEvent(
     payload: normalizeEventPayload(type, record),
     ...(eventId ? { eventId } : {}),
   };
-}
-
-/** 归一化并补全通用 payload 安全处理（供需要透传额外字段的场景）。 */
-export function normalizePhoneEventPayload(payload: unknown): Record<string, unknown> {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
-  const sanitized = sanitizePayloadValue(payload);
-  return sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)
-    ? (sanitized as Record<string, unknown>)
-    : {};
 }
 
 // ── 过滤 / 去抖 ─────────────────────────────────────────────────────────────
@@ -456,7 +484,7 @@ export function shouldEmitPhoneEvent(
       if (payload.direction !== undefined && payload.direction !== direction) return false;
       const thresholds = normalized.batteryThresholds ?? [];
       if (thresholds.length === 0) return true;
-      const threshold = normalizePercent(payload.thresholdPercent);
+      const threshold = validThresholdPercent(payload.thresholdPercent);
       if (threshold === null) return false;
       return thresholds.some(
         (item) =>
@@ -503,14 +531,18 @@ export function createBatteryEdgeDebouncer(
       : null;
 
   const prime = (percent: number | null): void => {
-    initialized = true;
     lastPercent = normalize(percent);
+    if (lastPercent === null) {
+      initialized = false;
+      for (const state of states) state.latched = false;
+      return;
+    }
+    initialized = true;
     for (const state of states) {
       state.latched =
-        lastPercent !== null &&
-        (state.threshold.direction === 'below'
+        state.threshold.direction === 'below'
           ? lastPercent < state.threshold.thresholdPercent
-          : lastPercent > state.threshold.thresholdPercent);
+          : lastPercent > state.threshold.thresholdPercent;
     }
   };
 
@@ -526,13 +558,12 @@ export function createBatteryEdgeDebouncer(
     observe(percent: number): BatteryThresholdCrossing[] {
       const current = normalize(percent);
       if (current === null) return [];
-      if (!initialized) {
+      if (!initialized || lastPercent === null) {
         prime(current);
         return [];
       }
       const previous = lastPercent;
       lastPercent = current;
-      if (previous === null) return [];
       const crossings: BatteryThresholdCrossing[] = [];
       for (const state of states) {
         const { direction, thresholdPercent } = state.threshold;
@@ -546,7 +577,7 @@ export function createBatteryEdgeDebouncer(
             });
           } else if (
             state.latched &&
-            current >= thresholdPercent + BATTERY_HYSTERESIS_PERCENT
+            current >= Math.min(100, thresholdPercent + BATTERY_HYSTERESIS_PERCENT)
           ) {
             state.latched = false;
           }
@@ -560,49 +591,13 @@ export function createBatteryEdgeDebouncer(
             });
           } else if (
             state.latched &&
-            current <= thresholdPercent - BATTERY_HYSTERESIS_PERCENT
+            current <= Math.max(0, thresholdPercent - BATTERY_HYSTERESIS_PERCENT)
           ) {
             state.latched = false;
           }
         }
       }
       return crossings;
-    },
-  };
-}
-
-export interface PhoneEventDebouncer {
-  accept(event: NormalizedPhoneEvent): boolean;
-  reset(): void;
-}
-
-/** 同键事件窗口去抖：短时间重复的同类事件只放行一次。 */
-export function createPhoneEventDebouncer(
-  windowMs = 1000,
-  now: () => number = () => Date.now(),
-): PhoneEventDebouncer {
-  const lastSeen = new Map<string, number>();
-  const keyOf = (event: NormalizedPhoneEvent): string => {
-    const payload = event.payload;
-    return [
-      event.type,
-      payload.ssid ?? payload.previousSsid ?? '',
-      payload.deviceAddress ?? payload.deviceName ?? '',
-      payload.direction ?? '',
-      payload.thresholdPercent ?? '',
-    ].join('|');
-  };
-  return {
-    accept(event: NormalizedPhoneEvent): boolean {
-      const key = keyOf(event);
-      const current = now();
-      const previous = lastSeen.get(key);
-      if (previous !== undefined && current - previous < windowMs) return false;
-      lastSeen.set(key, current);
-      return true;
-    },
-    reset(): void {
-      lastSeen.clear();
     },
   };
 }
@@ -721,8 +716,6 @@ export function derivePhoneEventListenerConfig(
     ...(acc.batteryThresholds.length > 0 ? { batteryThresholds: acc.batteryThresholds } : {}),
   });
 }
-
-export const buildPhoneEventListenerConfig = derivePhoneEventListenerConfig;
 
 /**
  * 按当前任务列表同步监听：有启用手机本地事件任务才启动；否则调用 stop 反注册。

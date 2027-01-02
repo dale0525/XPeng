@@ -1,7 +1,6 @@
 package com.logiconsole.xpcarinfo.schedule
 
 import android.Manifest
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -11,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -96,15 +96,10 @@ object PhoneAutomationHandler {
         val wifiActive: Boolean get() = wifi || wifiSsids.isNotEmpty()
         val bluetoothActive: Boolean get() = bluetooth || bluetoothDevices.isNotEmpty()
         val batteryActive: Boolean get() = battery || batteryThresholds.isNotEmpty()
-        val hasAnyListener: Boolean get() = wifiActive || bluetoothActive || charging || batteryActive
 
-        fun normalized(): PhoneEventListenerConfig = PhoneEventListenerConfig(
-            wifi = wifiActive,
-            bluetooth = bluetoothActive,
-            charging = charging,
-            battery = batteryActive,
-            wifiSsids = wifiSsids.mapNotNull { sanitizeSsid(it) }.distinct(),
-            bluetoothDevices = bluetoothDevices.mapNotNull { target ->
+        fun normalized(): PhoneEventListenerConfig {
+            val cleanedSsids = wifiSsids.mapNotNull { sanitizeSsid(it) }.distinct()
+            val cleanedDevices = bluetoothDevices.mapNotNull { target ->
                 val address = normalizeAddress(target.address)
                 val name = target.name?.trim().orEmpty()
                 if (address.isEmpty() && name.isEmpty()) {
@@ -115,14 +110,23 @@ object PhoneAutomationHandler {
                         name = name.takeIf { it.isNotEmpty() },
                     )
                 }
-            }.distinct(),
-            batteryThresholds = batteryThresholds.filter {
+            }.distinct()
+            val cleanedThresholds = batteryThresholds.filter {
                 (it.direction == "below" || it.direction == "above") &&
                     it.thresholdPercent.isFinite() &&
                     it.thresholdPercent >= 0.0 &&
                     it.thresholdPercent <= 100.0
-            }.distinct(),
-        )
+            }.distinct()
+            return PhoneEventListenerConfig(
+                wifi = wifi || cleanedSsids.isNotEmpty(),
+                bluetooth = bluetooth || cleanedDevices.isNotEmpty(),
+                charging = charging,
+                battery = battery || cleanedThresholds.isNotEmpty(),
+                wifiSsids = cleanedSsids,
+                bluetoothDevices = cleanedDevices,
+                batteryThresholds = cleanedThresholds,
+            )
+        }
     }
 
     data class WifiSnapshot(
@@ -167,19 +171,6 @@ object PhoneAutomationHandler {
         if (granted) PermissionStatus(true, STATUS_GRANTED)
         else PermissionStatus(false, STATUS_UNAVAILABLE_NO_PERMISSION)
 
-    fun permissionStatus(
-        permission: String?,
-        fineLocationGranted: Boolean,
-        locationEnabled: Boolean,
-        bluetoothConnectGranted: Boolean,
-        notificationsGranted: Boolean,
-    ): PermissionStatus = when (permission?.trim()) {
-        "location" -> locationPermissionStatus(fineLocationGranted, locationEnabled)
-        "bluetooth" -> bluetoothPermissionStatus(bluetoothConnectGranted)
-        "notifications" -> notificationsPermissionStatus(notificationsGranted)
-        else -> PermissionStatus(false, STATUS_UNSUPPORTED)
-    }
-
     fun sanitizeSsid(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
@@ -221,6 +212,14 @@ object PhoneAutomationHandler {
                 transport = transport,
                 status = STATUS_UNAVAILABLE_NO_PERMISSION,
                 degraded = true,
+            )
+        }
+        if (transport != "wifi") {
+            return WifiSnapshot(
+                ssid = null,
+                transport = transport,
+                status = STATUS_GRANTED,
+                degraded = false,
             )
         }
         val ssid = sanitizeSsid(rawSsid)
@@ -359,42 +358,77 @@ object PhoneAutomationHandler {
 
     /** 电量阈值边沿去抖：首次读数只建基线；滞回区间防止阈值附近抖动重复连发。 */
     class BatteryEdgeTracker(thresholds: List<BatteryThreshold>) {
+        private data class Key(
+            val direction: String,
+            val thresholdPercent: Double,
+        )
+
         private data class State(
             val threshold: BatteryThreshold,
             var latched: Boolean = false,
         )
 
-        private val states = thresholds.map { State(it) }
+        private val states = LinkedHashMap<Key, State>()
         private var initialized = false
         private var lastPercent: Double? = null
 
-        fun prime(percent: Double?) {
-            initialized = true
-            val normalized = normalizePercent(percent)
-            lastPercent = normalized
-            for (state in states) {
-                state.latched = when (state.threshold.direction) {
-                    "below" -> normalized != null && normalized < state.threshold.thresholdPercent
-                    "above" -> normalized != null && normalized > state.threshold.thresholdPercent
-                    else -> false
+        init {
+            for (threshold in thresholds) {
+                states[Key(threshold.direction, threshold.thresholdPercent)] = State(threshold)
+            }
+        }
+
+        /** 热更新阈值：保留未变更阈值的既有 State（含滞回锁存状态）。 */
+        fun updateThresholds(thresholds: List<BatteryThreshold>) {
+            val next = LinkedHashMap<Key, State>()
+            for (threshold in thresholds) {
+                val key = Key(threshold.direction, threshold.thresholdPercent)
+                val existing = states[key]
+                if (existing != null) {
+                    next[key] = existing
+                } else {
+                    next[key] = State(
+                        threshold = threshold,
+                        latched = if (initialized) initialLatched(threshold, lastPercent) else false,
+                    )
                 }
+            }
+            states.clear()
+            states.putAll(next)
+        }
+
+        fun prime(percent: Double?) {
+            val normalized = normalizePercent(percent)
+            if (normalized == null) {
+                initialized = false
+                lastPercent = null
+                for (state in states.values) state.latched = false
+                return
+            }
+            initialized = true
+            lastPercent = normalized
+            for (state in states.values) {
+                state.latched = initialLatched(state.threshold, normalized)
             }
         }
 
         fun observe(percent: Double): List<BatteryThresholdCrossing> {
             val current = normalizePercent(percent) ?: return emptyList()
-            if (!initialized) {
+            if (!initialized || lastPercent == null) {
                 prime(current)
                 return emptyList()
             }
-            val previous = lastPercent
+            val previous = lastPercent ?: return emptyList()
             lastPercent = current
-            if (previous == null) return emptyList()
             val crossings = ArrayList<BatteryThresholdCrossing>()
-            for (state in states) {
+            for (state in states.values) {
                 val threshold = state.threshold
                 when (threshold.direction) {
                     "below" -> {
+                        val resetAt = minOf(
+                            100.0,
+                            threshold.thresholdPercent + BATTERY_HYSTERESIS_PERCENT,
+                        )
                         if (!state.latched &&
                             previous >= threshold.thresholdPercent &&
                             current < threshold.thresholdPercent
@@ -407,13 +441,15 @@ object PhoneAutomationHandler {
                                     batteryPercent = current,
                                 ),
                             )
-                        } else if (state.latched &&
-                            current >= threshold.thresholdPercent + BATTERY_HYSTERESIS_PERCENT
-                        ) {
+                        } else if (state.latched && current >= resetAt) {
                             state.latched = false
                         }
                     }
                     "above" -> {
+                        val resetAt = maxOf(
+                            0.0,
+                            threshold.thresholdPercent - BATTERY_HYSTERESIS_PERCENT,
+                        )
                         if (!state.latched &&
                             previous <= threshold.thresholdPercent &&
                             current > threshold.thresholdPercent
@@ -426,9 +462,7 @@ object PhoneAutomationHandler {
                                     batteryPercent = current,
                                 ),
                             )
-                        } else if (state.latched &&
-                            current <= threshold.thresholdPercent - BATTERY_HYSTERESIS_PERCENT
-                        ) {
+                        } else if (state.latched && current <= resetAt) {
                             state.latched = false
                         }
                     }
@@ -436,6 +470,14 @@ object PhoneAutomationHandler {
             }
             return crossings
         }
+
+        private fun initialLatched(threshold: BatteryThreshold, percent: Double?): Boolean =
+            when {
+                percent == null -> false
+                threshold.direction == "below" -> percent < threshold.thresholdPercent
+                threshold.direction == "above" -> percent > threshold.thresholdPercent
+                else -> false
+            }
 
         private fun normalizePercent(percent: Double?): Double? =
             percent?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
@@ -488,6 +530,7 @@ object PhoneAutomationHandler {
         private val emit: (String, Map<String, Any?>) -> Unit,
         private val now: () -> Long = { System.currentTimeMillis() },
     ) {
+        private val stateLock = Any()
         private var config = PhoneEventListenerConfig()
         private var wifiStarted = false
         private var bluetoothStarted = false
@@ -500,17 +543,19 @@ object PhoneAutomationHandler {
         private var lastBatteryPercent: Double? = null
 
         val hasActiveListeners: Boolean
-            get() = wifiStarted || bluetoothStarted || batteryStarted
+            get() = synchronized(stateLock) {
+                wifiStarted || bluetoothStarted || batteryStarted
+            }
 
-        fun reconcile(input: PhoneEventListenerConfig) {
+        fun reconcile(input: PhoneEventListenerConfig) = synchronized(stateLock) {
             val normalized = input.normalized()
             val previousConfig = config
             config = normalized
 
             if (normalized.wifiActive) {
-                if (!wifiStarted) startWifi()
+                if (!wifiStarted) startWifiLocked()
             } else {
-                stopWifi()
+                stopWifiLocked()
             }
 
             if (normalized.bluetoothActive) {
@@ -518,32 +563,34 @@ object PhoneAutomationHandler {
                     bluetoothStarted = host.startBluetooth { event -> handleBluetoothEvent(event) }
                 }
             } else {
-                stopBluetooth()
+                stopBluetoothLocked()
             }
 
             val needBattery = normalized.charging || normalized.batteryActive
             if (needBattery) {
                 if (!batteryStarted) {
-                    startBattery()
-                } else if (previousConfig.batteryThresholds != normalized.batteryThresholds) {
-                    batteryTracker = BatteryEdgeTracker(
+                    startBatteryLocked()
+                } else if (
+                    previousConfig.batteryThresholds != normalized.batteryThresholds ||
+                    previousConfig.batteryActive != normalized.batteryActive
+                ) {
+                    batteryTracker.updateThresholds(
                         if (normalized.batteryActive) normalized.batteryThresholds else emptyList(),
                     )
-                    batteryTracker.prime(lastBatteryPercent)
                 }
             } else {
-                stopBattery()
+                stopBatteryLocked()
             }
         }
 
-        fun stop() {
+        fun stop() = synchronized(stateLock) {
             config = PhoneEventListenerConfig()
-            stopWifi()
-            stopBluetooth()
-            stopBattery()
+            stopWifiLocked()
+            stopBluetoothLocked()
+            stopBatteryLocked()
         }
 
-        private fun startWifi() {
+        private fun startWifiLocked() {
             val snapshot = host.readWifiSnapshot()
             lastWifiSsid = snapshot.ssid
             lastWifiTransport = snapshot.transport
@@ -557,22 +604,22 @@ object PhoneAutomationHandler {
             }
         }
 
-        private fun stopWifi() {
+        private fun stopWifiLocked() {
             if (!wifiStarted) return
-            host.stopWifi()
             wifiStarted = false
             wifiBaselineReady = false
             lastWifiSsid = null
             lastWifiTransport = null
+            host.stopWifi()
         }
 
-        private fun stopBluetooth() {
+        private fun stopBluetoothLocked() {
             if (!bluetoothStarted) return
-            host.stopBluetooth()
             bluetoothStarted = false
+            host.stopBluetooth()
         }
 
-        private fun startBattery() {
+        private fun startBatteryLocked() {
             batteryTracker = BatteryEdgeTracker(
                 if (config.batteryActive) config.batteryThresholds else emptyList(),
             )
@@ -589,191 +636,254 @@ object PhoneAutomationHandler {
             )
         }
 
-        private fun stopBattery() {
+        private fun stopBatteryLocked() {
             if (!batteryStarted) return
-            host.stopBattery()
             batteryStarted = false
+            host.stopBattery()
             batteryTracker = BatteryEdgeTracker(emptyList())
             chargingTracker = ChargingEdgeTracker()
             lastBatteryPercent = null
         }
 
         private fun handleWifiChanged() {
-            val snapshot = host.readWifiSnapshot()
-            if (!wifiBaselineReady) {
+            val pending = synchronized(stateLock) {
+                if (!wifiStarted) return@synchronized emptyList()
+                val snapshot = host.readWifiSnapshot()
+                if (!wifiBaselineReady) {
+                    lastWifiSsid = snapshot.ssid
+                    lastWifiTransport = snapshot.transport
+                    wifiBaselineReady = true
+                    return@synchronized emptyList()
+                }
+                val previousSsid = lastWifiSsid
+                val previousTransport = lastWifiTransport
                 lastWifiSsid = snapshot.ssid
                 lastWifiTransport = snapshot.transport
-                wifiBaselineReady = true
-                return
-            }
-            val previousSsid = lastWifiSsid
-            val previousTransport = lastWifiTransport
-            lastWifiSsid = snapshot.ssid
-            lastWifiTransport = snapshot.transport
-            val targets = config.wifiSsids
+                val targets = config.wifiSsids
+                val out = ArrayList<Pair<String, Map<String, Any?>>>()
 
-            if (snapshot.ssid != null) {
-                val changed = snapshot.ssid != previousSsid
-                val becameVisibleOnSameWifi = previousSsid == null &&
-                    previousTransport == "wifi" &&
-                    snapshot.transport == "wifi"
-                if (changed && !becameVisibleOnSameWifi && matchesWifiSsid(targets, snapshot.ssid)) {
-                    emitEvent(
-                        EVENT_WIFI_CONNECTED,
-                        linkedMapOf(
-                            "ssid" to snapshot.ssid,
-                            "networkTransport" to snapshot.transport,
-                            "status" to snapshot.status,
-                            "degraded" to snapshot.degraded,
-                        ),
-                    )
-                }
-            }
-
-            if (previousSsid != null && previousSsid != snapshot.ssid) {
-                val stillUnknownOnWifi = snapshot.ssid == null && snapshot.transport == "wifi"
-                val leftPreviousNetwork = snapshot.ssid != null || snapshot.transport != "wifi"
-                if (!stillUnknownOnWifi && leftPreviousNetwork && matchesWifiSsid(targets, previousSsid)) {
-                    emitEvent(
-                        EVENT_WIFI_DISCONNECTED,
-                        linkedMapOf(
-                            "ssid" to previousSsid,
-                            "previousSsid" to previousSsid,
-                            "networkTransport" to snapshot.transport,
-                            "status" to snapshot.status,
-                            "degraded" to snapshot.degraded,
-                        ),
-                    )
-                }
-            } else if (
-                previousSsid == null &&
-                snapshot.ssid == null &&
-                previousTransport == "wifi" &&
-                snapshot.transport != "wifi"
-            ) {
-                // 无精确定位权限/未知 SSID 时仅按 networkTransport 降级；仅任意 Wi-Fi 任务可触发，
-                // 指定 SSID 任务绝不因未知 SSID 误判为离开指定网络。
-                if (targets.isEmpty()) {
-                    emitEvent(
-                        EVENT_WIFI_DISCONNECTED,
-                        linkedMapOf(
-                            "ssid" to null,
-                            "networkTransport" to snapshot.transport,
-                            "status" to snapshot.status,
-                            "degraded" to true,
-                        ),
-                    )
-                }
-            }
-        }
-
-        private fun handleBluetoothEvent(event: BluetoothDeviceEvent) {
-            val address = normalizeAddress(event.address)
-            val name = event.name.trim()
-            if (address.isEmpty() && name.isEmpty()) return
-            if (!matchesBluetoothTargets(config.bluetoothDevices, address, name)) return
-            val eventType = if (event.connected) {
-                EVENT_BLUETOOTH_CONNECTED
-            } else {
-                EVENT_BLUETOOTH_DISCONNECTED
-            }
-            emitEvent(
-                eventType,
-                linkedMapOf(
-                    "deviceAddress" to address,
-                    "deviceName" to name,
-                ),
-            )
-        }
-
-        private fun handleBatteryReading(reading: BatteryReading) {
-            val percent = reading.percent
-            if (percent != null && percent.isFinite()) {
-                lastBatteryPercent = percent.coerceIn(0.0, 100.0)
-                if (config.batteryActive) {
-                    for (crossing in batteryTracker.observe(percent)) {
-                        val eventType = if (crossing.direction == "below") {
-                            EVENT_BATTERY_BELOW
-                        } else {
-                            EVENT_BATTERY_ABOVE
-                        }
-                        emitEvent(
-                            eventType,
+                // 先离旧 SSID 再连新 SSID，保证 A → B 直切顺序稳定。
+                if (previousSsid != null && previousSsid != snapshot.ssid) {
+                    val leftPreviousNetwork = snapshot.ssid != null || snapshot.transport != "wifi"
+                    if (leftPreviousNetwork && matchesWifiSsid(targets, previousSsid)) {
+                        collectEventLocked(
+                            out,
+                            EVENT_WIFI_DISCONNECTED,
                             linkedMapOf(
-                                "direction" to crossing.direction,
-                                "thresholdPercent" to crossing.thresholdPercent,
-                                "batteryPercent" to crossing.batteryPercent,
+                                "ssid" to previousSsid,
+                                "previousSsid" to previousSsid,
+                                "networkTransport" to snapshot.transport,
+                                "status" to snapshot.status,
+                                "degraded" to snapshot.degraded,
                             ),
                         )
                     }
                 }
+
+                if (snapshot.ssid != null) {
+                    val changed = snapshot.ssid != previousSsid
+                    val becameVisibleOnSameWifi = previousSsid == null &&
+                        previousTransport == "wifi" &&
+                        snapshot.transport == "wifi"
+                    if (changed && !becameVisibleOnSameWifi && matchesWifiSsid(targets, snapshot.ssid)) {
+                        collectEventLocked(
+                            out,
+                            EVENT_WIFI_CONNECTED,
+                            linkedMapOf(
+                                "ssid" to snapshot.ssid,
+                                "networkTransport" to snapshot.transport,
+                                "status" to snapshot.status,
+                                "degraded" to snapshot.degraded,
+                            ),
+                        )
+                    }
+                } else if (previousSsid == null) {
+                    when {
+                        previousTransport != "wifi" &&
+                            snapshot.transport == "wifi" &&
+                            targets.isEmpty() -> {
+                            // 降级态（无精确定位/定位关闭）：none/cellular → wifi 触发任意 Wi-Fi 连接。
+                            collectEventLocked(
+                                out,
+                                EVENT_WIFI_CONNECTED,
+                                linkedMapOf(
+                                    "ssid" to null,
+                                    "networkTransport" to "wifi",
+                                    "status" to snapshot.status,
+                                    "degraded" to true,
+                                ),
+                            )
+                        }
+                        previousTransport == "wifi" &&
+                            snapshot.transport != "wifi" &&
+                            targets.isEmpty() -> {
+                            // 指定 SSID 任务绝不因未知 SSID 误判离开；仅任意 Wi-Fi 任务按 transport 降级。
+                            collectEventLocked(
+                                out,
+                                EVENT_WIFI_DISCONNECTED,
+                                linkedMapOf(
+                                    "ssid" to null,
+                                    "networkTransport" to snapshot.transport,
+                                    "status" to snapshot.status,
+                                    "degraded" to true,
+                                ),
+                            )
+                        }
+                    }
+                }
+                out
             }
-            val charging = reading.charging
-            if (charging != null) {
-                val eventType = chargingTracker.observe(charging)
+            emitAll(pending)
+        }
+
+        private fun handleBluetoothEvent(event: BluetoothDeviceEvent) {
+            val pending = synchronized(stateLock) {
+                if (!bluetoothStarted) return@synchronized emptyList()
+                val address = normalizeAddress(event.address)
+                val name = event.name.trim()
+                if (address.isEmpty() && name.isEmpty()) {
+                    return@synchronized emptyList()
+                }
+                if (!matchesBluetoothTargets(config.bluetoothDevices, address, name)) {
+                    return@synchronized emptyList()
+                }
+                val eventType = if (event.connected) {
+                    EVENT_BLUETOOTH_CONNECTED
+                } else {
+                    EVENT_BLUETOOTH_DISCONNECTED
+                }
+                val out = ArrayList<Pair<String, Map<String, Any?>>>()
+                collectEventLocked(
+                    out,
+                    eventType,
+                    linkedMapOf(
+                        "deviceAddress" to address,
+                        "deviceName" to name,
+                    ),
+                )
+                out
+            }
+            emitAll(pending)
+        }
+
+        private fun handleBatteryReading(reading: BatteryReading) {
+            val pending = synchronized(stateLock) {
+                if (!batteryStarted) return@synchronized emptyList()
+                val out = ArrayList<Pair<String, Map<String, Any?>>>()
+                val percent = reading.percent
+                if (percent != null && percent.isFinite()) {
+                    lastBatteryPercent = percent.coerceIn(0.0, 100.0)
+                    if (config.batteryActive) {
+                        for (crossing in batteryTracker.observe(percent)) {
+                            val eventType = if (crossing.direction == "below") {
+                                EVENT_BATTERY_BELOW
+                            } else {
+                                EVENT_BATTERY_ABOVE
+                            }
+                            collectEventLocked(
+                                out,
+                                eventType,
+                                linkedMapOf(
+                                    "direction" to crossing.direction,
+                                    "thresholdPercent" to crossing.thresholdPercent,
+                                    "batteryPercent" to crossing.batteryPercent,
+                                ),
+                            )
+                        }
+                    }
+                }
+                val charging = reading.charging
+                if (charging != null) {
+                    val eventType = chargingTracker.observe(charging)
+                    if (eventType != null && config.charging) {
+                        collectEventLocked(
+                            out,
+                            eventType,
+                            linkedMapOf(
+                                "charging" to charging,
+                                "batteryPercent" to lastBatteryPercent,
+                            ),
+                        )
+                    }
+                }
+                out
+            }
+            emitAll(pending)
+        }
+
+        private fun handlePowerChanged(plugged: Boolean) {
+            val pending = synchronized(stateLock) {
+                if (!batteryStarted) return@synchronized emptyList()
+                val out = ArrayList<Pair<String, Map<String, Any?>>>()
+                val eventType = chargingTracker.observe(plugged)
                 if (eventType != null && config.charging) {
-                    emitEvent(
+                    collectEventLocked(
+                        out,
                         eventType,
                         linkedMapOf(
-                            "charging" to charging,
+                            "charging" to plugged,
                             "batteryPercent" to lastBatteryPercent,
                         ),
                     )
                 }
+                out
             }
+            emitAll(pending)
         }
 
-        private fun handlePowerChanged(plugged: Boolean) {
-            val eventType = chargingTracker.observe(plugged)
-            if (eventType != null && config.charging) {
-                emitEvent(
-                    eventType,
-                    linkedMapOf(
-                        "charging" to plugged,
-                        "batteryPercent" to lastBatteryPercent,
-                    ),
-                )
-            }
-        }
-
-        private fun emitEvent(eventType: String, payload: Map<String, Any?>) {
+        private fun collectEventLocked(
+            out: MutableList<Pair<String, Map<String, Any?>>>,
+            eventType: String,
+            payload: Map<String, Any?>,
+        ) {
             if (!shouldEmitPhoneEvent(eventType, payload, config)) return
             val enriched = LinkedHashMap<String, Any?>()
             enriched.putAll(payload)
             enriched["occurredAt"] = now()
-            emit(eventType, enriched)
+            out.add(eventType to enriched)
+        }
+
+        private fun emitAll(events: List<Pair<String, Map<String, Any?>>>) {
+            // 锁外分发：避免持 stateLock 做 SharedPreferences.commit() 同步磁盘写。
+            for ((eventType, payload) in events) emit(eventType, payload)
         }
     }
 
     /** Android 侧动态广播实现：所有 receiver 均为运行时注册，零静态 receiver。 */
     internal class AndroidPhoneListenerHost(private val context: Context) : PhoneListenerHost {
         private val appCtx: Context = context.applicationContext ?: context
-        private var wifiReceiver: BroadcastReceiver? = null
+        private var connectivityManager: ConnectivityManager? = null
+        private var networkCallback: ConnectivityManager.NetworkCallback? = null
         private var bluetoothReceiver: BroadcastReceiver? = null
         private var batteryReceiver: BroadcastReceiver? = null
 
-        @Suppress("DEPRECATION")
         override fun startWifi(onChanged: () -> Unit): Boolean {
-            if (wifiReceiver != null) return true
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    val action = intent?.action ?: return
-                    if (action == ConnectivityManager.CONNECTIVITY_ACTION ||
-                        action == WifiManager.NETWORK_STATE_CHANGED_ACTION ||
-                        action == WifiManager.WIFI_STATE_CHANGED_ACTION
-                    ) {
-                        onChanged()
-                    }
+            if (networkCallback != null) return true
+            val cm = try {
+                appCtx.getSystemService(ConnectivityManager::class.java)
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    onChanged()
+                }
+
+                override fun onLost(network: Network) {
+                    onChanged()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    onChanged()
                 }
             }
-            val filter = IntentFilter().apply {
-                addAction(ConnectivityManager.CONNECTIVITY_ACTION)
-                addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
-                addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
-            }
             return try {
-                registerReceiver(receiver, filter)
-                wifiReceiver = receiver
+                cm.registerDefaultNetworkCallback(callback)
+                connectivityManager = cm
+                networkCallback = callback
                 true
             } catch (_: Exception) {
                 false
@@ -781,8 +891,17 @@ object PhoneAutomationHandler {
         }
 
         override fun stopWifi() {
-            unregisterReceiver(wifiReceiver)
-            wifiReceiver = null
+            val cm = connectivityManager
+            val callback = networkCallback
+            connectivityManager = null
+            networkCallback = null
+            if (cm != null && callback != null) {
+                try {
+                    cm.unregisterNetworkCallback(callback)
+                } catch (_: Exception) {
+                    // 已反注册静默忽略
+                }
+            }
         }
 
         override fun startBluetooth(onEvent: (BluetoothDeviceEvent) -> Unit): Boolean {
@@ -807,7 +926,9 @@ object PhoneAutomationHandler {
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             }
             return try {
-                registerReceiver(receiver, filter)
+                // ACL 来自 com.android.bluetooth（UID 1002）且为系统 protected-broadcast；
+                // Android 13+ 用 RECEIVER_EXPORTED 避免 NOT_EXPORTED 过滤系统特权进程广播。
+                registerReceiver(receiver, filter, exported = true)
                 bluetoothReceiver = receiver
                 true
             } catch (_: SecurityException) {
@@ -859,7 +980,7 @@ object PhoneAutomationHandler {
             val fine = hasPreciseLocation(appCtx)
             val locationEnabled = isLocationEnabled(appCtx)
             val transport = readNetworkTransport(appCtx)
-            if (!fine || !locationEnabled) {
+            if (!fine || !locationEnabled || transport != "wifi") {
                 return resolveWifiSnapshot(fine, locationEnabled, null, transport)
             }
             val rawSsid = try {
@@ -874,11 +995,8 @@ object PhoneAutomationHandler {
         override fun readBattery(): BatteryReading? {
             val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
             val intent = try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appCtx.registerReceiver(null, filter, Context.RECEIVER_NOT_EXPORTED)
-                } else {
-                    appCtx.registerReceiver(null, filter)
-                }
+                // receiver == null 仅为读取粘性广播，不注册接收器，无需 flags。
+                appCtx.registerReceiver(null, filter)
             } catch (_: Exception) {
                 null
             }
@@ -887,9 +1005,14 @@ object PhoneAutomationHandler {
 
         override fun hasBluetoothPermission(): Boolean = hasBluetoothConnectPermission(appCtx)
 
-        private fun registerReceiver(receiver: BroadcastReceiver, filter: IntentFilter) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        private fun registerReceiver(
+            receiver: BroadcastReceiver,
+            filter: IntentFilter,
+            exported: Boolean = false,
+        ) {
+            val flags = dynamicReceiverFlagsFor(Build.VERSION.SDK_INT, exported)
+            if (flags != null) {
+                appCtx.registerReceiver(receiver, filter, flags)
             } else {
                 appCtx.registerReceiver(receiver, filter)
             }
@@ -975,7 +1098,8 @@ object PhoneAutomationHandler {
         return onPhoneEvent(ctx, eventType, payload)
     }
 
-    /** 记录并分发单条手机本地事件；事件历史走 T1 唯一同步写者单例。 */
+    /** 记录并分发单条手机本地事件；相同 eventId 已落盘时跳过重复分发。 */
+    @Synchronized
     fun onPhoneEvent(
         context: Context,
         eventType: String,
@@ -993,10 +1117,22 @@ object PhoneAutomationHandler {
             ?: ("evt_" + ScheduleCrypto.generateToken())
         val cleanPayload = LinkedHashMap<String, Any?>()
         for ((key, value) in payload) {
-            if (key == "eventId") continue
+            if (key == "eventId" || key == "occurredAt") continue
             cleanPayload[key] = value
         }
         val appCtx = context.applicationContext ?: context
+        val store = try {
+            AutomationEventHistoryStore.get(appCtx)
+        } catch (_: Exception) {
+            return false
+        }
+        val alreadyRecorded = try {
+            store.read(eventId) != null
+        } catch (_: Exception) {
+            false
+        }
+        if (alreadyRecorded) return true
+
         val entry = AutomationEventHistoryStore.Entry(
             eventId = eventId,
             source = SOURCE_PHONE,
@@ -1005,7 +1141,7 @@ object PhoneAutomationHandler {
             payload = cleanPayload,
         )
         val committed = try {
-            AutomationEventHistoryStore.get(appCtx).commit(entry)
+            store.commit(entry)
         } catch (_: Exception) {
             false
         }
@@ -1120,6 +1256,7 @@ object PhoneAutomationHandler {
         ).also { coordinator = it }
     }
 
+    @Synchronized
     internal fun resetForTest() {
         stop()
         coordinator = null
@@ -1163,4 +1300,9 @@ object PhoneAutomationHandler {
             false
         }
     }
+}
+
+internal fun dynamicReceiverFlagsFor(sdkInt: Int, exported: Boolean): Int? {
+    if (sdkInt < Build.VERSION_CODES.TIRAMISU) return null
+    return if (exported) Context.RECEIVER_EXPORTED else Context.RECEIVER_NOT_EXPORTED
 }

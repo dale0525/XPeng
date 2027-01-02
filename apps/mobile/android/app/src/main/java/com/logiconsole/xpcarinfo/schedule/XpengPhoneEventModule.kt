@@ -7,7 +7,6 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableArray
-import com.facebook.react.bridge.WritableMap
 
 /**
  * 手机本地事件原生模块 `XpengPhoneEvent`（Issue #78 / T3b）。
@@ -89,12 +88,16 @@ class XpengPhoneEventModule(private val ctx: ReactApplicationContext) :
         try {
             val appCtx = ctx.applicationContext ?: ctx
             if (config == null) {
-                PhoneAutomationHandler.stop()
                 promise.resolve(false)
                 return
             }
-            val raw = runCatching { config.toHashMap() }.getOrNull() ?: emptyMap()
-            val parsed = parseConfig(raw)
+            val raw = runCatching { config.toHashMap() }.getOrNull()
+            val parsed = if (raw != null) parseConfig(raw) else null
+            if (parsed == null) {
+                // 非法配置 fail-closed：绝不调用 stop() 误停现有正常监听。
+                promise.resolve(false)
+                return
+            }
             promise.resolve(PhoneAutomationHandler.start(appCtx, parsed))
         } catch (_: Exception) {
             promise.resolve(false)
@@ -133,55 +136,85 @@ class XpengPhoneEventModule(private val ctx: ReactApplicationContext) :
         return array
     }
 
-    private fun parseConfig(raw: Map<*, *>): PhoneAutomationHandler.PhoneEventListenerConfig {
-        val wifi = raw["wifi"] == true
-        val bluetooth = raw["bluetooth"] == true
-        val charging = raw["charging"] == true
-        val battery = raw["battery"] == true
-
-        val wifiSsids = (raw["wifiSsids"] as? List<*>)?.mapNotNull { item ->
-            (item as? String)?.trim()?.takeIf { it.isNotEmpty() }
-        } ?: emptyList()
-
-        val bluetoothDevices = (raw["bluetoothDevices"] as? List<*>)?.mapNotNull { item ->
-            val map = item as? Map<*, *> ?: return@mapNotNull null
-            val address = (map["address"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
-            val name = (map["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
-            if (address == null && name == null) {
-                null
-            } else {
-                PhoneAutomationHandler.BluetoothDeviceTarget(address = address, name = name)
+    companion object {
+        /** 严格解析 JS 监听配置：任一非法项即返回 null（fail-closed），不丢弃后放宽。 */
+        internal fun parseConfig(
+            raw: Map<*, *>?,
+        ): PhoneAutomationHandler.PhoneEventListenerConfig? {
+            if (raw == null) return null
+            for (key in listOf("wifi", "bluetooth", "charging", "battery")) {
+                if (raw.containsKey(key) && raw[key] !is Boolean) return null
             }
-        } ?: emptyList()
+            val wifi = raw["wifi"] == true
+            val bluetooth = raw["bluetooth"] == true
+            val charging = raw["charging"] == true
+            val battery = raw["battery"] == true
 
-        val batteryThresholds = (raw["batteryThresholds"] as? List<*>)?.mapNotNull { item ->
-            val map = item as? Map<*, *> ?: return@mapNotNull null
-            val direction = map["direction"] as? String
-            val threshold = (map["thresholdPercent"] as? Number)?.toDouble()
-            if (
-                (direction != "below" && direction != "above") ||
-                threshold == null ||
-                !threshold.isFinite() ||
-                threshold < 0.0 ||
-                threshold > 100.0
-            ) {
-                null
-            } else {
-                PhoneAutomationHandler.BatteryThreshold(
-                    direction = direction,
-                    thresholdPercent = threshold,
-                )
+            val wifiSsids = ArrayList<String>()
+            if (raw.containsKey("wifiSsids")) {
+                val list = raw["wifiSsids"] as? List<*> ?: return null
+                for (item in list) {
+                    val text = (item as? String)?.trim().orEmpty()
+                    if (text.isEmpty() || PhoneAutomationHandler.sanitizeSsid(text) == null) {
+                        return null
+                    }
+                    wifiSsids.add(text)
+                }
             }
-        } ?: emptyList()
 
-        return PhoneAutomationHandler.PhoneEventListenerConfig(
-            wifi = wifi || wifiSsids.isNotEmpty(),
-            bluetooth = bluetooth || bluetoothDevices.isNotEmpty(),
-            charging = charging,
-            battery = battery || batteryThresholds.isNotEmpty(),
-            wifiSsids = wifiSsids,
-            bluetoothDevices = bluetoothDevices,
-            batteryThresholds = batteryThresholds,
-        )
+            val bluetoothDevices = ArrayList<PhoneAutomationHandler.BluetoothDeviceTarget>()
+            if (raw.containsKey("bluetoothDevices")) {
+                val list = raw["bluetoothDevices"] as? List<*> ?: return null
+                for (item in list) {
+                    val map = item as? Map<*, *> ?: return null
+                    if (map.containsKey("address") && map["address"] !is String) return null
+                    if (map.containsKey("name") && map["name"] !is String) return null
+                    val address = (map["address"] as? String)?.trim().orEmpty()
+                    val name = (map["name"] as? String)?.trim().orEmpty()
+                    if (address.isEmpty() && name.isEmpty()) return null
+                    bluetoothDevices.add(
+                        PhoneAutomationHandler.BluetoothDeviceTarget(
+                            address = address.takeIf { it.isNotEmpty() },
+                            name = name.takeIf { it.isNotEmpty() },
+                        ),
+                    )
+                }
+            }
+
+            val batteryThresholds = ArrayList<PhoneAutomationHandler.BatteryThreshold>()
+            if (raw.containsKey("batteryThresholds")) {
+                val list = raw["batteryThresholds"] as? List<*> ?: return null
+                for (item in list) {
+                    val map = item as? Map<*, *> ?: return null
+                    val direction = map["direction"] as? String
+                    val threshold = (map["thresholdPercent"] as? Number)?.toDouble()
+                    if (
+                        (direction != "below" && direction != "above") ||
+                        threshold == null ||
+                        !threshold.isFinite() ||
+                        threshold < 0.0 ||
+                        threshold > 100.0
+                    ) {
+                        return null
+                    }
+                    batteryThresholds.add(
+                        PhoneAutomationHandler.BatteryThreshold(
+                            direction = direction,
+                            thresholdPercent = threshold,
+                        ),
+                    )
+                }
+            }
+
+            return PhoneAutomationHandler.PhoneEventListenerConfig(
+                wifi = wifi || wifiSsids.isNotEmpty(),
+                bluetooth = bluetooth || bluetoothDevices.isNotEmpty(),
+                charging = charging,
+                battery = battery || batteryThresholds.isNotEmpty(),
+                wifiSsids = wifiSsids,
+                bluetoothDevices = bluetoothDevices,
+                batteryThresholds = batteryThresholds,
+            )
+        }
     }
 }
