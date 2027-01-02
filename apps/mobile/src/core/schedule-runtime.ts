@@ -14,6 +14,7 @@ import type { SchedulePileRunner } from './ai/vehicle-tools.ts';
 import type { ScheduleGuardDeps } from './schedule-guards.ts';
 import {
   createScheduleRuleEngine,
+  executeConfirmedPendingAction,
   resolveScheduleEngineStore,
   type ScheduleCommandSender,
   type ScheduleEngineStore,
@@ -33,11 +34,15 @@ import {
   registerScheduleTaskRunner,
   unregisterScheduleTaskRunner,
 } from './schedule-task-registry.ts';
-import type {
-  ScheduleHeadlessPayload,
-  ScheduleTask,
-  ScheduleTaskRunResult,
-  ScheduleTriggerSource,
+import {
+  SCHEDULE_PENDING_CONFIRM_TTL_MS,
+  type ScheduleHeadlessPayload,
+  type SchedulePendingOutcome,
+  type ScheduleRunStatus,
+  type ScheduleRunStep,
+  type ScheduleTask,
+  type ScheduleTaskRunResult,
+  type ScheduleTriggerSource,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
 
 export interface ScheduleRuntimeDeps {
@@ -79,8 +84,8 @@ export interface ScheduleRuntimeDeps {
   getConfig?: () => Promise<AiRuntimeConfigInput | null>;
   getPrivacySettings?: ToolEngineDeps['getPrivacySettings'];
   contextTools?: ToolEngineDeps['contextTools'];
-  vehicleContext?: () => unknown | Promise<unknown>;
-  getVehicleContext?: () => unknown | Promise<unknown>;
+  vehicleContext?: (preferred?: { vin?: string; uid?: string }) => unknown | Promise<unknown>;
+  getVehicleContext?: (preferred?: { vin?: string; uid?: string }) => unknown | Promise<unknown>;
   getVehicleStatus?: () => VehicleStatus | null;
   getLastStatusAt?: () => number | null;
   getRemoteStartRemainingSec?: () => number | null;
@@ -112,10 +117,28 @@ export interface ScheduleRunNowInput {
   now?: number;
 }
 
+export interface ScheduleConfirmPendingInput {
+  taskId: string;
+  logId: string;
+  approve: boolean;
+  now?: number;
+}
+
+export interface ScheduleConfirmPendingResult {
+  ok: boolean;
+  status: ScheduleRunStatus;
+  errorCode?: string;
+  message: string;
+  logId?: string;
+  originalLogId?: string;
+  pendingOutcome?: SchedulePendingOutcome;
+}
+
 export interface ScheduleRuntime {
   runTask(payload: ScheduleHeadlessPayload): Promise<ScheduleTaskRunResult>;
   runNow(input: ScheduleRunNowInput): Promise<ScheduleTaskRunResult>;
   triggerExternal(input: ScheduleExternalTriggerInput): Promise<ScheduleTaskRunResult>;
+  confirmPendingAction(input: ScheduleConfirmPendingInput): Promise<ScheduleConfirmPendingResult>;
   verifyExternalTriggerToken(token: string | null | undefined): Promise<boolean>;
   dispatchNotification(payload: ScheduleNotificationPayload): Promise<void>;
   notify(payload: ScheduleNotificationPayload): Promise<void>;
@@ -269,6 +292,365 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
       return await store.getTask(taskId);
     } catch {
       return null;
+    }
+  };
+
+  const rawStore = deps.store ?? deps.ruleDeps?.store ?? deps.agentDeps?.store;
+  const updateStoredLog = async (
+    id: string,
+    patch: {
+      status?: ScheduleRunStatus;
+      steps?: ScheduleRunStep[];
+      skippedReason?: string;
+      errorCode?: string;
+      redactedSummary?: string;
+      pendingOutcome?: SchedulePendingOutcome;
+      pendingResolvedAt?: number;
+    },
+  ) => {
+    const updater =
+      rawStore && typeof rawStore.updateLog === 'function'
+        ? rawStore.updateLog
+        : !rawStore && typeof store.updateLog === 'function'
+          ? store.updateLog
+          : null;
+    if (!updater) return null;
+    try {
+      return await updater(id, patch);
+    } catch {
+      return null;
+    }
+  };
+
+  const readSessionState = async (): Promise<unknown> => {
+    if (typeof deps.getSessionState === 'function') return deps.getSessionState();
+    const sessionStore = deps.sessionStore;
+    if (sessionStore) {
+      if (typeof sessionStore.getState === 'function') return sessionStore.getState();
+      return sessionStore.current ?? sessionStore.state;
+    }
+    return null;
+  };
+
+  const parseActiveSession = (
+    raw: unknown,
+  ): { uid: string; vin?: string } | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    const kind = rec.kind ?? rec.status ?? rec.state;
+    if (kind !== 'active') return null;
+    const nested =
+      rec.session && typeof rec.session === 'object'
+        ? (rec.session as Record<string, unknown>)
+        : rec;
+    const uidRaw = nested.uid ?? rec.uid;
+    if (uidRaw === null || uidRaw === undefined || String(uidRaw).trim() === '') return null;
+    const vinRaw = nested.vin ?? rec.vin;
+    const vin = typeof vinRaw === 'string' && vinRaw.trim() ? vinRaw.trim() : undefined;
+    return { uid: String(uidRaw), ...(vin ? { vin } : {}) };
+  };
+
+  const readCurrentVin = async (): Promise<string> => {
+    const fromLink = typeof deps.carLink?.vin === 'string' ? deps.carLink.vin.trim() : '';
+    if (fromLink) return fromLink;
+    const provider = deps.getVehicleContext ?? deps.vehicleContext;
+    if (!provider) return '';
+    try {
+      const raw = await provider();
+      if (raw && typeof raw === 'object') {
+        const rec = raw as Record<string, unknown>;
+        const nested =
+          rec.vehicle && typeof rec.vehicle === 'object'
+            ? (rec.vehicle as Record<string, unknown>)
+            : null;
+        const vinRaw = rec.vin ?? nested?.vin;
+        if (typeof vinRaw === 'string' && vinRaw.trim()) return vinRaw.trim();
+      }
+    } catch {
+      // 无法读取当前车辆时按校验失败处理
+    }
+    return '';
+  };
+
+  const checkOwnership = async (
+    task: ScheduleTask,
+  ): Promise<{ ok: true; uid: string; vin: string } | { ok: false; result: ScheduleConfirmPendingResult }> => {
+    const session = parseActiveSession(await readSessionState());
+    if (!session) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_SESSION_INACTIVE',
+          message: '当前未登录或会话不可用，无法确认执行定时任务',
+        },
+      };
+    }
+    const currentVin = await readCurrentVin();
+    const taskVin = typeof task.vin === 'string' ? task.vin.trim() : '';
+    const taskUid = typeof task.uid === 'string' ? task.uid.trim() : '';
+    if (!taskUid || !taskVin) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_TASK_OWNERSHIP',
+          message: '任务缺少账号或车辆归属信息，已拒绝确认执行',
+        },
+      };
+    }
+    if (taskUid !== session.uid) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_UID_MISMATCH',
+          message: '任务归属账号与当前登录账号不一致，已拒绝确认执行',
+        },
+      };
+    }
+    if (session.vin && session.vin !== taskVin) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_VIN_MISMATCH',
+          message: '任务归属车辆与当前车辆不一致，已拒绝确认执行',
+        },
+      };
+    }
+    if (!currentVin || currentVin !== taskVin) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_VIN_MISMATCH',
+          message: '任务归属车辆与当前车辆不一致，已拒绝确认执行',
+        },
+      };
+    }
+    return { ok: true, uid: session.uid, vin: currentVin };
+  };
+
+  const confirmPendingAction = async (
+    input: ScheduleConfirmPendingInput,
+  ): Promise<ScheduleConfirmPendingResult> => {
+    const now =
+      typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : clock();
+    const task = await getTask(input.taskId);
+    if (!task) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_TASK_NOT_FOUND',
+        message: '定时任务不存在或已删除，无法确认执行',
+      };
+    }
+    const ownership = await checkOwnership(task);
+    if (!ownership.ok) return ownership.result;
+
+    const loadPendingLog = async () => {
+      const logs = await store.listLogs();
+      return logs.find((item) => item.id === input.logId) ?? null;
+    };
+    const log = await loadPendingLog();
+    if (!log) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_LOG_NOT_FOUND',
+        message: '待确认执行记录不存在，无法确认执行',
+      };
+    }
+    if (log.taskId !== task.id) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_LOG_TASK_MISMATCH',
+        message: '执行记录与任务不匹配，已拒绝确认执行',
+      };
+    }
+    if (log.pendingOutcome) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_PENDING_ALREADY_RESOLVED',
+        message: '该待确认动作已处理或已过期，不能重复执行',
+      };
+    }
+    if (log.status !== 'needs_confirmation' || !log.pendingAction) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_PENDING_NOT_ACTIONABLE',
+        message: '该执行记录不是待确认动作，无法确认执行',
+      };
+    }
+    const createdAt = typeof log.createdAt === 'number' && Number.isFinite(log.createdAt) ? log.createdAt : 0;
+    const expired = now - createdAt > SCHEDULE_PENDING_CONFIRM_TTL_MS;
+    if (expired) {
+      await updateStoredLog(log.id, {
+        status: 'failed',
+        errorCode: 'E_PENDING_EXPIRED',
+        skippedReason: '待确认操作已过期，未下发车辆',
+        pendingOutcome: 'expired',
+        pendingResolvedAt: now,
+      });
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_PENDING_EXPIRED',
+        message: '待确认操作已过期，请重新触发定时任务后再确认',
+        originalLogId: log.id,
+        pendingOutcome: 'expired',
+      };
+    }
+
+    if (!input.approve) {
+      const updated = await updateStoredLog(log.id, {
+        status: 'skipped',
+        skippedReason: '用户已取消待确认动作，未下发车辆',
+        redactedSummary: '用户已取消待确认动作，未下发车辆',
+        pendingOutcome: 'dismissed',
+        pendingResolvedAt: now,
+      });
+      if (!updated) {
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_LOG_UPDATE_FAILED',
+          message: '更新待确认记录失败，未执行任何车辆指令',
+        };
+      }
+      return {
+        ok: true,
+        status: 'skipped',
+        message: '已取消待确认动作，未下发车辆',
+        originalLogId: log.id,
+        pendingOutcome: 'dismissed',
+      };
+    }
+
+    if (!sharedInFlightLock.tryAcquire()) {
+      return {
+        ok: false,
+        status: 'failed',
+        errorCode: 'E_IN_FLIGHT',
+        message: '已有定时任务正在执行，请稍后再确认',
+      };
+    }
+    try {
+      // 拿到单飞锁后复核会话、账号/车辆归属与日志状态（防止 await 期间切车/登出/重复点击）。
+      const recheck = await checkOwnership(task);
+      if (!recheck.ok) return recheck.result;
+      const fresh = await loadPendingLog();
+      if (!fresh || fresh.taskId !== task.id) {
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_LOG_NOT_FOUND',
+          message: '待确认执行记录不存在，无法确认执行',
+        };
+      }
+      if (fresh.pendingOutcome) {
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_PENDING_ALREADY_RESOLVED',
+          message: '该待确认动作已处理或已过期，不能重复执行',
+        };
+      }
+      if (fresh.status !== 'needs_confirmation' || !fresh.pendingAction) {
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_PENDING_NOT_ACTIONABLE',
+          message: '该执行记录不是待确认动作，无法确认执行',
+        };
+      }
+      const freshCreated =
+        typeof fresh.createdAt === 'number' && Number.isFinite(fresh.createdAt) ? fresh.createdAt : 0;
+      if (now - freshCreated > SCHEDULE_PENDING_CONFIRM_TTL_MS) {
+        await updateStoredLog(fresh.id, {
+          status: 'failed',
+          errorCode: 'E_PENDING_EXPIRED',
+          skippedReason: '待确认操作已过期，未下发车辆',
+          pendingOutcome: 'expired',
+          pendingResolvedAt: now,
+        });
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_PENDING_EXPIRED',
+          message: '待确认操作已过期，请重新触发定时任务后再确认',
+          originalLogId: fresh.id,
+          pendingOutcome: 'expired',
+        };
+      }
+      // 先落消费标记（防重放），再执行唯一待确认动作。
+      const consumed = await updateStoredLog(fresh.id, {
+        pendingOutcome: 'confirmed',
+        pendingResolvedAt: now,
+      });
+      if (!consumed) {
+        return {
+          ok: false,
+          status: 'failed',
+          errorCode: 'E_LOG_UPDATE_FAILED',
+          message: '标记待确认记录失败，未下发车辆指令',
+        };
+      }
+      const actionArgs =
+        fresh.pendingActionArgs && typeof fresh.pendingActionArgs === 'object'
+          ? fresh.pendingActionArgs
+          : {};
+      const outcome = await executeConfirmedPendingAction({
+        task,
+        commandId: fresh.pendingAction,
+        args: actionArgs,
+        slot: `confirm:${fresh.id}`,
+        deps: ruleDeps,
+        now,
+      });
+      const existingSteps = Array.isArray(fresh.steps) ? fresh.steps : [];
+      let pendingStepIndex = -1;
+      for (let index = existingSteps.length - 1; index >= 0; index -= 1) {
+        if (existingSteps[index]?.status === 'pending') {
+          pendingStepIndex = index;
+          break;
+        }
+      }
+      const updatedSteps =
+        pendingStepIndex >= 0
+          ? existingSteps.map((step, index) => (index === pendingStepIndex ? outcome.step : step))
+          : [...existingSteps, outcome.step];
+      // 只回写原待确认日志为最终结果，不追加第二条同状态日志，避免重复卡片与日配额双计。
+      await updateStoredLog(fresh.id, {
+        status: outcome.status,
+        steps: updatedSteps,
+        ...(outcome.ok ? {} : { errorCode: outcome.errorCode ?? 'E_CONFIRM_FAILED' }),
+        redactedSummary: outcome.ok
+          ? `人工确认执行：${outcome.message}`
+          : `人工确认执行失败：${outcome.message}`,
+        pendingOutcome: 'confirmed',
+        pendingResolvedAt: now,
+      });
+      return {
+        ok: outcome.ok,
+        status: outcome.status,
+        ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
+        message: outcome.message,
+        logId: fresh.id,
+        originalLogId: fresh.id,
+        pendingOutcome: 'confirmed',
+      };
+    } finally {
+      sharedInFlightLock.release();
     }
   };
 
@@ -465,6 +847,7 @@ export function createScheduleRuntime(deps: ScheduleRuntimeDeps = {}): ScheduleR
     runTask,
     runNow,
     triggerExternal,
+    confirmPendingAction,
     verifyExternalTriggerToken,
     dispatchNotification,
     notify: dispatchNotification,

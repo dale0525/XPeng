@@ -142,7 +142,7 @@ export interface ScheduleAgentRunnerDeps {
     | unknown
     | null
     | Promise<NormalizedVehicleContext | unknown | null>;
-  getVehicleContext?: () =>
+  getVehicleContext?: (preferred?: { vin?: string; uid?: string }) =>
     | NormalizedVehicleContext
     | unknown
     | null
@@ -315,6 +315,7 @@ async function executeAgentTaskInternal(
       skippedReason?: string;
       errorCode?: string;
       pendingAction?: string;
+      pendingActionArgs?: Record<string, unknown>;
       guards?: ScheduleGuardReport;
       timeout?: boolean;
       summary?: string;
@@ -338,6 +339,7 @@ async function executeAgentTaskInternal(
         ...(extra.skippedReason ? { skippedReason: extra.skippedReason } : {}),
         ...(extra.errorCode ? { errorCode: extra.errorCode } : {}),
         ...(extra.pendingAction ? { pendingAction: extra.pendingAction } : {}),
+        ...(extra.pendingActionArgs ? { pendingActionArgs: extra.pendingActionArgs } : {}),
       });
       const persisted = await appendScheduleLogSafely(store, log);
       if (persisted) log = persisted;
@@ -468,7 +470,11 @@ async function executeAgentTaskInternal(
   try {
     const contextProvider = deps.getVehicleContext ?? deps.vehicleContext;
     if (contextProvider) {
-      initialCtx = normalizeRunContext(await contextProvider(), task, boundPileMac);
+      initialCtx = normalizeRunContext(
+        await contextProvider({ vin: task.vin, uid: task.uid }),
+        task,
+        boundPileMac,
+      );
     }
   } catch {
     initialCtx = null;
@@ -600,7 +606,7 @@ async function executeAgentTaskInternal(
     if (preResolvedCtx !== undefined) return preResolvedCtx;
     if (!provider) return null;
     try {
-      const raw = await provider();
+      const raw = await provider({ vin: task.vin, uid: task.uid });
       return normalizeRunContext(raw, task, boundPileMac);
     } catch {
       return null;
@@ -989,6 +995,7 @@ async function executeAgentTaskInternal(
         guards: guardReport,
         steps,
         pendingAction: pending.commandId,
+        pendingActionArgs: pending.semanticArgs ?? pending.args,
         errorCode: 'needs_confirmation',
         summary: message,
       });
@@ -1069,7 +1076,10 @@ async function executeAgentTaskInternal(
         steps,
         errorCode,
         ...(kind === 'needs_confirmation'
-          ? { pendingAction: pendingNow?.commandId ?? 'sensitive' }
+          ? {
+              pendingAction: pendingNow?.commandId ?? 'sensitive',
+              ...(pendingNow ? { pendingActionArgs: pendingNow.semanticArgs ?? pendingNow.args } : {}),
+            }
           : {}),
         summary: message,
       });

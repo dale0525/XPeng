@@ -188,7 +188,7 @@ export const BUILTIN_SCHEDULE_TEMPLATES: readonly ScheduleTemplate[] = [
     trigger: { kind: 'daily', time: '23:30' },
     guards: { requirePileConnected: true },
     actions: [
-      { commandId: 'pile.start', requires: ['boundPile'], waitSeconds: 10 },
+      { commandId: 'pile.start', waitSeconds: 10 },
       { commandId: 'notify', args: { title: '谷电充电已启动', body: '已通过常用蓝牙私桩启动充电' } },
     ],
     requiredCommands: ['pile.start'],
@@ -288,6 +288,14 @@ function riskOfActions(
   for (const action of actions) {
     if (action.commandId === 'notify') {
       levels.push('readonly');
+      continue;
+    }
+    if (action.commandId === 'pile.start' || action.commandId === 'pile.stop') {
+      // 未绑定私桩时模板仍可选择，由编辑器展示绑定引导并阻止保存/试跑。
+      levels.push('low');
+      if (!boundPileMac) {
+        notes.add('尚未绑定常用私桩：保存/试跑前需前往「车控 → 连接充电桩」绑定');
+      }
       continue;
     }
     const level = classifyScheduleRisk(action.commandId, 'all', mode, {

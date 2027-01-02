@@ -30,6 +30,8 @@ export const SCHEDULE_DEFAULT_COOLDOWN_MS = 300_000;
 export const SCHEDULE_ALLOWED_WAIT_SECONDS = [5, 10, 15, 30] as const;
 /** 单规则累计等待上限（ms）。 */
 export const SCHEDULE_MAX_TOTAL_WAIT_MS = 30_000;
+/** 待人工确认动作的有效期（ms）；过期后拒绝执行并标记 expired。 */
+export const SCHEDULE_PENDING_CONFIRM_TTL_MS = 10 * 60_000;
 
 /** 规范化安全策略：非法/缺失值 fail-closed 回落 `deny`。 */
 export function normalizeSchedulePolicy(raw: unknown): SchedulePolicy {
@@ -185,6 +187,58 @@ export type ScheduleTriggerSource = 'alarm' | 'external' | 'manual';
 /** 日志执行状态。 */
 export type ScheduleRunStatus = 'success' | 'skipped' | 'needs_confirmation' | 'failed';
 
+/** 待人工确认动作的最终处置结果（防重放标记）。 */
+export type SchedulePendingOutcome = 'confirmed' | 'dismissed' | 'expired';
+
+const PENDING_SENSITIVE_KEY_RE = /token|password|passwd|passcode|secret|authorization|cookie|api[-_]?key|access[-_]?key|private[-_]?key|credential|otp|sms|ble[-_ ]?key|link[-_ ]?key|session[-_ ]?key|hmac[-_ ]?key|ssid/i;
+
+function sanitizePendingValue(value: unknown, depth: number): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const redacted = value
+      .replace(
+        /(token|password|passwd|passcode|secret|authorization|api[-_]?key|ble[-_ ]?key|link[-_ ]?key|session[-_ ]?key|hmac[-_ ]?key|ssid)\s*[:=]\s*\S+/gi,
+        '$1=[redacted]',
+      )
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+      .replace(/XPBKTH\S*/gi, '[redacted]')
+      .replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted]');
+    return redacted.slice(0, 200);
+  }
+  if (depth >= 4) return '[truncated]';
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizePendingValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (count >= 40) break;
+      if (!key || PENDING_SENSITIVE_KEY_RE.test(key)) continue;
+      out[key] = sanitizePendingValue(item, depth + 1);
+      count += 1;
+    }
+    return out;
+  }
+  return null;
+}
+
+/** 脱敏待确认动作参数：剔除 token/密码/密钥类键并截断超长字符串/数组，绝不落盘明文凭证。 */
+export function sanitizeSchedulePendingArgs(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [key, item] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 40) break;
+    if (!key || PENDING_SENSITIVE_KEY_RE.test(key)) continue;
+    out[key] = sanitizePendingValue(item, 0);
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 /** 单步执行记录（白名单字段）。 */
 export interface ScheduleRunStep {
   commandId: string;
@@ -212,6 +266,12 @@ export interface ScheduleRunLog {
   durationMs: number;
   redactedSummary: string;
   pendingAction?: string;
+  /** 脱敏后的待确认动作参数（仅 needs_confirmation 日志写入）。 */
+  pendingActionArgs?: Record<string, unknown>;
+  /** 待确认动作处置完成时刻（防重放；undefined 表示仍待确认）。 */
+  pendingResolvedAt?: number;
+  /** 待确认动作最终处置结果（confirmed / dismissed / expired）。 */
+  pendingOutcome?: SchedulePendingOutcome;
   createdAt: number;
 }
 

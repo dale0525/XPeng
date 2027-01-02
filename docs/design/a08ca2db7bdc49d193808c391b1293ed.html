@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>小鹏友（XPeng）- 新建定时任务与模拟试跑预览</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#7e894c",
+            "inverse-primary": "#c8c6c5",
+            "outline-variant": "#c4c7c7",
+            "on-background": "#1c1c18",
+            "surface-variant": "#e5e2db",
+            "on-primary": "#ffffff",
+            "on-tertiary-fixed": "#181e00",
+            "surface-container-high": "#ebe8e1",
+            "primary-fixed": "#e5e2e1",
+            "on-secondary": "#ffffff",
+            "inverse-on-surface": "#f4f0e9",
+            "on-primary-container": "#858383",
+            "error-container": "#ffdad6",
+            "secondary-fixed-dim": "#ffb59f",
+            "error": "#ba1a1a",
+            "surface-container-lowest": "#ffffff",
+            "outline": "#747878",
+            "on-primary-fixed-variant": "#474746",
+            "secondary-fixed": "#ffdbd1",
+            "secondary": "#ab2f00",
+            "on-primary-fixed": "#1c1b1b",
+            "tertiary": "#000000",
+            "surface-dim": "#dddad3",
+            "on-tertiary-fixed-variant": "#414b14",
+            "on-surface-variant": "#444748",
+            "tertiary-container": "#181e00",
+            "on-error-container": "#93000a",
+            "on-surface": "#1c1c18",
+            "surface-container-highest": "#e5e2db",
+            "surface-container-low": "#f7f3ec",
+            "surface": "#fcf9f2",
+            "primary": "#000000",
+            "primary-fixed-dim": "#c8c6c5",
+            "surface-container": "#f1eee6",
+            "on-secondary-fixed": "#3a0a00",
+            "surface-tint": "#5f5e5e",
+            "on-secondary-fixed-variant": "#862300",
+            "tertiary-fixed": "#dde9a2",
+            "secondary-container": "#d63d00",
+            "primary-container": "#1c1b1b",
+            "inverse-surface": "#31312c",
+            "on-tertiary": "#ffffff",
+            "on-secondary-container": "#fffbff",
+            "tertiary-fixed-dim": "#c1cd88",
+            "background": "#fcf9f2",
+            "on-error": "#ffffff",
+            "surface-bright": "#fcf9f2"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-md": "1rem",
+            "space-xl": "2rem",
+            "space-lg": "1.5rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "title-lg": [
+              "Inter"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Space Grotesk"
+            ],
+            "body-sm": [
+              "Inter"
+            ],
+            "label-lg": [
+              "JetBrains Mono"
+            ],
+            "title-md": [
+              "Inter"
+            ],
+            "body-lg": [
+              "Inter"
+            ],
+            "headline-lg-mobile": [
+              "Space Grotesk"
+            ],
+            "headline-md": [
+              "Space Grotesk"
+            ],
+            "label-sm": [
+              "JetBrains Mono"
+            ],
+            "headline-lg": [
+              "Space Grotesk"
+            ],
+            "label-md": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {
+            "title-lg": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "600"
+              }
+            ],
+            "body-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "20px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.04em",
+                "fontWeight": "500"
+              }
+            ],
+            "title-md": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "body-lg": [
+              "16px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg-mobile": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "10px",
+              {
+                "lineHeight": "12px",
+                "letterSpacing": "0.06em",
+                "fontWeight": "500"
+              }
+            ],
+            "headline-lg": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-md": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.05em",
+                "fontWeight": "500"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .keycap-btn:active {
+      transform: translateY(2px);
+      border-bottom-width: 1px;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-dim flex justify-center min-h-screen antialiased">
+<!-- 390px Mobile Chassis -->
+<div class="w-full max-w-[390px] min-h-screen bg-background text-on-surface relative flex flex-col overflow-hidden border-x border-outline-variant">
+<!-- Upper Background Page -->
+<div class="relative flex-1 flex flex-col bg-background">
+<!-- TopAppBar -->
+<header class="bg-surface flex justify-between items-center w-full px-space-md h-14 shrink-0">
+<button aria-label="返回" class="w-12 h-12 -ml-2 flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-low active:translate-y-0.5 transition-transform duration-75" type="button">
+<span class="material-symbols-outlined text-[22px]" data-icon="arrow_back">arrow_back</span>
+</button>
+<h1 class="font-title-lg text-title-lg font-bold tracking-tight text-on-surface">新建定时任务</h1>
+<div class="w-12 h-12 -mr-2 flex items-center justify-center">
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">XPENG</span>
+</div>
+</header>
+<!-- Dual-Mode Segmented Switch -->
+<div class="px-space-md pt-space-sm pb-space-md">
+<div class="grid grid-cols-2 bg-surface-container p-1 rounded-lg border border-outline-variant gap-1">
+<button class="h-12 rounded flex items-center justify-center font-title-md text-title-md text-on-surface-variant hover:bg-surface-container-low transition-colors" type="button">
+            固定规则
+          </button>
+<button class="h-12 rounded bg-surface-container-lowest border border-primary-container flex flex-col items-center justify-center relative" type="button">
+<span class="font-title-md text-title-md text-primary-container font-semibold">AI 助手</span>
+<span class="w-8 h-[3px] bg-secondary-container rounded-full mt-0.5"></span>
+</button>
+</div>
+</div>
+<!-- AI Prose Task Description Input -->
+<div class="px-space-md flex flex-col gap-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface-variant">任务指令描述</span>
+<span class="font-label-sm text-label-sm text-secondary flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container inline-block"></span>
+            AI 解析就绪
+          </span>
+</div>
+<div class="bg-surface-container-low border border-primary-container rounded-lg p-space-md">
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">
+            工作日下班前查一下车内温度和室外天气，如果低于 10℃ 就提前开空调 24℃ 和主驾座椅加热，车况异常就只发通知提醒我。
+          </p>
+</div>
+<!-- Compact Guardrail Bar -->
+<div class="bg-surface-container border border-outline-variant rounded px-space-sm py-2 flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant tabular-nums">
+            单次最多 3 步 · 限时防烧额度 · 沿用隐私开关
+          </span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="verified_user">verified_user</span>
+</div>
+</div>
+<!-- Subtle Dimming Overlay (rgba(28,27,27,0.35)) -->
+<div class="absolute inset-0 bg-primary-container/35 pointer-events-none z-10"></div>
+</div>
+<!-- Lower Main Focus: Bottom Sheet (Simulation Preview) -->
+<section aria-label="模拟试跑预览弹窗" class="relative z-20 bg-background rounded-t-xl border-t border-x border-primary-container flex flex-col justify-between max-h-[601px]">
+<!-- Sheet Top Bar -->
+<div class="flex items-center justify-between px-space-md py-2 border-b border-outline-variant bg-surface-container-low rounded-t-xl shrink-0">
+<div class="flex items-center gap-2 bg-secondary-fixed border border-secondary-container px-2.5 py-1.5 rounded">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-container shrink-0"></span>
+<span class="font-label-md text-label-md text-secondary font-semibold">模拟演练 · 未下发车辆</span>
+</div>
+<button aria-label="关闭模拟预览" class="w-12 h-12 -mr-2 flex items-center justify-center rounded-lg text-primary-container hover:bg-surface-container active:translate-y-0.5 transition-transform duration-75" type="button">
+<span class="material-symbols-outlined text-[22px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Sheet Scrollable Content -->
+<div class="px-space-md py-space-sm flex flex-col gap-space-sm overflow-y-auto">
+<!-- Section A: 当前环境快照 -->
+<div class="flex flex-col gap-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant">A · 当前环境快照</span>
+<div class="bg-surface-container-low border border-outline-variant rounded p-2.5 flex flex-col gap-1.5">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant">车况</span>
+<span class="font-label-md text-label-md text-on-surface tabular-nums">SOC 68% · 412 km · 车内 8℃ · P档已锁止</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">天气与手机</span>
+<span class="font-label-md text-label-md text-on-surface tabular-nums">室外 6℃ 多云 · 已离公司</span>
+</div>
+</div>
+</div>
+<!-- Section B: 前置条件判定 -->
+<div class="flex flex-col gap-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant">B · 前置条件判定</span>
+<div class="bg-surface-container-low border border-outline-variant rounded px-2.5 py-2 flex flex-col gap-1.5">
+<div class="flex items-center gap-2">
+<span class="w-4 h-4 rounded bg-tertiary-fixed border border-on-tertiary-fixed-variant flex items-center justify-center font-label-sm text-label-sm text-on-tertiary-fixed-variant shrink-0">✓</span>
+<span class="font-body-sm text-body-sm text-on-tertiary-fixed-variant font-medium tabular-nums">电量 ≥ 20%（68% 命中）</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="w-4 h-4 rounded bg-tertiary-fixed border border-on-tertiary-fixed-variant flex items-center justify-center font-label-sm text-label-sm text-on-tertiary-fixed-variant shrink-0">✓</span>
+<span class="font-body-sm text-body-sm text-on-tertiary-fixed-variant font-medium tabular-nums">室外 &lt; 10℃（6℃ 命中）</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="w-4 h-4 rounded bg-surface-container border border-outline-variant flex items-center justify-center font-label-sm text-label-sm text-on-surface-variant shrink-0">—</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">蓝牙私桩（不在蓝牙范围，自动跳过）</span>
+</div>
+</div>
+</div>
+<!-- Section C: AI 决策理由 -->
+<div class="flex flex-col gap-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant">C · AI 决策理由</span>
+<div class="bg-surface-container-lowest border border-outline-variant rounded px-2.5 py-2">
+<p class="font-body-sm text-body-sm text-on-surface leading-snug">
+              室外 6℃ 且车内偏冷，电量充足且车辆静止锁止，建议提前预热座舱。
+            </p>
+</div>
+</div>
+<!-- Section D: 拟执行动作清单 -->
+<div class="flex flex-col gap-1">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">D · 拟执行动作清单</span>
+<span class="font-label-sm text-label-sm text-secondary">仅演练，未下发</span>
+</div>
+<div class="bg-surface-container-low border border-outline-variant rounded divide-y divide-outline-variant">
+<div class="px-2.5 py-1.5 flex items-center justify-between">
+<span class="font-body-sm text-body-sm text-on-surface font-medium tabular-nums">1. 开启空调 24℃</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">AC</span>
+</div>
+<div class="px-2.5 py-1.5 flex items-center justify-between">
+<span class="font-body-sm text-body-sm text-on-surface font-medium tabular-nums">2. 主驾座椅加热 2 挡</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">SEAT</span>
+</div>
+<div class="px-2.5 py-1.5 flex items-center justify-between">
+<span class="font-body-sm text-body-sm text-on-surface font-medium">3. 发送系统通知</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">PUSH</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Sticky Bottom Dual Buttons (48px height, Physical Keycap Extrusion) -->
+<div class="px-space-md py-space-sm border-t border-outline-variant bg-surface-container-low grid grid-cols-5 gap-space-sm shrink-0">
+<button class="col-span-2 h-12 bg-surface-container-low border border-primary-container border-b-[3px] rounded-lg flex items-center justify-center font-title-md text-title-md text-primary-container keycap-btn transition-transform duration-75" type="button">
+          返回修改
+        </button>
+<button class="col-span-3 h-12 bg-secondary-container border border-primary-container border-b-[3px] rounded-lg flex items-center justify-center font-title-md text-title-md text-on-secondary-container keycap-btn transition-transform duration-75" type="button">
+          确认并保存任务
+        </button>
+</div>
+</section>
+</div>
+</body></html>

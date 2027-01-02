@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>小鹏友 - 执行记录</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed": "#181e00",
+            "secondary-fixed": "#ffdbd1",
+            "surface-tint": "#5f5e5e",
+            "outline-variant": "#c4c7c7",
+            "inverse-primary": "#c8c6c5",
+            "on-error-container": "#93000a",
+            "outline": "#747878",
+            "background": "#fcf9f2",
+            "on-secondary-container": "#fffbff",
+            "on-secondary": "#ffffff",
+            "on-primary-fixed": "#1c1b1b",
+            "on-secondary-fixed": "#3a0a00",
+            "inverse-surface": "#31312c",
+            "on-error": "#ffffff",
+            "on-primary-container": "#858383",
+            "tertiary": "#000000",
+            "surface-variant": "#e5e2db",
+            "primary-container": "#1c1b1b",
+            "error-container": "#ffdad6",
+            "surface-bright": "#fcf9f2",
+            "on-surface-variant": "#444748",
+            "tertiary-fixed-dim": "#c1cd88",
+            "tertiary-fixed": "#dde9a2",
+            "on-tertiary-container": "#7e894c",
+            "primary": "#000000",
+            "secondary-fixed-dim": "#ffb59f",
+            "on-primary-fixed-variant": "#474746",
+            "error": "#ba1a1a",
+            "on-secondary-fixed-variant": "#862300",
+            "on-primary": "#ffffff",
+            "inverse-on-surface": "#f4f0e9",
+            "surface-container-highest": "#e5e2db",
+            "on-surface": "#1c1c18",
+            "surface-dim": "#dddad3",
+            "secondary": "#ab2f00",
+            "surface-container": "#f1eee6",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-background": "#1c1c18",
+            "on-tertiary": "#ffffff",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-low": "#f7f3ec",
+            "surface-container-high": "#ebe8e1",
+            "on-tertiary-fixed-variant": "#414b14",
+            "secondary-container": "#d63d00",
+            "surface": "#fcf9f2",
+            "tertiary-container": "#181e00",
+            "primary-fixed": "#e5e2e1"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "gutter": "1rem",
+            "space-lg": "1.5rem",
+            "space-sm": "0.5rem",
+            "margin": "1.5rem",
+            "space-xl": "2rem",
+            "space-md": "1rem"
+          },
+          "fontFamily": {
+            "label-lg": [
+              "JetBrains Mono"
+            ],
+            "headline-lg": [
+              "Space Grotesk"
+            ],
+            "headline-lg-mobile": [
+              "Space Grotesk"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "label-sm": [
+              "JetBrains Mono"
+            ],
+            "body-sm": [
+              "Inter"
+            ],
+            "title-md": [
+              "Inter"
+            ],
+            "title-lg": [
+              "Inter"
+            ],
+            "headline-md": [
+              "Space Grotesk"
+            ],
+            "body-lg": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Space Grotesk"
+            ],
+            "label-md": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.04em",
+                "fontWeight": "500"
+              }
+            ],
+            "headline-lg": [
+              "40px",
+              {
+                "lineHeight": "44px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-lg-mobile": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-sm": [
+              "10px",
+              {
+                "lineHeight": "12px",
+                "letterSpacing": "0.06em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "title-md": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "title-lg": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "28px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-lg": [
+              "16px",
+              {
+                "lineHeight": "24px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "20px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "500"
+              }
+            ],
+            "label-md": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.05em",
+                "fontWeight": "500"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased selection:bg-secondary-container selection:text-on-secondary">
+<div class="mx-auto min-h-screen max-w-[390px] bg-surface flex flex-col border-x border-outline-variant">
+<!-- 1. 二级页顶栏 -->
+<header class="sticky top-0 z-20 docked full-width top-0 h-[56px] border-b border-outline-variant bg-surface">
+<div class="flex items-center justify-between w-full px-space-sm h-[56px]">
+<button aria-label="返回" class="w-[48px] h-[48px] flex items-center justify-center rounded-lg text-on-surface hover:bg-surface-container-low active:translate-y-[2px] transition-transform duration-100" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<h1 class="font-headline-sm text-headline-sm font-bold tracking-tight text-on-surface">执行记录</h1>
+<button class="min-w-[48px] min-h-[48px] px-3 flex items-center justify-center rounded-lg font-label-lg text-label-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:translate-y-[2px] transition-transform duration-100" id="clear-btn" type="button">清空</button>
+</div>
+</header>
+<!-- 2. 顶部状态筛选胶囊栏 -->
+<nav aria-label="状态筛选" class="sticky top-[56px] z-10 bg-surface border-b border-outline-variant px-space-md py-space-sm">
+<div class="grid grid-cols-5 gap-1.5" id="filter-bar">
+<button class="filter-pill rounded-lg bg-primary-container text-surface font-label-lg flex items-center justify-center active:translate-y-[2px] transition-transform duration-100 h-12 min-h-[48px] whitespace-nowrap text-[12px] px-1" data-filter="all" type="button">全部</button>
+<button class="filter-pill rounded-lg bg-surface-container-low border border-outline-variant text-on-primary-fixed font-label-lg flex items-center justify-center hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-100 h-12 min-h-[48px] whitespace-nowrap text-[12px] px-1" data-filter="success" type="button">成功</button>
+<button class="filter-pill rounded-lg bg-surface-container-low border border-outline-variant text-on-primary-fixed font-label-lg flex items-center justify-center hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-100 h-12 min-h-[48px] whitespace-nowrap text-[12px] px-1" data-filter="skipped" type="button">已跳过</button>
+<button class="filter-pill rounded-lg bg-surface-container-low border border-outline-variant text-on-primary-fixed font-label-lg flex items-center justify-center hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-100 h-12 min-h-[48px] whitespace-nowrap text-[12px] px-1" data-filter="pending" type="button">待确认</button>
+<button class="filter-pill rounded-lg bg-surface-container-low border border-outline-variant text-on-primary-fixed font-label-lg flex items-center justify-center hover:bg-surface-container-high active:translate-y-[2px] transition-transform duration-100 h-12 min-h-[48px] whitespace-nowrap text-[12px] px-1" data-filter="failed" type="button">失败</button>
+</div>
+</nav>
+<!-- 3. 时间线执行记录列表 -->
+<main class="flex-1 px-space-md py-space-md flex flex-col gap-space-md" id="records-container">
+<!-- 记录 1：成功 -->
+<article class="record-card bg-surface-container-low border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-sm" data-status="success">
+<div class="flex items-start justify-between gap-space-sm">
+<div class="flex flex-wrap items-center gap-space-sm">
+<h2 class="font-title-md text-title-md text-on-primary-fixed">工作日早晨预热座舱</h2>
+<span class="px-space-sm py-0.5 rounded bg-surface-container-highest text-on-surface-variant font-label-sm text-label-sm">固定规则</span>
+</div>
+<span class="shrink-0 px-space-sm py-1 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-md text-label-md">成功</span>
+</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">今天 07:30:02 · 耗时 4.2s</div>
+<p class="font-body-md text-body-md text-on-surface">已执行：开启空调 24℃、主驾座椅加热 2 挡，车端已确认</p>
+</article>
+<!-- 记录 2：已跳过 -->
+<article class="record-card bg-surface-container-low border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-sm" data-status="skipped">
+<div class="flex items-start justify-between gap-space-sm">
+<div class="flex flex-wrap items-center gap-space-sm">
+<h2 class="font-title-md text-title-md text-on-primary-fixed">下班前智能判断控车</h2>
+<span class="px-space-sm py-0.5 rounded bg-secondary-container text-on-secondary font-label-sm text-label-sm">AI 助手</span>
+</div>
+<span class="shrink-0 px-space-sm py-1 rounded bg-surface-container-highest text-on-surface-variant font-label-md text-label-md">已跳过</span>
+</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">昨天 17:45:00</div>
+<div class="bg-surface-container-high rounded p-space-sm font-body-md text-body-md text-on-surface">
+          跳过原因：室外 18℃ 未低于 10℃，车内 22℃ 无需预热（AI 决策）
+        </div>
+</article>
+<!-- 记录 3：待确认 -->
+<article class="record-card bg-surface-container-low border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-sm" data-status="pending">
+<div class="flex items-start justify-between gap-space-sm">
+<div class="flex flex-wrap items-center gap-space-sm">
+<h2 class="font-title-md text-title-md text-on-primary-fixed">离车自动落锁关窗</h2>
+<span class="px-space-sm py-0.5 rounded bg-secondary-container text-on-secondary font-label-sm text-label-sm">AI 助手</span>
+</div>
+<span class="shrink-0 px-space-sm py-1 rounded font-label-md text-label-md bg-[#FEF3C7] text-[#78350F] border border-[#B45309]/40">待确认</span>
+</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">昨天 12:10:15</div>
+<p class="font-body-md text-body-md text-on-surface">涉及高敏动作（关窗/落锁），已推送系统通知待确认，超时未操作已自动取消</p>
+</article>
+<!-- 记录 4：失败 -->
+<article class="record-card bg-surface-container-low border border-outline-variant rounded-lg p-space-md flex flex-col gap-space-sm" data-status="failed">
+<div class="flex items-start justify-between gap-space-sm">
+<div class="flex flex-wrap items-center gap-space-sm">
+<h2 class="font-title-md text-title-md text-on-primary-fixed">地库私桩谷电充电</h2>
+<span class="px-space-sm py-0.5 rounded bg-surface-container-highest text-on-surface-variant font-label-sm text-label-sm">固定规则</span>
+</div>
+<span class="shrink-0 px-space-sm py-1 rounded bg-error-container text-on-error-container font-label-md text-label-md">失败</span>
+</div>
+<div class="font-label-md text-label-md text-on-surface-variant tabular-nums">前天 23:00:01</div>
+<div class="bg-error-container/50 rounded p-space-sm font-body-md text-body-md text-on-error-container">
+          失败原因：未检测到近车蓝牙信号，无法连接私人充电桩
+        </div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">建议：请确认车辆停放于充电桩蓝牙覆盖范围内</p>
+</article>
+<!-- 空状态提示（默认隐藏） -->
+<div class="hidden py-space-xl flex flex-col items-center justify-center text-center gap-space-sm border border-outline-variant rounded-lg bg-surface-container-low" id="empty-state">
+<span class="material-symbols-outlined text-on-surface-variant">history</span>
+<p class="font-body-md text-body-md text-on-surface-variant">暂无相关执行记录</p>
+</div>
+</main>
+</div>
+<script>
+    const filterButtons = document.querySelectorAll('.filter-pill');
+    const recordCards = document.querySelectorAll('.record-card');
+    const emptyState = document.getElementById('empty-state');
+    const clearBtn = document.getElementById('clear-btn');
+
+    let isCleared = false;
+
+    function updateFilterUI(activeFilter) {
+      filterButtons.forEach((btn) => {
+        const isActive = btn.dataset.filter === activeFilter;
+        if (isActive) {
+          btn.classList.remove('bg-surface-container-low', 'border', 'border-outline-variant', 'text-on-primary-fixed', 'hover:bg-surface-container-high');
+          btn.classList.add('bg-primary-container', 'text-surface');
+        } else {
+          btn.classList.remove('bg-primary-container', 'text-surface');
+          btn.classList.add('bg-surface-container-low', 'border', 'border-outline-variant', 'text-on-primary-fixed', 'hover:bg-surface-container-high');
+        }
+      });
+
+      if (isCleared) {
+        emptyState.classList.remove('hidden');
+        return;
+      }
+
+      let visibleCount = 0;
+      recordCards.forEach((card) => {
+        if (activeFilter === 'all' || card.dataset.status === activeFilter) {
+          card.classList.remove('hidden');
+          visibleCount++;
+        } else {
+          card.classList.add('hidden');
+        }
+      });
+
+      if (visibleCount === 0) {
+        emptyState.classList.remove('hidden');
+      } else {
+        emptyState.classList.add('hidden');
+      }
+    }
+
+    filterButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        updateFilterUI(btn.dataset.filter);
+      });
+    });
+
+    clearBtn.addEventListener('click', () => {
+      isCleared = true;
+      recordCards.forEach((card) => card.classList.add('hidden'));
+      emptyState.classList.remove('hidden');
+      clearBtn.classList.add('opacity-50', 'pointer-events-none');
+    });
+  </script>
+</body></html>

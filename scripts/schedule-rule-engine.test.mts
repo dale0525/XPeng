@@ -87,6 +87,16 @@ function makeFakeStore(task: ScheduleTask | null, opts: FakeStoreOptions = {}) {
     async listLogs() {
       return [...logs];
     },
+    async updateLog(
+      id,
+      patch,
+    ) {
+      const index = logs.findIndex((item) => item.id === id);
+      if (index < 0) return null;
+      const merged = { ...logs[index]!, ...patch };
+      logs[index] = merged;
+      return merged;
+    },
     async verifyExternalTriggerToken(token) {
       return token === 'good-token';
     },
@@ -800,8 +810,9 @@ test('模板库：五类模板、能力裁剪回退与绑桩/风险标注', () =
 
   const pile = getScheduleTemplate('garage-offpeak-pile-charge')!;
   const pileUnbound = pruneScheduleTemplate(pile, { vehicleTypeCode: 'EA' });
-  assert.equal(pileUnbound.available, false);
-  assert.match(pileUnbound.skipReason ?? '', /车控 → 连接充电桩/);
+  assert.equal(pileUnbound.available, true);
+  assert.equal(pileUnbound.actions?.some((action) => action.commandId === 'pile.start'), true);
+  assert.match(pileUnbound.risk.notes.join(' '), /车控 → 连接充电桩/);
   const pileBound = pruneScheduleTemplate(pile, {
     vehicleTypeCode: 'EA',
     boundPileMac: 'aa-bb-cc-dd-ee-ff',

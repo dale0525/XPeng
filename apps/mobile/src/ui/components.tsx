@@ -635,6 +635,7 @@ export function SheetShell({
   autoHeight = false,
   avoidKeyboard,
   largeCloseTarget = false,
+  surfaceColor,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -651,6 +652,8 @@ export function SheetShell({
   avoidKeyboard?: boolean;
   /** 需要满足 48dp 触控热区的页面开启；默认 false 保持其余弹窗 44dp 不变。 */
   largeCloseTarget?: boolean;
+  /** 可选抽屉背景色（定时任务等独立主题抽屉覆盖默认 bg-surface-container）。 */
+  surfaceColor?: string;
 }) {
   const scheme = useScheme();
   const insets = useSafeAreaInsets();
@@ -659,7 +662,10 @@ export function SheetShell({
   const panel = (
     <View
       className="w-full bg-surface-container border-t border-outline rounded-t-xl overflow-hidden"
-      style={autoHeight ? { maxHeight } : { height, maxHeight }}>
+      style={{
+        ...(autoHeight ? { maxHeight } : { height, maxHeight }),
+        ...(surfaceColor ? { backgroundColor: surfaceColor } : {}),
+      }}>
       <View className="w-full items-center pt-2.5 pb-1.5">
         <View className="w-10 h-1 rounded-full bg-outline" />
       </View>
@@ -692,7 +698,10 @@ export function SheetShell({
       {footer ? (
         <View
           className="border-t border-outline-variant bg-surface-container"
-          style={{ paddingBottom: Math.max(insets.bottom, 8) }}>
+          style={{
+            paddingBottom: Math.max(insets.bottom, 8),
+            ...(surfaceColor ? { backgroundColor: surfaceColor } : {}),
+          }}>
           {footer}
         </View>
       ) : null}

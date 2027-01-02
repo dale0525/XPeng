@@ -36,11 +36,12 @@ import {
   type NormalizedVehicleContext,
   type VehicleToolRuntime,
 } from '../apps/mobile/src/core/ai/vehicle-tools.ts';
-import type {
-  AgentScheduleTask,
-  RuleScheduleTask,
-  ScheduleRunLog,
-  ScheduleTask,
+import {
+  SCHEDULE_PENDING_CONFIRM_TTL_MS,
+  type AgentScheduleTask,
+  type RuleScheduleTask,
+  type ScheduleRunLog,
+  type ScheduleTask,
 } from '../packages/protocol/src/schedule-contracts.ts';
 
 const API_KEY = 'sk-test-1234567890abcd';
@@ -207,6 +208,16 @@ function makeFakeStore(task: ScheduleTask | null, opts: {
     },
     async listLogs() {
       return [...logs];
+    },
+    async updateLog(
+      id: string,
+      patch: Partial<Pick<ScheduleRunLog, 'status' | 'steps' | 'skippedReason' | 'errorCode' | 'redactedSummary' | 'pendingOutcome' | 'pendingResolvedAt'>>,
+    ) {
+      const index = logs.findIndex((item) => item.id === id);
+      if (index < 0) return null;
+      const merged = { ...logs[index]!, ...patch };
+      logs[index] = merged;
+      return merged;
     },
     async verifyExternalTriggerToken(token: string | null | undefined) {
       if (opts.verifyToken) return opts.verifyToken(token);
@@ -1298,6 +1309,275 @@ test('AI 后台执行器：dryRun 在 deny/rules_only 下不把高敏动作标 a
     }
     assert.equal(result.plannedCommands.includes('door.unlock'), false, policy);
   }
+});
+
+function makePendingLog(overrides: Partial<ScheduleRunLog> = {}): ScheduleRunLog {
+  return {
+    id: 'log_pending_1',
+    taskId: 'task_confirm_1',
+    taskTitle: '确认执行测试',
+    mode: 'rule',
+    triggerSource: 'alarm',
+    slot: 'slot_pending',
+    status: 'needs_confirmation',
+    steps: [{ commandId: 'door.unlock', status: 'pending', detail: '等待人工确认' }],
+    durationMs: 120,
+    redactedSummary: '高敏动作等待人工确认',
+    pendingAction: 'door.unlock',
+    pendingActionArgs: {},
+    createdAt: NOW,
+    ...overrides,
+  };
+}
+
+function makeConfirmTask(overrides: Partial<RuleScheduleTask> = {}): RuleScheduleTask {
+  return makeRuleTask({
+    id: 'task_confirm_1',
+    uid: 'uid_confirm',
+    vin: 'VIN_CONFIRM_0001',
+    actions: [{ commandId: 'hvac.on' }, { commandId: 'door.unlock' }],
+    ...overrides,
+  });
+}
+
+function makeConfirmRuntime(
+  task: RuleScheduleTask,
+  log: ScheduleRunLog,
+  opts: {
+    sessionUid?: string;
+    linkVin?: string | null;
+    policy?: 'deny' | 'rules_only' | 'all';
+    sendCommand?: (def: { id: string }, timeoutMs: number, auth: unknown) => Promise<unknown>;
+    pileRunner?: (request: unknown) => Promise<unknown>;
+    boundPileMac?: string | null;
+    getEpoch?: () => Promise<number>;
+  } = {},
+) {
+  const fake = makeFakeStore(task, {
+    policy: opts.policy ?? 'deny',
+    logs: [log],
+    ...(opts.boundPileMac !== undefined ? { boundPileMac: opts.boundPileMac } : {}),
+  });
+  const store = opts.getEpoch ? { ...fake.store, getEpoch: opts.getEpoch } : fake.store;
+  const sent: Array<{ id: string; auth: Record<string, unknown> }> = [];
+  const runtime = createScheduleRuntime({
+    store,
+    autoRegister: false,
+    now: () => NOW + 1000,
+    sessionStore: {
+      init: async () => {},
+      getState: () => ({
+        kind: 'active',
+        session: { uid: opts.sessionUid ?? task.uid },
+      }),
+    },
+    carLink: {
+      vin: opts.linkVin === undefined ? task.vin : opts.linkVin,
+      linkState: 'online',
+    },
+    getVehicleContext: async () => ({
+      vehicleTypeCode: 'EA',
+      function: {},
+      status: null,
+      uid: task.uid,
+      isOwner: true,
+    }),
+    sendCommand: async (def, _timeout, auth) => {
+      sent.push({ id: def.id, auth: auth as unknown as Record<string, unknown> });
+      if (opts.sendCommand) return opts.sendCommand(def, _timeout, auth);
+      return { ok: true, msgId: 'm1' };
+    },
+    pileRunner: (request) => {
+      if (opts.pileRunner) return opts.pileRunner(request) as never;
+      return Promise.resolve({ ok: true }) as never;
+    },
+  });
+  return { fake, runtime, sent };
+}
+
+test('人工确认执行：approve=true 只执行唯一待确认动作，不改全局策略，写结果日志并防重放', async () => {
+  resetControlGate();
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id });
+  const { fake, runtime, sent } = makeConfirmRuntime(task, log, { policy: 'deny' });
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, true, result.message);
+  assert.equal(result.status, 'success');
+  assert.deepEqual(sent.map((item) => item.id), ['door.unlock']);
+  assert.equal(sent[0]!.auth.origin, 'schedule');
+  assert.equal(sent[0]!.auth.policy, 'all');
+  assert.ok(sent[0]!.auth.grant, '高敏确认动作必须携带一次性 grant');
+  assert.equal(await fake.store.getPolicy(), 'deny', '全局策略绝不能被人工确认修改');
+  const original = fake.logs.find((item) => item.id === log.id);
+  assert.equal(original?.pendingOutcome, 'confirmed');
+  assert.equal(original?.status, 'success');
+  assert.equal(original?.steps[0]?.status, 'success');
+  assert.equal(result.logId, log.id);
+  assert.equal(fake.logs.length, 1, '只回写原日志，不追加第二条同状态日志，避免重复卡片与配额双计');
+  assert.equal(fake.logs.filter((item) => item.id !== log.id).length, 0);
+  // 防重放：同一 logId 第二次必须明确报错且不再下发。
+  const replay = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 2000,
+  });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.errorCode, 'E_PENDING_ALREADY_RESOLVED');
+  assert.equal(sent.length, 1);
+  runtime.dispose();
+});
+
+test('人工确认执行：使用 pendingActionArgs 还原动作参数（hvac.temp=24℃）且只下发该动作', async () => {
+  const task = makeConfirmTask();
+  const log = makePendingLog({
+    taskId: task.id,
+    pendingAction: 'hvac.temp',
+    pendingActionArgs: { temperature: 24 },
+  });
+  let capturedDef: { id: string; msgContent?: Record<string, unknown> } | null = null;
+  const { runtime, sent } = makeConfirmRuntime(task, log, {
+    sendCommand: async (def) => {
+      capturedDef = def as { id: string; msgContent?: Record<string, unknown> };
+      return { ok: true, msgId: 'm1' };
+    },
+  });
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(sent.map((item) => item.id), ['hvac.temp']);
+  assert.equal(capturedDef?.id, 'hvac.temp');
+  assert.equal(capturedDef?.msgContent?.cmd_value, 24);
+  runtime.dispose();
+});
+
+test('人工确认执行：approve=false 取消不发任何指令，标记 dismissed 且不可再执行', async () => {
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id });
+  const { fake, runtime, sent } = makeConfirmRuntime(task, log);
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: false,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'skipped');
+  assert.equal(result.pendingOutcome, 'dismissed');
+  assert.equal(sent.length, 0);
+  const original = fake.logs.find((item) => item.id === log.id);
+  assert.equal(original?.pendingOutcome, 'dismissed');
+  assert.equal(original?.status, 'skipped');
+  assert.equal(await fake.store.getPolicy(), 'deny');
+  const replay = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 2000,
+  });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.errorCode, 'E_PENDING_ALREADY_RESOLVED');
+  assert.equal(sent.length, 0);
+  runtime.dispose();
+});
+
+test('人工确认执行：getEpoch 抛错时 fail-closed 拒绝执行且不下发', async () => {
+  resetControlGate();
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id });
+  const { fake, runtime, sent } = makeConfirmRuntime(task, log, {
+    getEpoch: async () => {
+      throw new Error('storage down');
+    },
+  });
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'E_EPOCH');
+  assert.equal(sent.length, 0);
+  assert.equal(fake.logs.length, 1);
+  assert.equal(fake.logs[0]?.status, 'failed');
+  runtime.dispose();
+});
+
+test('人工确认执行：永久禁止动作（summon.*）即使人工确认仍硬拒绝', async () => {
+  resetControlGate();
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id, pendingAction: 'summon.forward' });
+  const { fake, runtime, sent } = makeConfirmRuntime(task, log, { policy: 'all' });
+  const result = await runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'forbidden');
+  assert.equal(sent.length, 0);
+  assert.equal(fake.logs.find((item) => item.id === log.id)?.pendingOutcome, 'confirmed');
+  runtime.dispose();
+});
+
+test('人工确认执行：uid/vin 归属不匹配、过期日志均明确报错且不下发', async () => {
+  resetControlGate();
+  const task = makeConfirmTask();
+  const log = makePendingLog({ taskId: task.id });
+  const uidMismatch = makeConfirmRuntime(task, log, { sessionUid: 'uid_other' });
+  const r1 = await uidMismatch.runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.errorCode, 'E_UID_MISMATCH');
+  assert.equal(uidMismatch.sent.length, 0);
+  uidMismatch.runtime.dispose();
+
+  const vinMismatch = makeConfirmRuntime(task, log, { linkVin: 'VIN_OTHER_0001' });
+  const r2 = await vinMismatch.runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: log.id,
+    approve: true,
+    now: NOW + 1000,
+  });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.errorCode, 'E_VIN_MISMATCH');
+  assert.equal(vinMismatch.sent.length, 0);
+  vinMismatch.runtime.dispose();
+
+  const expiredLog = makePendingLog({
+    taskId: task.id,
+    createdAt: NOW - SCHEDULE_PENDING_CONFIRM_TTL_MS - 1,
+  });
+  const expired = makeConfirmRuntime(task, expiredLog);
+  const r3 = await expired.runtime.confirmPendingAction({
+    taskId: task.id,
+    logId: expiredLog.id,
+    approve: true,
+    now: NOW,
+  });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.errorCode, 'E_PENDING_EXPIRED');
+  assert.equal(expired.sent.length, 0);
+  assert.equal(
+    expired.fake.logs.find((item) => item.id === expiredLog.id)?.pendingOutcome,
+    'expired',
+  );
+  expired.runtime.dispose();
 });
 
 test('静态边界：schedule-runtime 与规则引擎不 import native-schedule', () => {

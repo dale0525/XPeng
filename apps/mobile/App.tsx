@@ -5,13 +5,30 @@
  * 切换即可，省掉一整套导航容器。快捷指令配置存在原生 SharedPreferences 里。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, Linking, Pressable, Share, StatusBar, Text, View } from 'react-native';
+import { AppState, Linking, Modal, Pressable, Share, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { UserProfile, Vehicle, VehicleStatus } from '@xpeng/protocol/src/vehicles';
 import { vehicleModelLabel } from '@xpeng/protocol/src/vehicle-model';
 import { SHIFT_STATE_PARK } from '@xpeng/protocol/src/proximity';
 import { COMMANDS } from '@xpeng/protocol/src/commands';
 import { carLink, type LinkState } from './src/core/car';
+import { LIGHT_COLORS, DARK_COLORS } from './src/core/colors';
+import { runPileCommand } from './src/core/pile';
+import {
+  bumpScheduleEpoch,
+  getBoundPileMac,
+  getScheduleTask,
+  listScheduleLogs,
+} from './src/core/schedule-store';
+import { consumePendingDeepLink, type SchedulePendingDeepLink } from './src/core/native-schedule';
+import { isPendingConfirmationLogValid } from './src/ui/schedule/schedule-ui-model';
+import {
+  ensureScheduleRuntime,
+  getScheduleRuntime,
+  setScheduleStatusProvider,
+  setScheduleVehicleProvider,
+  syncScheduleAlarms,
+} from './src/core/schedule-task';
 import {
   clearWidgetSnapshot,
   invalidateVehicleCache,
@@ -110,6 +127,7 @@ import { exitSummon } from './src/core/summon';
 import { DEFAULT_CUSTOM_COMMAND_IDS, effectiveWidgetQuickCommands, parseQuickCommands, type CustomCommandId } from './src/core/quick-commands';
 import { BottomNav, OfflineBanner, TopBar, type TabKey } from './src/ui/components';
 import { SpinnerIcon } from './src/ui/atoms';
+import { Icon } from './src/ui/icons';
 import { ControlScreen } from './src/ui/screens/Control';
 import { ClimateControlSheet } from './src/ui/screens/ClimateControlSheet';
 import { BodySecuritySheet } from './src/ui/screens/BodySecuritySheet';
@@ -496,6 +514,16 @@ const aiController = createAiController({
   currentSsid: () => bleLink.currentWifiSsid(),
   getSuppression: () => bleLink.suppression,
   getFrequentPlaces: () => bleLink.suppression.places,
+  // 蓝牙私桩：与定时任务共用同一份常用私桩绑定与 runPileCommand 执行器。
+  getBoundPileMac: () => getBoundPileMac(),
+  pileRunner: (request) =>
+    runPileCommand({
+      mac: request.mac,
+      action: request.action,
+      auth: request.auth,
+      boundPileMac: request.boundPileMac ?? null,
+      ...(request.now !== undefined ? { now: request.now } : {}),
+    }),
 });
 
 /** 把真实 updater.state 折叠成弹窗底栏可渲染的 phase（ready/downloading/installing/failed）。 */
@@ -695,10 +723,24 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   const [bodySection, setBodySection] = useState<'doors' | 'security'>('doors');
   /** 组件尾门一次性确认标记是否拉起主 App 的确认抽屉（W5 `TrunkConfirmSheet`）。 */
   const [widgetTrunkConfirmVisible, setWidgetTrunkConfirmVisible] = useState(false);
+  /** 定时任务通知深链（confirm/logId）拉起的待人工确认层。 */
+  const [pendingScheduleLink, setPendingScheduleLink] = useState<
+    (SchedulePendingDeepLink & { taskTitle?: string }) | null
+  >(null);
+  /** 递增后通知 Assistant 页切到「定时任务」页签。 */
+  const [openScheduleSignal, setOpenScheduleSignal] = useState(0);
+  const [openLogsSignal, setOpenLogsSignal] = useState(0);
+  const [pendingScheduleBusy, setPendingScheduleBusy] = useState(false);
+  const [pendingScheduleError, setPendingScheduleError] = useState<string | null>(null);
+  const stagedScheduleLinksRef = useRef<SchedulePendingDeepLink[]>([]);
+  const deepLinkSeqRef = useRef(0);
+  const deepLinkProcessingRef = useRef(false);
+  const processStagedLinksRef = useRef<() => Promise<void>>(async () => {});
   const [remoteViewVisible, setRemoteViewVisible] = useState(false);
   const [summonVisible, setSummonVisible] = useState(false);
   const [unsupported, setUnsupported] = useState<string | null>(null);
   const [theme, setTheme, scheme] = useThemeMode();
+  const warningPalette = scheme === 'dark' ? DARK_COLORS : LIGHT_COLORS;
   const [proximityEnabled, setProximityEnabled] = useState(false);
   // 「本车蓝牙数字钥匙」总开关的当前车生效值（由 effectiveBleEnabled 决定，切车时刷新）。
   // null = 尚未读到（冷启动占位），避免初值 false 把「未知」误渲染成「已关闭」短闪。
@@ -1429,10 +1471,19 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.uid = uid;
       aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
       aiController.onVehicleChanged(next.vin);
+      if (previousVin && previousVin !== next.vin) {
+        setPendingScheduleLink(null);
+        setPendingScheduleError(null);
+        setPendingScheduleBusy(false);
+        deepLinkSeqRef.current += 1;
+        resetV3Materials('vehicle_change');
+        void bumpScheduleEpoch('vehicle_switch')
+          .then(() => syncScheduleAlarms())
+          .catch(() => {});
+      }
       setVehiclePickerVisible(false);
       setStatus(demo.getStatus());
       setActiveVehicle(next.vin);
-      if (previousVin && previousVin !== next.vin) resetV3Materials('vehicle_change');
       setLink('online');
       setLatency(42);
       return;
@@ -1480,6 +1531,16 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     aiRuntimeContext.isOwner = profile !== null && profile.type === 1;
     // 切车即隔离 AI 会话：清空上一辆车的对话/步骤/挂起确认（同 VIN 早退分支已在上面 return）。
     aiController.onVehicleChanged(next.vin);
+    if (previousVin && previousVin !== next.vin) {
+      setPendingScheduleLink(null);
+      setPendingScheduleError(null);
+      setPendingScheduleBusy(false);
+      deepLinkSeqRef.current += 1;
+      // 切车撤销全部定时任务在途授权，并刷新原生闹钟。
+      void bumpScheduleEpoch('vehicle_switch')
+        .then(() => syncScheduleAlarms())
+        .catch(() => {});
+    }
     // 体检快照：切车即把后续诊断行（cap/cloudcap/状态刷新/车控）归到新车的哈希桶；
     // unsupported 车型异步补一次云端钥匙元数据概况（只读白名单、节流、静默不阻断）。
     setActiveVehicle(next.vin);
@@ -1958,6 +2019,10 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
   useEffect(() => {
     const prevSessionKind = prevSessionKindRef.current;
     prevSessionKindRef.current = session.kind;
+    if (session.kind === 'active') {
+      // 会话就绪后全量同步当前账号的定时任务闹钟（loading 阶段不得触发清空）。
+      void syncScheduleAlarms().catch(() => {});
+    }
     if (session.kind !== 'active') {
       // 冷启动/会话恢复中的瞬态（loading）不拆 BLE：此时会话还没确定，拆了会与随后
       // 恢复出的真实车辆切车形成「关蓝牙→开蓝牙」抖动（2026-12-20 12:32:36 实测
@@ -2002,6 +2067,15 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.remoteStartRemainingSec = null;
       // 登出/登录失效：完整隔离 AI 会话（清空对话、挂起确认与步骤，等同 clear('logout') 语义）。
       aiController.reset();
+      setPendingScheduleLink(null);
+      setPendingScheduleError(null);
+      setPendingScheduleBusy(false);
+      stagedScheduleLinksRef.current = [];
+      deepLinkSeqRef.current += 1;
+      // 登出撤销全部定时任务在途授权，并刷新原生闹钟。
+      void bumpScheduleEpoch('logout')
+        .then(() => syncScheduleAlarms())
+        .catch(() => {});
       // 登出/失效同时关闭 AI 配置弹窗，避免重登/换号后弹窗仍浮在屏幕之上。
       setAiConfigSheetVisible(false);
       // 登出：把内存里的远程启动窗口/模拟覆盖清掉（按车持久化保留，重登后由 hydrate 恢复）。
@@ -2085,6 +2159,14 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
       aiRuntimeContext.uid = null;
       aiRuntimeContext.isOwner = false;
       aiController.reset();
+      setPendingScheduleLink(null);
+      setPendingScheduleError(null);
+      setPendingScheduleBusy(false);
+      stagedScheduleLinksRef.current = [];
+      deepLinkSeqRef.current += 1;
+      void bumpScheduleEpoch('logout')
+        .then(() => syncScheduleAlarms())
+        .catch(() => {});
       profileRef.current = null;
       setCloudOfflineFlag(false);
       setVehicleLoadFailure(null);
@@ -2231,6 +2313,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         retryVehicleLoad(true);
         // 回到前台补一次组件重画：后台期间组件上的「执行中…」可能已经过期。
         void native.refreshWidgets().catch(() => 0);
+        // 回前台兜底全量同步定时任务闹钟（与原生 AlarmManager 对齐）。
+        void syncScheduleAlarms().catch(() => {});
       }
     });
     return () => sub.remove();
@@ -2315,6 +2399,234 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
     setWidgetTrunkConfirmVisible(false);
     void native.storageSet(StorageKey.widgetPendingConfirm, '').catch(() => {});
   }, []);
+
+  /** 定时任务运行时装配：注入实时车辆/状态 provider，并保证无头/前台共用同一 runtime。 */
+  useEffect(() => {
+    setScheduleVehicleProvider((preferred) => {
+      const current = vehicleRef.current;
+      if (!current) return null;
+      if (preferred?.vin && preferred.vin !== current.vin) return null;
+      if (
+        preferred?.uid &&
+        aiRuntimeContext.uid !== null &&
+        String(preferred.uid) !== String(aiRuntimeContext.uid)
+      ) {
+        return null;
+      }
+      return {
+        vehicle: current,
+        vehicleTypeCode: current.vehicleTypeCode,
+        function: current.function,
+        status: aiRuntimeContext.status,
+        uid: aiRuntimeContext.uid,
+        isOwner: aiRuntimeContext.isOwner,
+      };
+    });
+    setScheduleStatusProvider(() => aiRuntimeContext.status);
+    ensureScheduleRuntime();
+    return () => {
+      setScheduleVehicleProvider(null);
+      setScheduleStatusProvider(null);
+    };
+  }, []);
+
+  /**
+   * 定时任务通知深链（confirm/logId）：冷/热启动、回前台与 Linking 事件均循环排空原生收件箱。
+   * 未登录时先暂存队列，登录并加载车辆后继续处理；confirm=false 直接外部触发，
+   * confirm=true 校验任务归属与待确认记录仍有效后拉起人工确认层。
+   */
+  useEffect(() => {
+    let disposed = false;
+    const readActive = (): { uid: string } | null => {
+      const current = sessionStore.current;
+      return current.kind === 'active' ? { uid: String(current.session.uid) } : null;
+    };
+    const readVin = (): string => vehicleRef.current?.vin ?? carLink.vin ?? '';
+    const stillSame = (uid: string, vin: string): boolean => {
+      const current = sessionStore.current;
+      return (
+        current.kind === 'active' &&
+        String(current.session.uid) === uid &&
+        readVin() === vin
+      );
+    };
+    const processQueue = async (): Promise<void> => {
+      if (disposed || deepLinkProcessingRef.current) return;
+      const active = readActive();
+      const vin = readVin();
+      if (!active || !vin) return;
+      deepLinkProcessingRef.current = true;
+      try {
+        while (!disposed && stagedScheduleLinksRef.current.length > 0) {
+          const sessionNow = readActive();
+          const vinNow = readVin();
+          if (!sessionNow || !vinNow) return;
+          const pending = stagedScheduleLinksRef.current[0]!;
+          const seq = ++deepLinkSeqRef.current;
+          let task = null as Awaited<ReturnType<typeof getScheduleTask>> | null;
+          try {
+            task = await getScheduleTask(pending.taskId);
+          } catch {
+            task = null;
+          }
+          if (disposed || seq !== deepLinkSeqRef.current) return;
+          if (!stillSame(sessionNow.uid, vinNow)) return;
+          if (!task) {
+            stagedScheduleLinksRef.current.shift();
+            if (stillSame(sessionNow.uid, vinNow)) {
+              setNotice('定时任务不存在或已删除，无法处理深链请求');
+            }
+            continue;
+          }
+          if (String(task.uid) !== sessionNow.uid || task.vin !== vinNow) {
+            stagedScheduleLinksRef.current.shift();
+            if (stillSame(sessionNow.uid, vinNow)) {
+              setNotice('当前账号或车辆与任务归属不一致，已拒绝处理深链请求');
+            }
+            continue;
+          }
+          if (!pending.confirm) {
+            stagedScheduleLinksRef.current.shift();
+            let result = null as Awaited<ReturnType<ReturnType<typeof getScheduleRuntime>['triggerExternal']>> | null;
+            try {
+              result = await getScheduleRuntime().triggerExternal({
+                taskId: pending.taskId,
+                token: pending.token,
+              });
+            } catch (error) {
+              if (disposed || seq !== deepLinkSeqRef.current) return;
+              if (stillSame(sessionNow.uid, vinNow)) {
+                setNotice(error instanceof Error ? error.message : '定时任务触发失败');
+              }
+              continue;
+            }
+            if (disposed || seq !== deepLinkSeqRef.current) return;
+            if (!stillSame(sessionNow.uid, vinNow)) continue;
+            setNotice(
+              result?.message ||
+                (result?.ok
+                  ? `定时任务「${task.title}」已触发`
+                  : '定时任务触发失败，请稍后重试'),
+            );
+            if (result?.status === 'needs_confirmation') {
+              setTab('assistant');
+              setOpenScheduleSignal((prev) => prev + 1);
+            }
+            continue;
+          }
+          const logId = pending.logId;
+          if (!logId) {
+            stagedScheduleLinksRef.current.shift();
+            if (stillSame(sessionNow.uid, vinNow)) {
+              setNotice('待确认记录缺少 logId，无法确认执行');
+            }
+            continue;
+          }
+          let logs = [] as Awaited<ReturnType<typeof listScheduleLogs>>;
+          try {
+            logs = await listScheduleLogs();
+          } catch {
+            logs = [];
+          }
+          if (disposed || seq !== deepLinkSeqRef.current) return;
+          if (!stillSame(sessionNow.uid, vinNow)) return;
+          const log = logs.find((item) => item.id === logId);
+          const usable = isPendingConfirmationLogValid(log, pending.taskId, Date.now());
+          stagedScheduleLinksRef.current.shift();
+          if (!usable) {
+            setNotice('待确认操作已过期或已处理，请在定时任务执行记录中查看');
+            setTab('assistant');
+            setOpenScheduleSignal((prev) => prev + 1);
+            setOpenLogsSignal((prev) => prev + 1);
+            continue;
+          }
+          setPendingScheduleError(null);
+          setPendingScheduleBusy(false);
+          setPendingScheduleLink({ ...pending, taskTitle: task.title });
+          return;
+        }
+      } finally {
+        deepLinkProcessingRef.current = false;
+      }
+    };
+    processStagedLinksRef.current = processQueue;
+    const drainPending = async (): Promise<void> => {
+      if (disposed) return;
+      try {
+        let count = 0;
+        while (!disposed && count < 20) {
+          const next = await consumePendingDeepLink();
+          if (!next) break;
+          stagedScheduleLinksRef.current.push(next);
+          count += 1;
+        }
+      } catch {
+        // 原生模块不可用时静默
+      }
+      await processQueue();
+    };
+    void drainPending();
+    const appSub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') void drainPending();
+    });
+    const linkingSub = Linking.addEventListener('url', () => {
+      void drainPending();
+    });
+    return () => {
+      disposed = true;
+      deepLinkSeqRef.current += 1;
+      appSub.remove();
+      linkingSub.remove();
+    };
+  }, []);
+
+  // 登录完成或车辆加载后，继续处理此前因未登录/无车而暂存的深链队列。
+  useEffect(() => {
+    if (session.kind !== 'active' || !vehicle) return;
+    void processStagedLinksRef.current();
+  }, [session.kind === 'active' ? session.session.uid : session.kind, vehicle?.vin]);
+
+  const handlePendingScheduleConfirm = async (approve: boolean): Promise<void> => {
+    const link = pendingScheduleLink;
+    if (!link || !link.logId || pendingScheduleBusy) return;
+    const active = sessionStore.current;
+    const vin = vehicleRef.current?.vin ?? carLink.vin ?? '';
+    if (active.kind !== 'active' || !vin) {
+      setPendingScheduleError('当前未登录或车辆未就绪，无法确认执行');
+      return;
+    }
+    setPendingScheduleBusy(true);
+    setPendingScheduleError(null);
+    const seq = ++deepLinkSeqRef.current;
+    try {
+      const result = await getScheduleRuntime().confirmPendingAction({
+        taskId: link.taskId,
+        logId: link.logId,
+        approve,
+      });
+      if (seq !== deepLinkSeqRef.current) return;
+      const current = sessionStore.current;
+      const sameContext =
+        current.kind === 'active' &&
+        String(current.session.uid) === String(active.session.uid) &&
+        (vehicleRef.current?.vin ?? carLink.vin ?? '') === vin;
+      setPendingScheduleLink(null);
+      if (!sameContext) {
+        setNotice('登录状态或车辆已切换，已刷新定时任务');
+      } else {
+        setNotice(result.message || (approve ? '已确认执行' : '已取消待确认动作'));
+      }
+      setTab('assistant');
+      setOpenScheduleSignal((prev) => prev + 1);
+      setOpenLogsSignal((prev) => prev + 1);
+      void processStagedLinksRef.current();
+    } catch (error) {
+      if (seq !== deepLinkSeqRef.current) return;
+      setPendingScheduleError(error instanceof Error ? error.message : '确认执行失败，请稍后重试');
+    } finally {
+      if (seq === deepLinkSeqRef.current) setPendingScheduleBusy(false);
+    }
+  };
 
   const toggleProximity = (enabled: boolean) => {
     const vin = vehicleRef.current?.vin ?? '';
@@ -3082,6 +3394,8 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
             }}
             onOpenConfig={() => setAiConfigSheetVisible(true)}
             onGoControl={() => setTab('control')}
+            openScheduleSignal={openScheduleSignal}
+            openLogsSignal={openLogsSignal}
           />
         ) : tab === 'settings' ? (
           <SettingsScreen
@@ -3301,6 +3615,98 @@ function Shell({ onOpenAdbPush }: { onOpenAdbPush: () => void }) {
         onClose={closeChangelog}
         onDownload={handleChangelogDownload}
       />
+      <Modal
+        visible={pendingScheduleLink !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!pendingScheduleBusy) void handlePendingScheduleConfirm(false);
+        }}>
+        <View
+          className="flex-1 items-center justify-center px-6"
+          style={{ backgroundColor: 'rgba(0,0,0,0.45)' }}>
+          <View
+            testID="schedule-pending-confirm-layer"
+            className="w-full rounded-xl p-4 gap-3"
+            style={{
+              backgroundColor: warningPalette['warning-container'],
+              borderWidth: 2,
+              borderColor: warningPalette.warning,
+            }}>
+            <View className="flex-row items-center gap-2">
+              <Text
+                className="text-[20px] font-icon"
+                style={{ color: warningPalette['on-warning-container'] }}>
+                {Icon.gpp_maybe}
+              </Text>
+              <Text
+                className="flex-1 text-[16px] font-body font-bold"
+                style={{ color: warningPalette['on-warning-container'] }}>
+                定时任务待人工确认
+              </Text>
+            </View>
+            <Text
+              className="text-[12px] font-body"
+              style={{ color: warningPalette['on-warning-container'] }}>
+              {pendingScheduleLink
+                ? `${pendingScheduleLink.taskTitle ?? pendingScheduleLink.taskId} 的高敏动作被安全策略拦截，未自动下发车辆。确认后将仅执行这一条待确认动作，不会修改全局安全策略。`
+                : ''}
+            </Text>
+            {pendingScheduleLink?.logId ? (
+              <Text
+                className="text-[11px] font-label tabular-nums"
+                style={{ color: warningPalette['on-warning-container'] }}>
+                {`关联执行记录：${pendingScheduleLink.logId}`}
+              </Text>
+            ) : null}
+            {pendingScheduleError ? (
+              <Text
+                className="text-[11px] font-label"
+                style={{ color: warningPalette['on-warning-container'] }}>
+                {pendingScheduleError}
+              </Text>
+            ) : null}
+            <View className="flex-row gap-2.5 pt-1">
+              <Pressable
+                testID="schedule-pending-confirm-cancel"
+                onPress={() => void handlePendingScheduleConfirm(false)}
+                disabled={pendingScheduleBusy}
+                accessibilityRole="button"
+                accessibilityLabel="取消待确认动作"
+                className="flex-1 min-h-[48px] items-center justify-center rounded-md"
+                style={{
+                  borderWidth: 1,
+                  borderColor: warningPalette.warning,
+                  backgroundColor: warningPalette['warning-container'],
+                  opacity: pendingScheduleBusy ? 0.6 : 1,
+                }}>
+                <Text
+                  className="text-[13px] font-label font-semibold"
+                  style={{ color: warningPalette['on-warning-container'] }}>
+                  取消
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="schedule-pending-confirm-execute"
+                onPress={() => void handlePendingScheduleConfirm(true)}
+                disabled={pendingScheduleBusy}
+                accessibilityRole="button"
+                accessibilityLabel="确认执行"
+                className="flex-1 min-h-[48px] items-center justify-center rounded-md"
+                style={{
+                  backgroundColor: warningPalette.warning,
+                  opacity: pendingScheduleBusy ? 0.6 : 1,
+                }}>
+                <Text
+                  className="text-[13px] font-label font-bold"
+                  style={{ color: warningPalette['on-warning'] }}>
+                  {pendingScheduleBusy ? '执行中…' : '确认执行'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

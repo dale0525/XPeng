@@ -20,8 +20,10 @@ import {
   SCHEDULE_MAX_LOGS,
   SCHEDULE_MAX_TOOL_STEPS,
   SCHEDULE_MAX_TOTAL_WAIT_MS,
+  SCHEDULE_PENDING_CONFIRM_TTL_MS,
   normalizePileMac,
   normalizeSchedulePolicy,
+  sanitizeSchedulePendingArgs,
   validateScheduleActionWaits,
   validateScheduleWaitSeconds,
 } from '../packages/protocol/src/schedule-contracts.ts';
@@ -60,6 +62,7 @@ import {
   setBoundPileMac,
   setExternalTriggerConfig,
   setSchedulePolicy,
+  updateScheduleLog,
   verifyExternalTriggerToken,
 } from '../apps/mobile/src/core/schedule-store.ts';
 import {
@@ -1002,6 +1005,71 @@ test('P2-1 saveScheduleTask 禁用或修改动作时撤销该任务在途 grant'
     (error: unknown) =>
       error instanceof ControlGateError && error.code === 'confirmation_required',
   );
+});
+
+test('待确认参数脱敏与日志处置字段：敏感键剔除、长串/深嵌套截断，updateScheduleLog 保留原字段', async () => {
+  const sanitized = sanitizeSchedulePendingArgs({
+    temperature: 24,
+    token: 'drop-me',
+    nested: {
+      password: 'pw',
+      note: 'Bearer ' + 'abc.def',
+      bleNote: 'XPBKTH' + 'ABC123xyz',
+      hash: 'a'.repeat(40),
+    },
+    bleKey: 'drop',
+    link_key: 'drop',
+    sessionKey: 'drop',
+    'hmac-key': 'drop',
+    ssid: 'HomeWifi',
+    list: Array.from({ length: 25 }, (_, index) => index),
+    longText: 'x'.repeat(300),
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.temperature, 24);
+  assert.equal('token' in sanitized, false);
+  assert.equal('bleKey' in sanitized, false);
+  assert.equal('link_key' in sanitized, false);
+  assert.equal('sessionKey' in sanitized, false);
+  assert.equal('hmac-key' in sanitized, false);
+  assert.equal('ssid' in sanitized, false);
+  const nested = sanitized.nested as Record<string, unknown>;
+  assert.equal('password' in nested, false);
+  assert.equal(nested.note, 'Bearer [redacted]');
+  assert.equal(nested.bleNote, '[redacted]');
+  assert.equal(nested.hash, '[redacted]');
+  assert.equal((sanitized.list as unknown[]).length, 20);
+  assert.equal((sanitized.longText as string).length, 200);
+  assert.equal(sanitizeSchedulePendingArgs({ token: 'only-secret' }), undefined);
+  assert.equal(sanitizeSchedulePendingArgs(['array']), undefined);
+
+  const { fake, getNow } = setupStore();
+  const entry = await appendScheduleLog(
+    makeLog({
+      id: 'pending_log_1',
+      status: 'needs_confirmation',
+      pendingAction: 'door.unlock',
+      pendingActionArgs: { temperature: 23, token: 'should-drop' },
+      createdAt: getNow(),
+    }),
+  );
+  assert.deepEqual(entry.pendingActionArgs, { temperature: 23 });
+  const updated = await updateScheduleLog('pending_log_1', {
+    status: 'success',
+    steps: [{ commandId: 'door.unlock', status: 'success' }],
+    pendingOutcome: 'confirmed',
+    pendingResolvedAt: getNow() + 500,
+  });
+  assert.ok(updated);
+  assert.equal(updated.steps[0]?.status, 'success');
+  assert.equal(updated.pendingOutcome, 'confirmed');
+  assert.equal(updated.pendingResolvedAt, getNow() + 500);
+  assert.deepEqual(updated.pendingActionArgs, { temperature: 23 });
+  assert.equal(updated.pendingAction, 'door.unlock');
+  const persisted = JSON.parse(fake.map.get(StorageKey.scheduleLogs) ?? '[]');
+  assert.equal(persisted[0].pendingOutcome, 'confirmed');
+  assert.equal(await updateScheduleLog('missing', { status: 'failed' }), null);
+  assert.ok(SCHEDULE_PENDING_CONFIRM_TTL_MS > 0);
 });
 
 test('P2-2 日志 7 天窗口：旧 createdAt 拒绝落盘、读路径过滤过期记录', async () => {

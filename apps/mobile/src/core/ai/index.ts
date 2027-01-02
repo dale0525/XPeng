@@ -41,6 +41,7 @@ import {
   type NormalizedVehicleContext,
   type RemoteStartExecutionResult,
   type RemoteStartRuntimeConfig,
+  type SchedulePileRunner,
   type VehicleCommandAdapter,
 } from './vehicle-tools.ts';
 
@@ -115,6 +116,12 @@ export interface CreateAiControllerDeps extends ContextToolDeps {
     ): Promise<{ code: number }>;
   };
   remoteStart?: RemoteStartRuntimeConfig;
+  /** 已绑定常用私桩 MAC（用于注册 pile.start/pile.stop 工具与风险分级）。 */
+  boundPileMac?: string | null;
+  /** 实时读取已绑定常用私桩 MAC（优先于静态 boundPileMac）。 */
+  getBoundPileMac?: () => string | null | Promise<string | null>;
+  /** 蓝牙私桩启停执行器（与定时任务共用 runPileCommand）。 */
+  pileRunner?: SchedulePileRunner;
   executeRemoteStart?: (input: {
     vin: string;
     uid: string;
@@ -831,6 +838,9 @@ export function createAiController(deps: CreateAiControllerDeps): AiController {
     ...(executePreparedV2 ? { executePreparedV2 } : {}),
     ...(remoteStart ? { remoteStart } : {}),
     ...(deps.executeRemoteStart ? { executeRemoteStart: deps.executeRemoteStart } : {}),
+    ...(deps.boundPileMac !== undefined ? { boundPileMac: deps.boundPileMac } : {}),
+    ...(deps.getBoundPileMac ? { getBoundPileMac: deps.getBoundPileMac } : {}),
+    ...(deps.pileRunner ? { pileRunner: deps.pileRunner } : {}),
   });
 }
 

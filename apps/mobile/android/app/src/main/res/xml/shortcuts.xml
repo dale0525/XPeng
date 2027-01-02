@@ -4,12 +4,11 @@
     <shortcut
         android:shortcutId="schedule"
         android:enabled="true"
-        android:shortcutShortLabel="@string/app_name"
-        android:shortcutLongLabel="@string/app_name">
+        android:shortcutShortLabel="@string/schedule_shortcut_short_label"
+        android:shortcutLongLabel="@string/schedule_shortcut_long_label">
         <intent
             android:action="android.intent.action.MAIN"
             android:targetPackage="com.logiconsole.xpcarinfo"
             android:targetClass="com.logiconsole.xpcarinfo.MainActivity" />
-        <categories android:name="android.intent.category.LAUNCHER" />
     </shortcut>
 </shortcuts>
