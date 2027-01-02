@@ -7,6 +7,7 @@ import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 import com.logiconsole.xpcarinfo.bridge.AdbShareInbox
+import com.logiconsole.xpcarinfo.schedule.ScheduleDeepLinkInbox
 
 class MainActivity : ReactActivity() {
 
@@ -31,6 +32,7 @@ class MainActivity : ReactActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     AdbShareInbox.handleIntent(this, intent)
+    ScheduleDeepLinkInbox.handleIntent(this, intent)
   }
 
   /**
@@ -38,6 +40,8 @@ class MainActivity : ReactActivity() {
    * `setIntent` 让 `getIntent()` 反映最新 Intent，再交收件箱处理。
    */
   override fun onNewIntent(intent: Intent) {
+    // 先于 super.onNewIntent 入队：避免 RN Linking 先触发而 consumePendingDeepLink 读到 null。
+    ScheduleDeepLinkInbox.handleIntent(this, intent)
     super.onNewIntent(intent)
     setIntent(intent)
     AdbShareInbox.handleIntent(this, intent)

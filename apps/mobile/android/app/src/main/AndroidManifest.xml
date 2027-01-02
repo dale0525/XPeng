@@ -37,6 +37,10 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- 推装期间前台服务类型（Android 14 起必须声明 dataSync 权限与类型）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 定时任务：重启后恢复已注册闹钟；精确闹钟仅用于准点触发，未授权时降级为 inexact，
+         严禁声明 USE_EXACT_ALARM。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <application
       android:name=".MainApplication"
@@ -67,6 +71,16 @@
             <data android:mimeType="application/vnd.android.package-archive" />
             <data android:mimeType="application/octet-stream" />
         </intent-filter>
+        <!-- 定时任务外部连招深链白名单：仅 xpeng://schedule/trigger，由 ScheduleDeepLinkInbox 校验 token。 -->
+        <intent-filter>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="xpeng" android:host="schedule" android:path="/trigger" />
+        </intent-filter>
+        <meta-data
+            android:name="android.app.shortcuts"
+            android:resource="@xml/shortcuts" />
       </activity>
       <!-- 常驻 BLE：App 退到后台后由前台服务抬住进程，GATT 连接随进程存活 -->
       <service
@@ -124,6 +138,23 @@
            3 分钟，正好覆盖一次「建连 + 下发 + 回读」。 -->
       <service
         android:name=".widgets.headless.WidgetHeadlessService"
+        android:exported="false"
+        android:foregroundServiceType="shortService" />
+      <!-- 定时任务：开机后重载闹钟（仅接收系统 BOOT_COMPLETED，不对外暴露）。 -->
+      <receiver
+        android:name=".schedule.ScheduleBootReceiver"
+        android:exported="false">
+        <intent-filter>
+          <action android:name="android.intent.action.BOOT_COMPLETED" />
+        </intent-filter>
+      </receiver>
+      <!-- 定时任务闹钟触发：仅接收本 App AlarmManager PendingIntent。 -->
+      <receiver
+        android:name=".schedule.ScheduleAlarmReceiver"
+        android:exported="false" />
+      <!-- 定时任务无界面执行：shortService 上限 3 分钟，覆盖 90s 任务预算。 -->
+      <service
+        android:name=".schedule.ScheduleHeadlessService"
         android:exported="false"
         android:foregroundServiceType="shortService" />
       <!-- 下载到 cacheDir/updates 的 APK 通过它授权给系统安装器读取 -->

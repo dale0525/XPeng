@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 定时任务静态快捷方式骨架：点击直接拉起主界面，不携带可被伪造的触发参数。 -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="schedule"
+        android:enabled="true"
+        android:shortcutShortLabel="@string/app_name"
+        android:shortcutLongLabel="@string/app_name">
+        <intent
+            android:action="android.intent.action.MAIN"
+            android:targetPackage="com.logiconsole.xpcarinfo"
+            android:targetClass="com.logiconsole.xpcarinfo.MainActivity" />
+        <categories android:name="android.intent.category.LAUNCHER" />
+    </shortcut>
+</shortcuts>
