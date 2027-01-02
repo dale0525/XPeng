@@ -16,17 +16,18 @@ import type {
   AgentControlAuth,
   AiToolName,
   ConfirmationTicket,
-  ControlAuthContext,
   LlmVehicleSnapshot,
 } from '../../../../../packages/protocol/src/ai-contracts.ts';
 import {
   authorizedBleWrite,
   canonicalArgsHash,
   classifyCommandRisk,
+  classifyScheduleRisk,
   consumeControlAuth,
   issueConfirmationTicket,
   revokeConfirmationTicket,
-} from '../../../../../packages/protocol/src/ai-control-gate.ts';
+  type ControlAuthContext,
+} from '@xpeng/protocol/src/ai-control-gate.ts';
 import {
   COMMANDS,
   TEMP_PARK_COMMAND,
@@ -54,6 +55,10 @@ import {
 import type { VehicleStatus } from '../../../../../packages/protocol/src/vehicles.ts';
 import { sendRemoteStart } from '../remote-start-service.ts';
 import { REMOTE_START_WINDOW_MS } from '../remote-start.ts';
+import {
+  normalizePileMac,
+  type ScheduleControlAuth,
+} from '@xpeng/protocol/src/schedule-contracts.ts';
 import type { ToolRegistry, ToolRegistryVehicle } from './tool-registry.ts';
 
 const redactor = createRedactor('ai-vehicle-tools-v1');
@@ -74,6 +79,8 @@ export interface NormalizedVehicleContext {
   statusReceivedAt?: number | null;
   /** 远程启动本地剩余倒计时（秒）；供车况快照投影 remoteStartRemainingSec。 */
   remoteStartRemainingSec?: number | null;
+  /** 已绑定常用私桩 MAC（供 schedule/agent 条件工具注册与私桩执行使用）。 */
+  boundPileMac?: string | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -159,6 +166,9 @@ export function normalizeVehicleContext(
           : null,
     statusReceivedAt,
     remoteStartRemainingSec,
+    boundPileMac: normalizePileMac(
+      (root.boundPileMac ?? raw.boundPileMac) as string | null | undefined,
+    ),
   };
 }
 
@@ -254,6 +264,17 @@ export interface RemoteStartExecutionResult {
   code?: number;
 }
 
+export interface SchedulePileRunnerRequest {
+  mac: string;
+  action: 'start' | 'stop';
+  auth: ControlAuthContext;
+  boundPileMac?: string | null;
+  epoch?: number;
+  now?: number;
+}
+
+export type SchedulePileRunner = (request: SchedulePileRunnerRequest) => Promise<unknown>;
+
 export interface VehicleToolRuntime {
   clock?: () => number;
   commandTimeoutMs?: number;
@@ -274,6 +295,12 @@ export interface VehicleToolRuntime {
     shouldAbort?: () => boolean,
   ) => Promise<{ code: number }>;
   remoteStart?: RemoteStartRuntimeConfig;
+  /** 已绑定常用私桩 MAC（未绑定为 null）。 */
+  boundPileMac?: string | null;
+  /** 异步读取当前已绑定常用私桩 MAC（优先于 boundPileMac）。 */
+  getBoundPileMac?: () => string | null | Promise<string | null>;
+  /** 绑桩私桩执行器（生产默认懒加载 core/pile.runPileCommand；测试可注入 fake）。 */
+  pileRunner?: SchedulePileRunner;
   executeRemoteStart?: (input: {
     vin: string;
     uid: string;
@@ -355,6 +382,301 @@ function sanitizeErrorReason(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const cleaned = redactor.text(raw).replace(/\s+/g, ' ').trim();
   return cleaned || '车控通道异常';
+}
+
+export interface PileErrorDescription {
+  code: string;
+  message: string;
+}
+
+/** 将绑桩私桩错误统一映射为清晰中文提示（供工具层与定时规则执行器复用）。 */
+export function describePileError(
+  error: unknown,
+  action: 'start' | 'stop' = 'start',
+): PileErrorDescription {
+  const record =
+    error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
+  const rawCode =
+    record && typeof record.code === 'string'
+      ? record.code
+      : record && typeof record.name === 'string' && record.name === 'PileCommandError'
+        ? ''
+        : '';
+  const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+  const message = redactor.text(rawMessage).replace(/\s+/g, ' ').trim();
+  const code = rawCode || (/E_[A-Z_]+/.exec(message)?.[0] ?? '');
+  if (code === 'E_BUSY') {
+    return {
+      code,
+      message: '蓝牙私桩正忙，已有私桩操作进行中，请稍后重试',
+    };
+  }
+  if (
+    code === 'E_BLUETOOTH_OFF' ||
+    /bluetooth\s*(is\s*)?off|蓝牙未开启|蓝牙已关闭|E_BLUETOOTH_OFF/i.test(message)
+  ) {
+    return { code: code || 'E_BLUETOOTH_OFF', message: '系统蓝牙未开启，无法连接私桩，请先开启蓝牙' };
+  }
+  if (
+    code === 'E_PERMISSION' ||
+    /permission|权限|BLUETOOTH_CONNECT|not authorized/i.test(message)
+  ) {
+    return {
+      code: code || 'E_PERMISSION',
+      message: '缺少蓝牙权限，无法连接私桩（请授予附近设备/蓝牙权限）',
+    };
+  }
+  if (code === 'E_UNBOUND_PILE') {
+    return {
+      code,
+      message: '尚未绑定常用私桩，请前往「车控 → 连接充电桩」保存常用私桩',
+    };
+  }
+  if (code === 'E_MAC_MISMATCH') {
+    return {
+      code,
+      message: '目标私桩与已绑定常用私桩不一致，请重新绑定常用私桩后再试',
+    };
+  }
+  if (code === 'E_INVALID_MAC') {
+    return {
+      code,
+      message: '私桩蓝牙 MAC 地址格式非法，请重新绑定常用私桩',
+    };
+  }
+  if (
+    code === 'E_OUT_OF_RANGE' ||
+    /不在.*范围|out\s*of\s*range|超出.*范围/i.test(message)
+  ) {
+    return {
+      code: code || 'E_OUT_OF_RANGE',
+      message: '车辆不在蓝牙范围内，请靠近车辆后重试',
+    };
+  }
+  if (code === 'E_TIMEOUT' || /超时|timeout|timed out/i.test(message)) {
+    return {
+      code: code || 'E_TIMEOUT',
+      message: '连接私桩超时，请确认手机靠近车辆与充电桩后重试',
+    };
+  }
+  if (
+    /7f03\s*01|payload\s*=\s*01|unexpected start-charging reply shape|桩拒绝了命令|rejected/i.test(
+      message,
+    ) ||
+    code === 'PILE_REJECTED'
+  ) {
+    return {
+      code: code || 'PILE_REJECTED',
+      message:
+        action === 'stop'
+          ? '充电桩拒绝了停止充电（可能当前未在充电或已停止）'
+          : '充电桩拒绝了启动充电（可能未插枪、已充满或重复启动，请确认车辆与充电枪状态）',
+    };
+  }
+  return {
+    code: code || 'E_PILE',
+    message: message ? `私桩操作失败：${message}` : '私桩操作失败，请稍后重试',
+  };
+}
+
+function loadDefaultPileRunner(): SchedulePileRunner | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('../pile') as {
+      runPileCommand?: (options: {
+        mac: string;
+        action: 'start' | 'stop';
+        auth: ScheduleControlAuth;
+        boundPileMac?: string | null;
+        now?: number;
+      }) => Promise<unknown>;
+    };
+    const run = mod?.runPileCommand;
+    if (typeof run !== 'function') return null;
+    return async (request) => {
+      // pile.ts 的既有后台封装只接受 schedule 鉴权；agent 来源的绑桩动作在此桥接为
+      // 低风险 schedule 上下文（mode=rule / policy=deny 即可执行已绑桩 pile.start/stop），
+      // 不改变上层工具看到的 origin 与审计字段，也绝不后台盲扫。
+      const auth: ScheduleControlAuth =
+        request.auth.origin === 'schedule'
+          ? {
+              ...request.auth,
+              boundPileMac: request.boundPileMac ?? request.auth.boundPileMac ?? null,
+            }
+          : {
+              origin: 'schedule',
+              mode: 'rule',
+              policy: 'deny',
+              uid: request.auth.origin === 'agent' ? request.auth.uid : undefined,
+              vin: request.auth.origin === 'agent' ? request.auth.vin : undefined,
+              epoch: request.epoch,
+              boundPileMac: request.boundPileMac ?? null,
+              taskId: 'agent-pile',
+            };
+      return run({
+        mac: request.mac,
+        action: request.action,
+        auth,
+        boundPileMac: request.boundPileMac ?? null,
+        ...(request.now !== undefined ? { now: request.now } : {}),
+      });
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function executeBoundPileAction(
+  input: ExecuteVehicleActionInput,
+  action: { id: string; label: string; riskLevel: ActionRiskLevel },
+  binding: { uid: string; vin: string },
+  runtime: VehicleToolRuntime,
+  expectedBinding: ExpectedBinding,
+): Promise<VehicleActionOutcome> {
+  const label = action.label;
+  const actionId = action.id;
+  const guard = livenessGuard(runtime, expectedBinding);
+  if (!guard.ok) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      guard.status ?? 'blocked',
+      guard.reason ?? '操作已取消，未下发车辆指令',
+    );
+  }
+  if (!runtime.sendCommand && !runtime.pileRunner && typeof require !== 'function') {
+    return blockedOutcome(actionId, label, action.riskLevel, 'error', '蓝牙私桩通道未就绪');
+  }
+  let boundRaw: string | null | undefined = runtime.boundPileMac ?? runtime.getContext()?.boundPileMac ?? null;
+  if (typeof (input.auth as ScheduleControlAuth | undefined)?.boundPileMac === 'string') {
+    const fromAuth = normalizePileMac((input.auth as ScheduleControlAuth).boundPileMac);
+    if (fromAuth) boundRaw = fromAuth;
+  }
+  if (runtime.getBoundPileMac) {
+    try {
+      const loaded = await runtime.getBoundPileMac();
+      if (loaded) boundRaw = loaded;
+    } catch {
+      // fail-closed below
+    }
+  }
+  const bound = normalizePileMac(boundRaw ?? null);
+  if (!bound) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      'blocked',
+      '尚未绑定常用私桩，请前往「车控 → 连接充电桩」保存常用私桩后再试',
+    );
+  }
+  const rawMac = typeof input.args.mac === 'string' ? input.args.mac.trim() : '';
+  const mac = rawMac ? normalizePileMac(rawMac) : bound;
+  if (!mac) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      'blocked',
+      '私桩蓝牙 MAC 地址格式非法，请重新绑定常用私桩',
+    );
+  }
+  if (mac !== bound) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      'blocked',
+      '目标私桩与已绑定常用私桩不一致，已拒绝执行',
+    );
+  }
+  const originAuth = input.auth;
+  const risk =
+    originAuth && originAuth.origin === 'schedule'
+      ? classifyScheduleRisk(actionId, originAuth.policy ?? 'deny', originAuth.mode, {
+          boundPileMac: bound,
+          mac,
+        })
+      : classifyCommandRisk(actionId, { boundPileMac: bound, mac });
+  if (risk === 'forbidden') {
+    return blockedOutcome(actionId, label, action.riskLevel, 'blocked', '禁止动作：当前私桩动作不在允许范围');
+  }
+  const post = livenessGuard(runtime, expectedBinding);
+  if (!post.ok) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      post.status ?? 'blocked',
+      post.reason ?? '操作已取消，未下发车辆指令',
+    );
+  }
+  if (
+    !originAuth ||
+    (originAuth.origin !== 'agent' && originAuth.origin !== 'schedule')
+  ) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      'blocked',
+      '缺少有效控制鉴权来源，未下发私桩指令',
+    );
+  }
+  const pileAction: 'start' | 'stop' = actionId === 'pile.start' ? 'start' : 'stop';
+  const pileAuth: ControlAuthContext =
+    originAuth.origin === 'schedule'
+      ? {
+          ...originAuth,
+          uid: binding.uid,
+          vin: binding.vin,
+          boundPileMac: bound,
+        }
+      : {
+          ...originAuth,
+          uid: binding.uid,
+          vin: binding.vin,
+        };
+  const runner = runtime.pileRunner ?? loadDefaultPileRunner();
+  if (!runner) {
+    return blockedOutcome(actionId, label, action.riskLevel, 'error', '蓝牙私桩通道未就绪');
+  }
+  try {
+    await runner({
+      mac,
+      action: pileAction,
+      auth: pileAuth,
+      boundPileMac: bound,
+      epoch: expectedBinding.epoch,
+      now: clockOf(runtime),
+    });
+  } catch (error) {
+    const mapped = describePileError(error, pileAction);
+    return blockedOutcome(actionId, label, action.riskLevel, 'rejected', mapped.message, {
+      reason: mapped.message,
+    });
+  }
+  const after = livenessGuard(runtime, expectedBinding);
+  if (!after.ok) {
+    return blockedOutcome(
+      actionId,
+      label,
+      action.riskLevel,
+      after.status ?? 'blocked',
+      after.reason ?? '操作已取消，未确认车辆响应',
+    );
+  }
+  const message = pileAction === 'start' ? '已启动私桩充电' : '已停止私桩充电';
+  return {
+    ok: true,
+    actionId,
+    label,
+    riskLevel: action.riskLevel,
+    status: 'confirmed',
+    message,
+    result: { ok: true, status: 'confirmed', action: actionId, message },
+  };
 }
 
 function rejectionReason(result: VehicleCommandResult): string {
@@ -1481,7 +1803,14 @@ export async function executeVehicleAction(
 ): Promise<VehicleActionOutcome> {
   const { registry, actionId, args, auth, runtime } = input;
   const action = registry.getAction(actionId);
-  const riskFromGate = classifyCommandRisk(actionId);
+  const preCtx = runtime.getContext();
+  const gateBoundPileMac = normalizePileMac(
+    runtime.boundPileMac ??
+      preCtx?.boundPileMac ??
+      (auth && auth.origin === 'schedule' ? auth.boundPileMac : null) ??
+      null,
+  );
+  const riskFromGate = classifyCommandRisk(actionId, { boundPileMac: gateBoundPileMac });
   if (!action) {
     const resolved = registry.resolveControlAction({ commandId: actionId, ...args });
     const label = actionId || '未知动作';
@@ -1519,6 +1848,9 @@ export async function executeVehicleAction(
   const ctx = runtime.getContext();
   if (!ctx || ctx.vin !== input.expectedVin) {
     return blockedOutcome(actionId, label, riskLevel, 'blocked', '当前车辆已变化，已取消本次操作');
+  }
+  if (actionId === 'pile.start' || actionId === 'pile.stop') {
+    return executeBoundPileAction(input, action, binding, runtime, expectedBinding);
   }
   if (!auth || auth.origin !== 'agent') {
     return blockedOutcome(actionId, label, riskLevel, 'blocked', 'AI 车控必须以 agent 来源执行');
