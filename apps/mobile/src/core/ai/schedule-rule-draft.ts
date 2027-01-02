@@ -13,11 +13,12 @@ import {
   normalizePileMac,
   validateScheduleActionWaits,
   type ScheduleAction,
+  type ScheduleActiveTriggerKind,
   type ScheduleGuards,
+  type ScheduleMode,
   type ScheduleNotifyMode,
   type SchedulePolicy,
   type ScheduleTrigger,
-  type ScheduleTriggerKind,
 } from '@xpeng/protocol/src/schedule-contracts.ts';
 import { createRedactor } from '@xpeng/protocol/src/diagnostic-log.ts';
 import {
@@ -25,19 +26,14 @@ import {
   validateTriggerExprJson,
   type ConditionExpr,
   type ScheduleExprErrorCode,
-  type ScheduleTimeTriggerExpr,
   type TriggerExpr,
 } from '@xpeng/protocol/src/schedule-expr.ts';
-import { nextCronTriggerAt, parseCronExpression } from '../../ui/schedule/schedule-cron.ts';
 import {
   createOpenAiClient,
   type OpenAiClient,
   type OpenAiClientDeps,
 } from './openai-client.ts';
-import {
-  buildScheduleDraftSystemPrompt,
-  type ScheduleDraftPromptMode,
-} from './schedule-draft-prompts.ts';
+import { buildScheduleDraftSystemPrompt } from './schedule-draft-prompts.ts';
 
 const draftRedactor = createRedactor('schedule-rule-draft-v1');
 
@@ -87,9 +83,47 @@ export interface ScheduleAgentDraft {
 
 export type ScheduleTaskDraft = ScheduleRuleDraft | ScheduleAgentDraft;
 
+/** T4 显式双模式草稿：以 triggerExpr 为唯一真源，仅在无损等价时附带兼容 trigger。 */
+export interface ScheduleExprRuleDraft {
+  mode: 'rule';
+  title: string;
+  /** 仅当 triggerExpr 为纯单一 time 叶子时无损派生，否则省略（绝不伪造）。 */
+  trigger?: ScheduleTrigger;
+  triggerExpr: TriggerExpr;
+  conditionExpr?: ConditionExpr;
+  actions: ScheduleAction[];
+  guards?: ScheduleGuards;
+  notifyMode: ScheduleNotifyMode;
+  maxDailyRuns: number;
+  cooldownMs: number;
+  risk: ScheduleDraftRisk;
+}
+
+export interface ScheduleExprAgentDraft {
+  mode: 'agent';
+  title: string;
+  /** 仅当 triggerExpr 为纯单一 time 叶子时无损派生，否则省略（绝不伪造）。 */
+  trigger?: ScheduleTrigger;
+  triggerExpr: TriggerExpr;
+  prompt: string;
+  notifyMode: ScheduleNotifyMode;
+  maxDailyRuns: number;
+  cooldownMs: number;
+  risk: ScheduleDraftRisk;
+}
+
+export type ScheduleExprTaskDraft = ScheduleExprRuleDraft | ScheduleExprAgentDraft;
+
 export interface ScheduleDraftSuccess {
   ok: true;
   draft: ScheduleTaskDraft;
+  source: 'deterministic' | 'ai';
+  warnings: string[];
+}
+
+export interface ScheduleExprDraftSuccess {
+  ok: true;
+  draft: ScheduleExprTaskDraft;
   source: 'deterministic' | 'ai';
   warnings: string[];
 }
@@ -102,9 +136,7 @@ export type ScheduleDraftErrorCode =
   | 'ai_failed'
   | ScheduleExprErrorCode;
 
-export interface ScheduleDraftFailure {
-  ok: false;
-  draft: null;
+export interface DraftFailureFields {
   errorCode: ScheduleDraftErrorCode;
   message: string;
   warnings: string[];
@@ -113,7 +145,13 @@ export interface ScheduleDraftFailure {
   path?: string;
 }
 
+export interface ScheduleDraftFailure extends DraftFailureFields {
+  ok: false;
+  draft: null;
+}
+
 export type ScheduleDraftResult = ScheduleDraftSuccess | ScheduleDraftFailure;
+export type ScheduleExprDraftResult = ScheduleExprDraftSuccess | ScheduleDraftFailure;
 
 export interface ScheduleRuleDraftDeps {
   openAiClient?: OpenAiClient;
@@ -132,8 +170,8 @@ export interface ScheduleRuleDraftDeps {
   now?: () => number;
   /** 仅测试/上层可强制跳过确定性解析。 */
   preferAi?: boolean;
-  /** 显式指定草稿模式；缺省由模型根据输入自行选择 rule / agent。 */
-  mode?: ScheduleDraftPromptMode;
+  /** 显式指定 T4 双模式；缺省保持 #64 trigger + guards 兼容契约。 */
+  mode?: ScheduleMode;
 }
 
 interface LazyConfigStore {
@@ -177,13 +215,11 @@ const ALLOWED_TOP_AGENT = new Set([
   'trigger',
   'triggerExpr',
   'prompt',
-  'guards',
   'notifyMode',
   'maxDailyRuns',
   'cooldownMs',
 ]);
 const ALLOWED_ACTION_KEYS = new Set(['commandId', 'args', 'waitSeconds']);
-const ALLOWED_TRIGGER_KEYS = new Set(['kind', 'time', 'expr', 'weekdays', 'windowSeconds']);
 const ALLOWED_GUARD_KEYS = new Set([
   'minBatteryPercent',
   'requireOnline',
@@ -254,99 +290,6 @@ function validateJsonSafeArgs(
     return null;
   }
   return `${path} 含不可序列化值`;
-}
-
-function validateTrigger(raw: unknown): { trigger?: ScheduleTrigger; error?: string } {
-  if (!isPlainRecord(raw)) return { error: '缺少合法 trigger 对象' };
-  for (const key of Object.keys(raw)) {
-    if (!ALLOWED_TRIGGER_KEYS.has(key)) return { error: `trigger 含非法字段：${key}` };
-    if (DANGEROUS_KEYS.has(key)) return { error: `trigger 含非法字段：${key}` };
-  }
-  const kind = raw.kind;
-  if (
-    kind !== 'cron' &&
-    kind !== 'daily' &&
-    kind !== 'workdays' &&
-    kind !== 'weekends' &&
-    kind !== 'custom'
-  ) {
-    return { error: 'trigger.kind 非法（仅允许 cron/daily/workdays/weekends/custom，已停用 once）' };
-  }
-  if (kind === 'cron') {
-    if (raw.time !== undefined || raw.weekdays !== undefined) {
-      return { error: 'cron 触发不能同时提供 time 或 weekdays' };
-    }
-    if (typeof raw.expr !== 'string' || !raw.expr.trim()) {
-      return { error: 'cron 触发必须提供非空 expr（标准 5 段 Cron 表达式）' };
-    }
-    const expr = raw.expr.trim();
-    const parsed = parseCronExpression(expr);
-    if (!parsed.ok) return { error: `trigger.expr 非法：${parsed.message}` };
-    if (nextCronTriggerAt(expr, Date.now()) === null) {
-      return { error: 'trigger.expr 在 8 年内没有可触发时刻' };
-    }
-    let windowSeconds: number | undefined;
-    if (raw.windowSeconds !== undefined) {
-      if (
-        typeof raw.windowSeconds !== 'number' ||
-        !Number.isInteger(raw.windowSeconds) ||
-        raw.windowSeconds < 0 ||
-        raw.windowSeconds > 3600
-      ) {
-        return { error: 'trigger.windowSeconds 必须为 0–3600 的整数' };
-      }
-      windowSeconds = raw.windowSeconds;
-    }
-    const trigger: ScheduleTrigger = {
-      kind: 'cron',
-      expr,
-      ...(windowSeconds !== undefined ? { windowSeconds } : {}),
-    };
-    return { trigger };
-  }
-  if (raw.expr !== undefined) {
-    return { error: '仅 cron 触发允许 expr' };
-  }
-  if (typeof raw.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(raw.time)) {
-    return { error: 'trigger.time 必须为 HH:mm（24 小时制）' };
-  }
-  let weekdays: number[] | undefined;
-  if (raw.weekdays !== undefined) {
-    if (kind !== 'custom') return { error: '仅 custom 触发允许 weekdays' };
-    if (
-      !Array.isArray(raw.weekdays) ||
-      raw.weekdays.length === 0 ||
-      raw.weekdays.length > 7 ||
-      raw.weekdays.some(
-        (day) => typeof day !== 'number' || !Number.isInteger(day) || day < 0 || day > 6,
-      )
-    ) {
-      return { error: 'trigger.weekdays 必须为 0–6 的非空整数数组' };
-    }
-    weekdays = [...new Set(raw.weekdays as number[])];
-  }
-  if (kind === 'custom' && !weekdays) {
-    return { error: 'custom 触发必须提供 weekdays' };
-  }
-  let windowSeconds: number | undefined;
-  if (raw.windowSeconds !== undefined) {
-    if (
-      typeof raw.windowSeconds !== 'number' ||
-      !Number.isInteger(raw.windowSeconds) ||
-      raw.windowSeconds < 0 ||
-      raw.windowSeconds > 3600
-    ) {
-      return { error: 'trigger.windowSeconds 必须为 0–3600 的整数' };
-    }
-    windowSeconds = raw.windowSeconds;
-  }
-  const trigger: ScheduleTrigger = {
-    kind: kind as ScheduleTriggerKind,
-    time: raw.time,
-    ...(weekdays ? { weekdays } : {}),
-    ...(windowSeconds !== undefined ? { windowSeconds } : {}),
-  };
-  return { trigger };
 }
 
 function validateGuards(raw: unknown): { guards?: ScheduleGuards; error?: string } {
@@ -583,13 +526,8 @@ function computeRisk(
 
 const DEFAULT_DRAFT_RETRY_HINT = '请重试，或换一种更明确的说法（例如「每天 7:30 预热车辆」）。';
 
-export interface DraftValidationFailure {
+export interface DraftValidationFailure extends DraftFailureFields {
   ok: false;
-  errorCode: ScheduleDraftErrorCode;
-  message: string;
-  warnings: string[];
-  retryHint: string;
-  path?: string;
 }
 
 function validationFailure(
@@ -609,29 +547,43 @@ function validationFailure(
   };
 }
 
-function findFirstTimeTrigger(expr: TriggerExpr): ScheduleTimeTriggerExpr | null {
-  if (expr.type === 'time') return expr;
-  if (expr.type === 'or' || expr.type === 'and') {
-    for (const child of expr.children) {
-      const found = findFirstTimeTrigger(child);
-      if (found) return found;
-    }
-    return null;
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isPlainRecord(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(',')}}`;
   }
-  if (expr.type === 'not') return findFirstTimeTrigger(expr.child);
-  return null;
+  return JSON.stringify(value);
 }
 
-/** 由 TriggerExpr 派生旧版兼容 trigger（供未接入 triggerExpr 的旧 UI/存量读取路径使用）。 */
-function deriveLegacyTrigger(expr: TriggerExpr): ScheduleTrigger {
-  const leaf = findFirstTimeTrigger(expr);
-  if (!leaf) return { kind: 'daily', time: '00:00' };
+/** 将旧版 trigger 对象规范化为 #73 TriggerExpr 候选（保留未知字段交给 #73 拒绝）。 */
+function legacyTriggerCandidate(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) return raw;
+  return { ...raw, type: 'time' };
+}
+
+/** 仅当 TriggerExpr 本身是纯单一 time 叶子时无损派生旧版 trigger；否则返回 undefined。 */
+function deriveLegacyTrigger(expr: TriggerExpr): ScheduleTrigger | undefined {
+  if (expr.type !== 'time') return undefined;
   return {
-    kind: leaf.kind,
-    ...(leaf.time !== undefined ? { time: leaf.time } : {}),
-    ...(leaf.expr !== undefined ? { expr: leaf.expr } : {}),
-    ...(leaf.weekdays !== undefined ? { weekdays: [...leaf.weekdays] } : {}),
-    ...(leaf.windowSeconds !== undefined ? { windowSeconds: leaf.windowSeconds } : {}),
+    kind: expr.kind,
+    ...(expr.time !== undefined ? { time: expr.time } : {}),
+    ...(expr.expr !== undefined ? { expr: expr.expr } : {}),
+    ...(expr.weekdays !== undefined ? { weekdays: [...expr.weekdays] } : {}),
+    ...(expr.windowSeconds !== undefined ? { windowSeconds: expr.windowSeconds } : {}),
+  };
+}
+
+function triggerToTriggerExpr(trigger: ScheduleTrigger): TriggerExpr {
+  return {
+    type: 'time',
+    kind: trigger.kind as ScheduleActiveTriggerKind,
+    ...(trigger.time !== undefined ? { time: trigger.time } : {}),
+    ...(trigger.expr !== undefined ? { expr: trigger.expr } : {}),
+    ...(trigger.weekdays !== undefined ? { weekdays: [...trigger.weekdays] } : {}),
+    ...(trigger.windowSeconds !== undefined ? { windowSeconds: trigger.windowSeconds } : {}),
   };
 }
 
@@ -639,17 +591,19 @@ export interface ValidateScheduleDraftOptions {
   boundPileMac?: string | null;
   /** AI 助手模式未输出润色 prompt 时的回退（使用用户原始输入）。 */
   fallbackPrompt?: string;
+  /** 旧 #64 兼容路径要求必须能无损派生 trigger（供现存编辑器直接消费）。 */
+  requireLegacyTrigger?: boolean;
 }
 
 export function validateScheduleDraft(
   raw: unknown,
   options: ValidateScheduleDraftOptions = {},
 ):
-  | { ok: true; draft: ScheduleTaskDraft; warnings: string[] }
+  | { ok: true; draft: ScheduleExprTaskDraft; warnings: string[] }
   | DraftValidationFailure {
   const warnings: string[] = [];
   if (!isPlainRecord(raw)) {
-    return validationFailure('schema_invalid', '生成结果不是合法对象，请重试');
+    return validationFailure('schema_invalid', '生成结果不是合法对象，请重试', []);
   }
   const mode = raw.mode;
   if (mode !== 'rule' && mode !== 'agent') {
@@ -661,6 +615,28 @@ export function validateScheduleDraft(
       'AI 助手模式禁止附加 conditionExpr（前端限制条件仅属于固定规则模式）',
       ['AI 助手模式不允许 conditionExpr'],
       '请移除 conditionExpr，仅保留合法 triggerExpr 与不超过 800 字的 prompt 后重试',
+      '$.conditionExpr',
+    );
+  }
+  if (mode === 'agent' && Object.prototype.hasOwnProperty.call(raw, 'guards')) {
+    return validationFailure(
+      'schema_invalid',
+      'AI 助手模式禁止附加 guards（旧版前端守卫仅属于固定规则模式）',
+      ['AI 助手模式不允许 guards'],
+      '请移除 guards，仅保留合法 triggerExpr 与不超过 800 字的 prompt 后重试',
+      '$.guards',
+    );
+  }
+  if (
+    options.requireLegacyTrigger &&
+    mode === 'rule' &&
+    Object.prototype.hasOwnProperty.call(raw, 'conditionExpr')
+  ) {
+    return validationFailure(
+      'schema_invalid',
+      '旧版兼容模式不支持 conditionExpr（现存编辑器仅消费 trigger + guards）',
+      ['旧版兼容模式不允许 conditionExpr'],
+      '请改用 guards 承载限制条件，或显式传入 mode: "rule" 使用完整 TriggerExpr 契约后重试',
       '$.conditionExpr',
     );
   }
@@ -676,17 +652,18 @@ export function validateScheduleDraft(
       );
     }
   }
-  const title =
-    typeof raw.title === 'string' && raw.title.trim()
-      ? raw.title.trim().slice(0, 80)
-      : mode === 'rule'
-        ? '定时车控任务'
-        : 'AI 定时任务';
-  if (title.length > 80) {
-    return validationFailure('schema_invalid', 'title 超过 80 字', warnings, '请将 title 精简到 80 字以内后重试', '$.title');
+  const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
+  if (rawTitle.length > 80) {
+    return validationFailure(
+      'schema_invalid',
+      'title 超过 80 字',
+      ['title 过长'],
+      '请将 title 精简到 80 字以内后重试',
+      '$.title',
+    );
   }
-  let legacyTrigger: ScheduleTrigger | undefined;
-  let triggerExpr: TriggerExpr | undefined;
+  const title = rawTitle || (mode === 'rule' ? '定时车控任务' : 'AI 定时任务');
+  let explicitTriggerExpr: TriggerExpr | undefined;
   if (raw.triggerExpr !== undefined) {
     const exprResult = validateTriggerExprJson(raw.triggerExpr);
     if (!exprResult.ok) {
@@ -698,22 +675,23 @@ export function validateScheduleDraft(
         `$.triggerExpr${exprResult.path === '$' ? '' : exprResult.path.slice(1)}`,
       );
     }
-    triggerExpr = exprResult.value;
+    explicitTriggerExpr = exprResult.value;
   }
+  let legacyTriggerExpr: TriggerExpr | undefined;
   if (raw.trigger !== undefined) {
-    const triggerResult = validateTrigger(raw.trigger);
-    if (!triggerResult.trigger) {
+    const exprResult = validateTriggerExprJson(legacyTriggerCandidate(raw.trigger));
+    if (!exprResult.ok) {
       return validationFailure(
-        'schema_invalid',
-        triggerResult.error ?? 'trigger 非法',
-        triggerResult.error ? [triggerResult.error] : [],
-        '请修正 trigger 字段（仅支持 daily/workdays/weekends/custom/cron，禁止一次性触发）后重试',
-        '$.trigger',
+        exprResult.code,
+        `trigger 非法：${exprResult.message}`,
+        [`${exprResult.path}: ${exprResult.message}`],
+        exprResult.retryHint,
+        `$.trigger${exprResult.path === '$' ? '' : exprResult.path.slice(1)}`,
       );
     }
-    legacyTrigger = triggerResult.trigger;
+    legacyTriggerExpr = exprResult.value;
   }
-  if (!legacyTrigger && !triggerExpr) {
+  if (!explicitTriggerExpr && !legacyTriggerExpr) {
     return validationFailure(
       'schema_invalid',
       '缺少合法 triggerExpr 或 trigger',
@@ -722,7 +700,30 @@ export function validateScheduleDraft(
       '$.triggerExpr',
     );
   }
-  const trigger = legacyTrigger ?? deriveLegacyTrigger(triggerExpr!);
+  if (
+    explicitTriggerExpr &&
+    legacyTriggerExpr &&
+    canonicalJson(explicitTriggerExpr) !== canonicalJson(legacyTriggerExpr)
+  ) {
+    return validationFailure(
+      'schema_invalid',
+      'trigger 与 triggerExpr 语义不一致，禁止同时提交矛盾的双份触发器',
+      ['trigger 与 triggerExpr 冲突'],
+      '请只保留 triggerExpr（或确保 trigger 与 triggerExpr 完全等价）后重试',
+      '$.trigger',
+    );
+  }
+  const triggerExpr = explicitTriggerExpr ?? legacyTriggerExpr!;
+  const derivedTrigger = deriveLegacyTrigger(triggerExpr);
+  if (options.requireLegacyTrigger && !derivedTrigger) {
+    return validationFailure(
+      'schema_invalid',
+      '当前兼容模式仅支持单一时间触发，复杂表达式请显式指定 mode',
+      ['非单一时间触发'],
+      '请改用单一 time 触发器，或显式传入 mode: "rule" / "agent" 使用完整 TriggerExpr 契约后重试',
+      '$.triggerExpr',
+    );
+  }
   let conditionExpr: ConditionExpr | undefined;
   if (mode === 'rule' && raw.conditionExpr !== undefined) {
     const condResult = validateConditionExprJson(raw.conditionExpr);
@@ -737,7 +738,7 @@ export function validateScheduleDraft(
     }
     conditionExpr = condResult.value;
   }
-  const guardsResult = validateGuards(raw.guards);
+  const guardsResult = mode === 'rule' ? validateGuards(raw.guards) : {};
   if (guardsResult.error) {
     return validationFailure(
       'schema_invalid',
@@ -802,11 +803,11 @@ export function validateScheduleDraft(
       );
     }
     const risk = computeRisk('rule', actionsResult.actions, boundPileMac);
-    const draft: ScheduleRuleDraft = {
+    const draft: ScheduleExprRuleDraft = {
       mode: 'rule',
       title,
-      trigger,
-      ...(triggerExpr ? { triggerExpr } : {}),
+      ...(derivedTrigger ? { trigger: derivedTrigger } : {}),
+      triggerExpr,
       ...(conditionExpr ? { conditionExpr } : {}),
       actions: actionsResult.actions,
       ...(guardsResult.guards && Object.keys(guardsResult.guards).length > 0
@@ -860,15 +861,12 @@ export function validateScheduleDraft(
     );
   }
   const risk = computeRisk('agent', null, boundPileMac);
-  const draft: ScheduleAgentDraft = {
+  const draft: ScheduleExprAgentDraft = {
     mode: 'agent',
     title,
-    trigger,
-    ...(triggerExpr ? { triggerExpr } : {}),
+    ...(derivedTrigger ? { trigger: derivedTrigger } : {}),
+    triggerExpr,
     prompt,
-    ...(guardsResult.guards && Object.keys(guardsResult.guards).length > 0
-      ? { guards: guardsResult.guards }
-      : {}),
     notifyMode,
     maxDailyRuns,
     cooldownMs,
@@ -880,7 +878,7 @@ export function validateScheduleDraft(
 export function parseScheduleDraftJson(
   text: string,
   options: ValidateScheduleDraftOptions = {},
-): { ok: true; draft: ScheduleTaskDraft; warnings: string[] } | DraftValidationFailure {
+): { ok: true; draft: ScheduleExprTaskDraft; warnings: string[] } | DraftValidationFailure {
   let rawText = typeof text === 'string' ? text.trim() : '';
   if (!rawText) {
     return validationFailure(
@@ -1041,7 +1039,11 @@ function buildDeterministicDraft(
 ): ScheduleTaskDraft | null {
   const text = input.trim();
   if (!text) return null;
-  if (/如果|假如|当|低于|高于|小于|大于|超过|根据|天气|检测到|之后|否则|每分钟|每隔|每月|每年|每小时|每\s*\d+\s*(?:分钟|小时|天)|\d+\s*[号日]|cron/i.test(text)) {
+  if (
+    /如果|假如|当|低于|高于|小于|大于|超过|根据|天气|检测到|之后|否则|或|且|并且|同时|仅在|除非|未锁|没锁|不在|在家|附近|离车|靠近|离开|闭锁|解锁后|蓝牙|wi-?fi|手机|电量|充电中|在充电|开始充电|停止充电|分钟内|外部|连招|哨兵|胎压|下雨|下雪|车门|尾门|每分钟|每隔|每月|每年|每小时|每\s*\d+\s*(?:分钟|小时|天)|\d+\s*[号日]|cron/i.test(
+      text,
+    )
+  ) {
     return null;
   }
   const trigger = parseChineseTrigger(text);
@@ -1052,13 +1054,14 @@ function buildDeterministicDraft(
     mode: 'rule',
     title: text.slice(0, 40),
     trigger,
+    triggerExpr: triggerToTriggerExpr(trigger),
     actions,
     notifyMode: actions.some((action) => action.commandId === 'notify') ? 'every' : 'failure_only',
     maxDailyRuns: 1,
     cooldownMs: SCHEDULE_DEFAULT_COOLDOWN_MS,
   };
   const validated = validateScheduleDraft(raw, options);
-  return validated.ok ? validated.draft : null;
+  return validated.ok ? (validated.draft as ScheduleTaskDraft) : null;
 }
 
 function failure(
@@ -1069,23 +1072,26 @@ function failure(
   path?: string,
 ): ScheduleDraftFailure {
   return {
-    ok: false,
+    ...validationFailure(errorCode, message, warnings, retryHint, path),
     draft: null,
-    errorCode,
-    message,
-    warnings,
-    retryHint,
-    ...(path !== undefined ? { path } : {}),
   };
 }
 
 /**
  * 一句话生成规则/AI 草稿；不访问任何存储、不写库，失败时绝不返回损坏草稿。
  */
+export function draftScheduleTask(
+  input: string,
+  deps: ScheduleRuleDraftDeps & { mode: ScheduleMode },
+): Promise<ScheduleExprDraftResult>;
+export function draftScheduleTask(
+  input: string,
+  deps?: ScheduleRuleDraftDeps & { mode?: undefined },
+): Promise<ScheduleDraftResult>;
 export async function draftScheduleTask(
   input: string,
   deps: ScheduleRuleDraftDeps = {},
-): Promise<ScheduleDraftResult> {
+): Promise<ScheduleDraftResult | ScheduleExprDraftResult> {
   const text = typeof input === 'string' ? input.trim() : '';
   if (!text) {
     return failure('schema_invalid', '请先输入一句话描述定时任务，例如「每天 7:30 预热车辆」');
@@ -1104,8 +1110,9 @@ export async function draftScheduleTask(
   const options: ValidateScheduleDraftOptions = {
     boundPileMac: deps.boundPileMac ?? null,
     fallbackPrompt: text,
+    requireLegacyTrigger: deps.mode === undefined,
   };
-  if (!deps.preferAi && !deps.mode) {
+  if (!deps.preferAi && deps.mode !== 'agent') {
     const deterministic = buildDeterministicDraft(text, options);
     if (deterministic) {
       return { ok: true, draft: deterministic, source: 'deterministic', warnings: [] };
@@ -1183,6 +1190,7 @@ export async function draftScheduleTask(
       `模型返回了 ${parsed.draft.mode} 模式，与请求的 ${deps.mode} 模式不一致`,
       ['模式不匹配'],
       `请重试，并严格按请求的 ${deps.mode} 模式输出 JSON`,
+      '$.mode',
     );
   }
   return { ok: true, draft: parsed.draft, source: 'ai', warnings: parsed.warnings };
