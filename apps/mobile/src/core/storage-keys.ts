@@ -69,6 +69,24 @@ export const StorageKey = {
   healthSnapshotIndex: 'diag.health.index',
   /** 体检快照的安装级稳定盐（首次生成 32 位 hex，永不出现在报告/日志）。 */
   healthSnapshotSalt: 'diag.health.salt',
+  /** 已绑定的常用私桩蓝牙 MAC（规范化大写冒号分隔）；未绑定则定时启停私桩 fail-closed。 */
+  pileMac: 'pile.mac',
+  /** 定时任务三档高敏安全策略：deny / rules_only / all；缺失或非法回落 deny。 */
+  schedulePolicy: 'schedule.policy',
+  /** 定时任务规则列表 JSON（固定规则与 AI 任务）。 */
+  scheduleTasks: 'schedule.tasks',
+  /** 定时任务执行记录环 JSON（≤200 条、≤7 天，脱敏白名单）。 */
+  scheduleLogs: 'schedule.logs',
+  /** 槽位幂等表 JSON（taskId + slot + vin → 已认领时间，防 Doze 恢复重复补发）。 */
+  scheduleSlots: 'schedule.slots',
+  /** 外部触发开关与本地安全 token JSON。 */
+  scheduleExternalTrigger: 'schedule.externalTrigger',
+  /** 当前账号/车辆代次 epoch；切车/登出递增使旧授权立即失效。 */
+  scheduleEpoch: 'schedule.epoch',
+  /** 已撤销的定时任务授权 ID 列表（持久化撤销记录）。 */
+  scheduleRevocations: 'schedule.revocations',
+  /** 持久化的定时任务授权快照（跨重启审计/撤销用）。 */
+  scheduleGrants: 'schedule.grants',
 } as const;
 
 /** 靠近判距里按车分桶的三类配置。 */

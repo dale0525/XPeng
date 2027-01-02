@@ -32,5 +32,8 @@ export * from './geo.ts';
 // AI 车控助手共享契约与安全闸（Issue #35）。
 export * from './ai-contracts.ts';
 export * from './ai-control-gate.ts';
+// 定时任务公共契约（Issue #62）；ControlOrigin / ControlAuthContext 已由 ai-control-gate.ts 扩展含 schedule。
+export * from './schedule-contracts.ts';
+export type { ControlOrigin, ControlAuthContext } from './ai-control-gate.ts';
 export * from './llm-status-projection.ts';
 export * from './ai-config.ts';

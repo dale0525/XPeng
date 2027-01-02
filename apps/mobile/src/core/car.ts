@@ -37,7 +37,11 @@ import {
 import { sessionStore } from './session';
 import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
 import { assertControlAllowed } from '@xpeng/protocol/src/ai-control-gate';
-import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
+import type { ControlAuthContext as BaseControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
+import type { ScheduleControlAuth } from '@xpeng/protocol/src/schedule-contracts';
+
+/** 云端指令鉴权上下文：兼容既有 human / agent，并透传定时任务 schedule。 */
+type ControlAuthContext = BaseControlAuthContext | ScheduleControlAuth;
 import {
   downlinkLogLine,
   downlinkReasonText,
@@ -478,11 +482,15 @@ class CarLink {
     timeoutMs = 20_000,
     auth: ControlAuthContext = { origin: 'human' },
   ): Promise<CommandResult> {
-    if (auth.origin === 'agent') {
+    if (auth.origin !== 'human') {
       try {
+        const scheduleAuth = auth.origin === 'schedule' ? auth : null;
         assertControlAllowed(auth, def.id, this.runtime.vin, Date.now(), {
           uid: this.runtime.uid,
           args: def.msgContent,
+          ...(scheduleAuth
+            ? { epoch: scheduleAuth.epoch, boundPileMac: scheduleAuth.boundPileMac }
+            : {}),
         });
       } catch (error) {
         return { msgId: '', ok: false, error: error instanceof Error ? error.message : String(error) };
