@@ -1,0 +1,299 @@
+/**
+ * 定时任务公共契约（Issue #62，Wave 0 前置基座）。
+ *
+ * 纯类型与纯函数常量，零 IO、零运行时依赖：供 `ai-control-gate.ts`、
+ * `apps/mobile/src/core/schedule-store.ts`、`schedule-task-registry.ts`、Sub-2 原生调度
+ * 与 Sub-3 后台运行器共享，Node 单测可直接 import。
+ */
+
+/** 三档高敏安全策略；缺失/非法值一律 fail-closed 回落 `deny`。 */
+export type SchedulePolicy = 'deny' | 'rules_only' | 'all';
+
+export const DEFAULT_SCHEDULE_POLICY: SchedulePolicy = 'deny';
+
+/** 定时任务模式：固定规则或受控 AI。 */
+export type ScheduleMode = 'rule' | 'agent';
+
+/** 后台单次执行预算（ms）：AI 步数/规则步间等待都需落在 75–90s 窗口内。 */
+export const SCHEDULE_BUDGET_MS = 75_000;
+/** 无界面执行容器硬超时（ms）。 */
+export const SCHEDULE_HEADLESS_TIMEOUT_MS = 90_000;
+/** AI 定时任务单次最多工具步数。 */
+export const SCHEDULE_MAX_TOOL_STEPS = 3;
+/** 执行记录最多保留条数。 */
+export const SCHEDULE_MAX_LOGS = 200;
+/** 执行记录保留天数。 */
+export const SCHEDULE_LOG_RETENTION_DAYS = 7;
+/** 同任务默认冷却（ms）。 */
+export const SCHEDULE_DEFAULT_COOLDOWN_MS = 300_000;
+/** 固定规则步间短等待仅允许的秒数。 */
+export const SCHEDULE_ALLOWED_WAIT_SECONDS = [5, 10, 15, 30] as const;
+/** 单规则累计等待上限（ms）。 */
+export const SCHEDULE_MAX_TOTAL_WAIT_MS = 30_000;
+
+/** 规范化安全策略：非法/缺失值 fail-closed 回落 `deny`。 */
+export function normalizeSchedulePolicy(raw: unknown): SchedulePolicy {
+  return raw === 'rules_only' || raw === 'all' || raw === 'deny' ? raw : DEFAULT_SCHEDULE_POLICY;
+}
+
+/** 规范化蓝牙 MAC：严格匹配冒号/短横线/纯 12 位 hex 三种标准格式，输出大写冒号分隔；非法返回 null。 */
+export function normalizePileMac(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const isColon = /^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$/.test(trimmed);
+  const isDash = /^[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}$/.test(trimmed);
+  const isPlain = /^[0-9a-fA-F]{12}$/.test(trimmed);
+  if (!isColon && !isDash && !isPlain) return null;
+  const compact = trimmed.replace(/[:-]/g, '').toUpperCase();
+  return compact
+    .match(/.{2}/g)!
+    .join(':');
+}
+
+/** 单步等待校验结果。 */
+export interface ScheduleWaitValidation {
+  ok: boolean;
+  totalWaitMs: number;
+  reason?: string;
+}
+
+/** 校验单个步间等待秒数：只允许 5 / 10 / 15 / 30 秒。 */
+export function validateScheduleWaitSeconds(waitSeconds: unknown): { ok: boolean; reason?: string } {
+  if (waitSeconds === undefined || waitSeconds === null) return { ok: true };
+  if (
+    typeof waitSeconds !== 'number' ||
+    !Number.isInteger(waitSeconds) ||
+    !(SCHEDULE_ALLOWED_WAIT_SECONDS as readonly number[]).includes(waitSeconds)
+  ) {
+    return {
+      ok: false,
+      reason: `不支持的步间等待 ${String(waitSeconds)}s：仅允许 ${SCHEDULE_ALLOWED_WAIT_SECONDS.join('/')} 秒`,
+    };
+  }
+  return { ok: true };
+}
+
+/** 规则动作：单条云端/蓝牙命令，可在步后等待 5/10/15/30 秒。 */
+export interface ScheduleAction {
+  commandId: string;
+  args?: Record<string, unknown>;
+  /** 本步执行完成后的等待秒数；仅允许 5 / 10 / 15 / 30。 */
+  waitSeconds?: number;
+}
+
+/** 校验一条规则的全部动作：等待取值合法且累计 ≤ 30s（30_000ms）。 */
+export function validateScheduleActionWaits(
+  actions: readonly ScheduleAction[],
+): ScheduleWaitValidation {
+  if (!Array.isArray(actions)) {
+    return { ok: false, totalWaitMs: 0, reason: '规则动作列表非法' };
+  }
+  let totalWaitMs = 0;
+  for (const action of actions) {
+    if (!action || typeof action !== 'object' || Array.isArray(action)) {
+      return { ok: false, totalWaitMs, reason: '规则动作列表包含非法元素' };
+    }
+    if (typeof action.commandId !== 'string' || !action.commandId.trim()) {
+      return { ok: false, totalWaitMs, reason: '规则动作缺少有效 commandId' };
+    }
+    const wait = validateScheduleWaitSeconds(action.waitSeconds);
+    if (!wait.ok) return { ok: false, totalWaitMs, reason: wait.reason };
+    if (typeof action.waitSeconds === 'number') totalWaitMs += action.waitSeconds * 1000;
+  }
+  if (totalWaitMs > SCHEDULE_MAX_TOTAL_WAIT_MS) {
+    return {
+      ok: false,
+      totalWaitMs,
+      reason: `单规则累计等待 ${totalWaitMs / 1000}s 超过 ${SCHEDULE_MAX_TOTAL_WAIT_MS / 1000}s 上限`,
+    };
+  }
+  return { ok: true, totalWaitMs };
+}
+
+/** 通知策略：每次通知 / 仅失败或待确认通知 / 静默。 */
+export type ScheduleNotifyMode = 'every' | 'failure_only' | 'silent';
+
+/** 触发方式。 */
+export type ScheduleTriggerKind = 'once' | 'daily' | 'workdays' | 'weekends' | 'custom';
+
+/** 时间触发定义（本地时间 HH:mm）。 */
+export interface ScheduleTrigger {
+  kind: ScheduleTriggerKind;
+  /** `HH:mm`（24 小时制）。 */
+  time: string;
+  /** `custom` 模式的星期列表（0=周日 … 6=周六）。 */
+  weekdays?: number[];
+  /** 准点宽限窗口（秒）；缺省由运行器决定。 */
+  windowSeconds?: number;
+}
+
+/** 执行前车况/环境守卫（纯数据，由 Sub-3 求值）。 */
+export interface ScheduleGuards {
+  minBatteryPercent?: number;
+  requireOnline?: boolean;
+  requirePileConnected?: boolean;
+  maxOutsideTempC?: number;
+  minOutsideTempC?: number;
+  weather?: {
+    allowRain?: boolean;
+    minTempC?: number;
+    maxTempC?: number;
+  };
+  phone?: {
+    requireCharging?: boolean;
+    minBatteryPercent?: number;
+    requireWifi?: boolean;
+  };
+}
+
+/** 任务公共字段。 */
+export interface ScheduleTaskBase {
+  id: string;
+  uid: string;
+  vin: string;
+  title: string;
+  enabled: boolean;
+  trigger: ScheduleTrigger;
+  guards?: ScheduleGuards;
+  notifyMode: ScheduleNotifyMode;
+  maxDailyRuns: number;
+  cooldownMs: number;
+  externalTriggerEnabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 固定规则任务：顺序动作列表。 */
+export interface RuleScheduleTask extends ScheduleTaskBase {
+  mode: 'rule';
+  actions: ScheduleAction[];
+}
+
+/** AI 任务：自然语言提示词，由受控 AI 上下文执行。 */
+export interface AgentScheduleTask extends ScheduleTaskBase {
+  mode: 'agent';
+  prompt: string;
+}
+
+/** 定时任务联合类型。 */
+export type ScheduleTask = RuleScheduleTask | AgentScheduleTask;
+
+/** 日志触发来源。 */
+export type ScheduleTriggerSource = 'alarm' | 'external' | 'manual';
+
+/** 日志执行状态。 */
+export type ScheduleRunStatus = 'success' | 'skipped' | 'needs_confirmation' | 'failed';
+
+/** 单步执行记录（白名单字段）。 */
+export interface ScheduleRunStep {
+  commandId: string;
+  status: 'success' | 'skipped' | 'failed' | 'pending';
+  detail?: string;
+}
+
+/**
+ * 定时任务执行日志（白名单字段）。
+ *
+ * 写入前必经 `createRedactor` 与额外擦除，绝不落盘明文 VIN / 车牌 / 手机号 / 坐标 /
+ * SSID / API Key / 蓝牙密钥。
+ */
+export interface ScheduleRunLog {
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  mode: ScheduleMode;
+  triggerSource: ScheduleTriggerSource;
+  slot: string;
+  status: ScheduleRunStatus;
+  skippedReason?: string;
+  errorCode?: string;
+  steps: ScheduleRunStep[];
+  durationMs: number;
+  redactedSummary: string;
+  pendingAction?: string;
+  createdAt: number;
+}
+
+/**
+ * 定时任务一次性授权凭证（Issue #62）。
+ *
+ * 强绑定 `uid + vin + epoch + commandId + argsHash`，带过期时刻与单次消费语义；
+ * 由 `ai-control-gate.ts` 的 `issueScheduleGrant` 签发并登记，切车/登出递增 epoch
+ * 或显式撤销后立即失效。
+ */
+export interface ScheduleGrant {
+  grantId: string;
+  uid: string;
+  vin: string;
+  epoch: number;
+  commandId: string;
+  /** 规范化参数的短哈希（与 `ai-control-gate.ts` 的 canonicalArgsHash 对齐）。 */
+  argsHash: string;
+  mode: ScheduleMode;
+  taskId?: string;
+  slot?: string;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+/** 定时任务控制鉴权上下文（`origin: 'schedule'`）。 */
+export interface ScheduleControlAuth {
+  origin: 'schedule';
+  mode: ScheduleMode;
+  /** 当前安全策略；缺省/非法由闸门 fail-closed 视为 `deny`。 */
+  policy?: SchedulePolicy;
+  uid?: string;
+  vin?: string;
+  epoch?: number;
+  /** 已绑定常用私桩 MAC；未绑定则 `pile.start/pile.stop` fail-closed 拒绝。 */
+  boundPileMac?: string | null;
+  /** 高敏动作的一次性授权凭证。 */
+  grant?: ScheduleGrant | null;
+  taskId?: string;
+}
+
+/** 无界面执行入参（Sub-2 原生调度 → Sub-3 运行器）。 */
+export interface ScheduleHeadlessPayload {
+  taskId: string;
+  slot: string;
+  triggerSource: ScheduleTriggerSource;
+  vin: string;
+  uid: string;
+  token?: string;
+  enqueuedAt?: number;
+}
+
+/** 执行结果（供 Headless 入口回写日志/通知）。 */
+export interface ScheduleTaskRunResult {
+  ok: boolean;
+  status: ScheduleRunStatus;
+  errorCode?: string;
+  message?: string;
+}
+
+/** Sub-3 注册到解耦接缝的执行器。 */
+export type ScheduleTaskRunner = (
+  payload: ScheduleHeadlessPayload,
+) => Promise<ScheduleTaskRunResult> | ScheduleTaskRunResult;
+
+/** Sub-2 `native-schedule.ts` 实现的独立原生调度桥契约（不修改 `native.ts`）。 */
+export interface NativeScheduleBridge {
+  scheduleAlarm(input: {
+    taskId: string;
+    triggerAt: number;
+    slot: string;
+    title?: string;
+  }): Promise<void> | void;
+  cancelAlarm(taskId: string): Promise<void> | void;
+  cancelAllAlarms(): Promise<void> | void;
+  canScheduleExactAlarms?(): Promise<boolean> | boolean;
+  requestExactAlarmPermission?(): Promise<boolean> | boolean;
+  notify?(input: {
+    taskId: string;
+    title: string;
+    body: string;
+    logId?: string;
+  }): Promise<void> | void;
+  cancelNotification?(taskId: string): Promise<void> | void;
+}

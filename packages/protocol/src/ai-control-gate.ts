@@ -18,9 +18,22 @@ import type {
   AgentControlAuth,
   AiErrorCode,
   ConfirmationTicket,
-  ControlAuthContext,
-  ControlOrigin,
+  ControlAuthContext as BaseControlAuthContext,
+  ControlOrigin as BaseControlOrigin,
 } from './ai-contracts.ts';
+import type {
+  ScheduleControlAuth,
+  ScheduleGrant,
+  ScheduleMode,
+  SchedulePolicy,
+} from './schedule-contracts.ts';
+import { normalizePileMac, normalizeSchedulePolicy } from './schedule-contracts.ts';
+
+/** 控制来源：人（缺省直通）、AI agent（安全闸）、定时任务（schedule 三档安全闸）。 */
+export type ControlOrigin = BaseControlOrigin | 'schedule';
+
+/** 控制鉴权上下文：兼容既有 human / agent，并扩展定时任务 schedule 上下文。 */
+export type ControlAuthContext = BaseControlAuthContext | ScheduleControlAuth;
 
 /** 一次性确认凭证有效期：60 秒。 */
 export const CONFIRMATION_TICKET_TTL_MS = 60_000;
@@ -80,8 +93,8 @@ export const SENSITIVE_COMMAND_IDS: readonly string[] = [
 /** 敏感命令前缀：`remoteView.*`（远程查看/拉流/切视角）。 */
 const SENSITIVE_PREFIXES: readonly string[] = ['remoteView.'];
 
-/** 禁止命令前缀：直线召唤 / 充电桩 / 三代蓝牙高危动作 —— 永不注册且物理出口硬拒。 */
-const FORBIDDEN_PREFIXES: readonly string[] = ['summon.', 'pile.', 'bleV3.', 'ble-v3.', 'ble.v3.', 'v3.'];
+/** 禁止命令前缀：直线召唤 / 三代蓝牙高危动作 —— 永不注册且物理出口硬拒。 */
+const FORBIDDEN_PREFIXES: readonly string[] = ['summon.', 'bleV3.', 'ble-v3.', 'ble.v3.', 'v3.'];
 
 /** 结构化拒绝错误：携带稳定 `code`，供界面/日志分流。 */
 export class ControlGateError extends Error {
@@ -94,8 +107,16 @@ export class ControlGateError extends Error {
   }
 }
 
-/** 动作风险分级：显式白名单 + 前缀族；任何未知命令 fail-closed 归入 `forbidden`。 */
-export function classifyCommandRisk(commandId: string): ActionRiskLevel {
+/**
+ * 动作风险分级：显式白名单 + 前缀族；任何未知命令 fail-closed 归入 `forbidden`。
+ *
+ * 蓝牙私桩解除 L3 硬禁：仅 `pile.start` / `pile.stop` 在已绑定常用私桩 MAC（且目标 MAC
+ * 若提供则必须一致）时定级为 `low`；未绑定或不匹配一律 `forbidden`，其余 `pile.*` 仍禁止。
+ */
+export function classifyCommandRisk(
+  commandId: string,
+  context: { boundPileMac?: string | null; mac?: string | null } = {},
+): ActionRiskLevel {
   const id = typeof commandId === 'string' ? commandId.trim() : '';
   if (!id) return 'forbidden';
   if (READONLY_COMMAND_IDS.includes(id)) return 'readonly';
@@ -103,9 +124,125 @@ export function classifyCommandRisk(commandId: string): ActionRiskLevel {
   if (LOW_RISK_PREFIXES.some((prefix) => id.startsWith(prefix))) return 'low';
   if (SENSITIVE_COMMAND_IDS.includes(id)) return 'sensitive';
   if (SENSITIVE_PREFIXES.some((prefix) => id.startsWith(prefix))) return 'sensitive';
+  if (id === 'pile.start' || id === 'pile.stop') {
+    const bound = normalizePileMac(context.boundPileMac);
+    if (!bound) return 'forbidden';
+    if (context.mac !== undefined && context.mac !== null && String(context.mac).trim() !== '') {
+      const target = normalizePileMac(context.mac);
+      if (!target || target !== bound) return 'forbidden';
+    }
+    return 'low';
+  }
+  if (id.startsWith('pile.')) return 'forbidden';
   if (FORBIDDEN_PREFIXES.some((prefix) => id.startsWith(prefix))) return 'forbidden';
   // fail-closed：未知命令按更高风险拦截。
   return 'forbidden';
+}
+
+/** 定时任务控制闸门上下文（在既有 uid/args 之上增加 epoch 与绑桩信息）。 */
+export interface ControlGateContext {
+  uid?: string | number;
+  args?: Record<string, unknown>;
+  epoch?: number;
+  boundPileMac?: string | null;
+  mac?: string | null;
+}
+
+/** 定时任务风险分级上下文。 */
+export interface ScheduleRiskContext {
+  boundPileMac?: string | null;
+  mac?: string | null;
+  epoch?: number;
+}
+
+/** 定时任务永久排除的前缀：直线召唤 / 远程查看 / 三代蓝牙 / 云端高危。 */
+const SCHEDULE_FORBIDDEN_PREFIXES: readonly string[] = [
+  'summon.',
+  'remoteView.',
+  'bleV3.',
+  'ble-v3.',
+  'ble.v3.',
+  'v3.',
+];
+
+interface ScheduleRiskEvaluation {
+  risk: ActionRiskLevel;
+  reason?: string;
+}
+
+function evaluateScheduleRisk(
+  commandId: string,
+  policy: unknown,
+  mode: unknown,
+  context: ScheduleRiskContext = {},
+): ScheduleRiskEvaluation {
+  const id = typeof commandId === 'string' ? commandId.trim() : '';
+  if (!id) return { risk: 'forbidden', reason: '定时任务禁止空动作' };
+  const normalizedPolicy = normalizeSchedulePolicy(policy);
+  const effectiveMode: ScheduleMode | null = mode === 'rule' || mode === 'agent' ? mode : null;
+  if (!effectiveMode) return { risk: 'forbidden', reason: '定时任务模式非法' };
+  if (SCHEDULE_FORBIDDEN_PREFIXES.some((prefix) => id.startsWith(prefix))) {
+    return {
+      risk: 'forbidden',
+      reason: `禁止动作：${id}（定时任务永久排除 summon / remoteView / 三代蓝牙）`,
+    };
+  }
+  if (id === 'pile.start' || id === 'pile.stop') {
+    const bound = normalizePileMac(context.boundPileMac);
+    if (!bound) {
+      return {
+        risk: 'forbidden',
+        reason: `未绑定常用私桩 MAC，拒绝执行 ${id}（禁止后台盲扫）`,
+      };
+    }
+    if (context.mac !== undefined && context.mac !== null && String(context.mac).trim() !== '') {
+      const target = normalizePileMac(context.mac);
+      if (!target || target !== bound) {
+        return {
+          risk: 'forbidden',
+          reason: `目标私桩 MAC 与已绑定常用私桩不匹配，拒绝执行 ${id}`,
+        };
+      }
+    }
+    return { risk: 'low' };
+  }
+  if (id.startsWith('pile.')) {
+    return { risk: 'forbidden', reason: `禁止动作：${id}（仅允许已绑定的 pile.start / pile.stop）` };
+  }
+  const baseRisk = classifyCommandRisk(id);
+  if (baseRisk === 'forbidden') {
+    return { risk: 'forbidden', reason: `禁止动作：${id}（定时任务永不执行）` };
+  }
+  if (baseRisk === 'readonly' || baseRisk === 'low') return { risk: baseRisk };
+  // 高敏动作：按三档策略与模式裁决（仍需在 assert 阶段校验 ScheduleGrant）。
+  if (normalizedPolicy === 'deny') {
+    return { risk: 'forbidden', reason: `当前定时任务安全策略为 deny，禁止高敏动作：${id}` };
+  }
+  if (normalizedPolicy === 'rules_only' && effectiveMode !== 'rule') {
+    return {
+      risk: 'forbidden',
+      reason: `当前策略 rules_only 仅允许固定规则执行高敏动作：${id}`,
+    };
+  }
+  return { risk: 'sensitive' };
+}
+
+/**
+ * 定时任务场景的风险分级：三档策略 × 模式 × 绑桩上下文。
+ *
+ * - 非法/缺失策略 fail-closed 视为 `deny`；
+ * - `summon.*` / `remoteView.*` / `bleV3.*` / `v3.*` 与未知指令恒 `forbidden`；
+ * - 已绑定 `boundPileMac` 时 `pile.start` / `pile.stop` 为 `low`，未绑/不匹配 `forbidden`；
+ * - 高敏动作在 `deny` 恒 `forbidden`，`rules_only` 仅 `rule` 模式为 `sensitive`，`all` 两模式
+ *   均为 `sensitive`（执行前仍须校验 `ScheduleGrant`）。
+ */
+export function classifyScheduleRisk(
+  commandId: string,
+  policy: SchedulePolicy | string | null | undefined,
+  mode: ScheduleMode | string | null | undefined,
+  context: ScheduleRiskContext = {},
+): ActionRiskLevel {
+  return evaluateScheduleRisk(commandId, policy, mode, context).risk;
 }
 
 /** 稳定 32 位 FNV-1a（不引第三方依赖）。 */
@@ -118,18 +255,27 @@ function fnv1a(text: string): number {
   return hash >>> 0;
 }
 
-/** 递归归一化参数：对象键排序、数值有限化、undefined → null，保证键序无关。 */
-function normalizeArgs(value: unknown): unknown {
+/** 递归归一化参数：对象键排序、数值有限化、undefined → null，保证键序无关。
+ * 使用无原型对象避免 `__proto__` 键改写原型，并用 `WeakSet` 检测循环引用。 */
+function normalizeArgs(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (value === null || value === undefined) return null;
   const type = typeof value;
   if (type === 'number') return Number.isFinite(value as number) ? value : null;
   if (type === 'string' || type === 'boolean') return value;
-  if (Array.isArray(value)) return value.map((item) => normalizeArgs(item));
   if (type === 'object') {
-    const source = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(source).sort()) out[key] = normalizeArgs(source[key]);
-    return out;
+    if (seen.has(value as object)) {
+      throw new ControlGateError('blocked', '参数包含循环引用，拒绝处理');
+    }
+    seen.add(value as object);
+    try {
+      if (Array.isArray(value)) return value.map((item) => normalizeArgs(item, seen));
+      const source = value as Record<string, unknown>;
+      const out: Record<string, unknown> = Object.create(null);
+      for (const key of Object.keys(source).sort()) out[key] = normalizeArgs(source[key], seen);
+      return out;
+    } finally {
+      seen.delete(value as object);
+    }
   }
   return String(value);
 }
@@ -153,17 +299,27 @@ interface ActiveTicket extends ConfirmationTicket {
 
 const activeTickets = new Map<string, ActiveTicket>();
 const activeNonces = new Map<string, { expiresAt: number }>();
+
+interface ActiveScheduleGrant extends ScheduleGrant {
+  consumed: boolean;
+  revoked: boolean;
+}
+
+const activeScheduleGrants = new Map<string, ActiveScheduleGrant>();
 let ticketSeq = 0;
 let nonceSeq = 0;
+let scheduleGrantSeq = 0;
 
 /** 清空所有凭证/标记（仅测试用，避免用例间状态串扰）。 */
 export function resetControlGate(): void {
   activeTickets.clear();
   activeNonces.clear();
+  activeScheduleGrants.clear();
   for (const state of activeGrantStates) state.active = false;
   activeGrantStates.clear();
   ticketSeq = 0;
   nonceSeq = 0;
+  scheduleGrantSeq = 0;
 }
 
 export interface IssueConfirmationTicketInput {
@@ -205,6 +361,188 @@ export function issueConfirmationTicket(input: IssueConfirmationTicketInput): Co
   return ticket;
 }
 
+export interface IssueScheduleGrantInput {
+  uid: string | number;
+  vin: string;
+  epoch: number;
+  commandId: string;
+  args?: Record<string, unknown>;
+  mode: ScheduleMode;
+  taskId?: string;
+  slot?: string;
+  now?: number;
+  ttlMs?: number;
+}
+
+/**
+ * 签发一张定时任务一次性授权凭证（默认 60s TTL），强绑定
+ * `uid + vin + epoch + commandId + argsHash + mode`；切车/登出递增 epoch 或显式撤销后立即失效。
+ */
+export function issueScheduleGrant(input: IssueScheduleGrantInput): ScheduleGrant {
+  const now = input.now ?? Date.now();
+  const uid = typeof input.uid === 'string' ? input.uid.trim() : String(input.uid ?? '').trim();
+  if (!uid) throw new ControlGateError('blocked', '签发定时任务授权失败：uid 不能为空');
+  const vin = typeof input.vin === 'string' ? input.vin.trim() : '';
+  if (!vin) throw new ControlGateError('blocked', '签发定时任务授权失败：vin 不能为空');
+  const commandId =
+    typeof input.commandId === 'string' ? input.commandId.trim() : '';
+  if (!commandId) throw new ControlGateError('blocked', '签发定时任务授权失败：commandId 不能为空');
+  if (typeof input.epoch !== 'number' || !Number.isFinite(input.epoch) || input.epoch < 0) {
+    throw new ControlGateError('blocked', '签发定时任务授权失败：epoch 必须是非负有限数值');
+  }
+  const epoch = input.epoch;
+  const argsHash = canonicalArgsHash(input.args ?? {});
+  scheduleGrantSeq += 1;
+  const grantId = `sg_${fnv1a(`${uid}|${vin}|${epoch}|${commandId}|${argsHash}|${input.mode}|${now}|${scheduleGrantSeq}`).toString(16).padStart(8, '0')}${scheduleGrantSeq.toString(16)}`;
+  const ttl =
+    typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
+      ? Math.max(0, input.ttlMs)
+      : CONFIRMATION_TICKET_TTL_MS;
+  const grant: ScheduleGrant = {
+    grantId,
+    uid,
+    vin,
+    epoch,
+    commandId,
+    argsHash,
+    mode: input.mode,
+    ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    ...(input.slot !== undefined ? { slot: input.slot } : {}),
+    issuedAt: now,
+    expiresAt: now + ttl,
+  };
+  activeScheduleGrants.set(grantId, { ...grant, consumed: false, revoked: false });
+  return grant;
+}
+
+/** 撤销一张定时任务授权凭证（幂等）；已消费/不存在返回 false。 */
+export function revokeScheduleGrant(grantId: string): boolean {
+  if (!grantId) return false;
+  const record = activeScheduleGrants.get(grantId);
+  if (!record) return false;
+  record.revoked = true;
+  activeScheduleGrants.delete(grantId);
+  return true;
+}
+
+export interface RevokeScheduleGrantsFilter {
+  uid?: string | number;
+  vin?: string;
+  taskId?: string;
+  /** 只撤销 epoch ≤ maxEpoch 的旧凭证（切车/登出递增 epoch 后清理旧代次）。 */
+  maxEpoch?: number;
+}
+
+/** 按条件批量撤销定时任务授权凭证，返回撤销数量。 */
+export function revokeScheduleGrants(filter: RevokeScheduleGrantsFilter = {}): number {
+  let removed = 0;
+  for (const [grantId, record] of [...activeScheduleGrants.entries()]) {
+    if (filter.uid != null && record.uid !== String(filter.uid)) continue;
+    if (filter.vin != null && record.vin !== String(filter.vin)) continue;
+    if (filter.taskId != null && record.taskId !== filter.taskId) continue;
+    if (filter.maxEpoch != null && record.epoch > filter.maxEpoch) continue;
+    record.revoked = true;
+    activeScheduleGrants.delete(grantId);
+    removed += 1;
+  }
+  return removed;
+}
+
+/** 撤销全部在途定时任务授权（切车/登出立即失效）。 */
+export function revokeAllScheduleGrants(): number {
+  return revokeScheduleGrants();
+}
+
+function verifyScheduleAccess(
+  auth: ScheduleControlAuth,
+  commandId: string,
+  vin: string | null | undefined,
+  now: number,
+  context: ControlGateContext,
+): { expiresAt: number } {
+  if (auth.uid != null && context.uid != null && String(auth.uid) !== String(context.uid)) {
+    throw new ControlGateError('confirmation_required', `发起者 UID 与目标账号不匹配：${commandId}`);
+  }
+  if (auth.vin != null && vin != null && String(auth.vin) !== String(vin)) {
+    throw new ControlGateError('confirmation_required', `发起者 VIN 与目标车辆不匹配：${commandId}`);
+  }
+  if (auth.epoch != null && context.epoch != null && auth.epoch !== context.epoch) {
+    throw new ControlGateError(
+      'confirmation_required',
+      `发起者 epoch 与当前车辆代次不匹配：${commandId}`,
+    );
+  }
+  const policy = normalizeSchedulePolicy(auth.policy);
+  const evaluation = evaluateScheduleRisk(commandId, policy, auth.mode, {
+    boundPileMac: context.boundPileMac ?? auth.boundPileMac,
+    mac: context.mac,
+    epoch: context.epoch ?? auth.epoch,
+  });
+  if (evaluation.risk === 'forbidden') {
+    throw new ControlGateError('forbidden', evaluation.reason ?? `禁止动作：${commandId}（定时任务永不执行）`);
+  }
+  if (evaluation.risk === 'readonly' || evaluation.risk === 'low') {
+    return { expiresAt: now + CONFIRMATION_TICKET_TTL_MS };
+  }
+
+  const grant = auth.grant ?? null;
+  if (!grant) {
+    throw new ControlGateError('confirmation_required', `定时任务高敏动作需要一次性授权：${commandId}`);
+  }
+  if (grant.commandId !== commandId) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与动作不匹配');
+  }
+  if (auth.taskId != null && grant.taskId != null && auth.taskId !== grant.taskId) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与任务不匹配');
+  }
+  const targetUid = context.uid ?? auth.uid;
+  if (targetUid == null || String(grant.uid) !== String(targetUid)) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与账号不匹配');
+  }
+  const targetVin = vin ?? auth.vin;
+  if (targetVin == null || grant.vin !== String(targetVin)) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与车辆不匹配');
+  }
+  const targetEpoch = context.epoch ?? auth.epoch;
+  if (
+    typeof targetEpoch !== 'number' ||
+    !Number.isFinite(targetEpoch) ||
+    grant.epoch !== targetEpoch
+  ) {
+    throw new ControlGateError(
+      'confirmation_required',
+      '定时任务授权凭证与当前车辆代次（epoch）不匹配',
+    );
+  }
+  if (grant.mode !== auth.mode) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与任务模式不匹配');
+  }
+  const expectedHash = canonicalArgsHash(context.args ?? {});
+  if (grant.argsHash !== expectedHash) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证与参数不匹配');
+  }
+  const record = activeScheduleGrants.get(grant.grantId);
+  if (
+    !record ||
+    record.consumed ||
+    record.revoked ||
+    record.uid !== grant.uid ||
+    record.vin !== grant.vin ||
+    record.epoch !== grant.epoch ||
+    record.commandId !== grant.commandId ||
+    record.argsHash !== grant.argsHash ||
+    record.mode !== grant.mode
+  ) {
+    throw new ControlGateError('confirmation_required', '定时任务授权凭证不存在或已被使用');
+  }
+  if (now >= record.expiresAt) {
+    throw new ControlGateError('confirmation_expired', '定时任务授权凭证已过期');
+  }
+  record.consumed = true;
+  activeScheduleGrants.delete(grant.grantId);
+  return { expiresAt: record.expiresAt };
+}
+
 /**
  * 校验一次控制是否被允许：人类直通；AI 敏感动作须持有效且匹配的一次性凭证。
  *
@@ -220,10 +558,17 @@ export function assertControlAllowed(
   commandId: string,
   vin: string | null | undefined,
   now: number = Date.now(),
-  context: { uid?: string | number; args?: Record<string, unknown> } = {},
+  context: ControlGateContext = {},
 ): void {
   const origin: ControlOrigin = auth?.origin ?? 'human';
   if (origin === 'human') return;
+  if (origin === 'schedule') {
+    verifyScheduleAccess(auth as ScheduleControlAuth, commandId, vin, now, context);
+    return;
+  }
+  if (origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝执行');
+  }
 
   const risk = classifyCommandRisk(commandId);
   if (risk === 'forbidden') {
@@ -287,10 +632,16 @@ export function consumeControlAuth(
   commandId: string,
   vin: string | null | undefined,
   now: number = Date.now(),
-  context: { uid?: string | number; args?: Record<string, unknown> } = {},
+  context: ControlGateContext = {},
 ): { expiresAt: number } {
   const origin: ControlOrigin = auth?.origin ?? 'human';
   if (origin === 'human') return { expiresAt: now + CONFIRMATION_TICKET_TTL_MS };
+  if (origin === 'schedule') {
+    return verifyScheduleAccess(auth as ScheduleControlAuth, commandId, vin, now, context);
+  }
+  if (origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝执行');
+  }
 
   const risk = classifyCommandRisk(commandId);
   if (risk === 'forbidden') {
@@ -378,10 +729,52 @@ export function consumeBleWriteNonce(nonce: string, now: number = Date.now()): v
 /** BLE 写帧物理渠道。 */
 export type BleWriteChannel = 'ble-v2' | 'summon' | 'pile' | 'ble-v3';
 
+/**
+ * 定时任务 BLE 渠道统一约束：
+ * - summon / ble-v3 永久禁止；
+ * - pile 渠道仅允许已绑定常用私桩的 pile.start / pile.stop，且目标 MAC 非空并与
+ *   boundPileMac 一致；
+ * - ble-v2 渠道禁止任何 pile.* 动作。
+ */
+function assertScheduleBleChannelAllowed(
+  scheduleAuth: ScheduleControlAuth,
+  channel: BleWriteChannel,
+  commandId: string | undefined,
+  mac: string | null | undefined,
+  verb: '写帧' | '发起操作' = '写帧',
+): void {
+  if (channel === 'summon' || channel === 'ble-v3') {
+    throw new ControlGateError('forbidden', `定时任务不可通过 ${channel} 渠道${verb}`);
+  }
+  const id = typeof commandId === 'string' ? commandId.trim() : '';
+  if (channel === 'pile') {
+    if (id !== 'pile.start' && id !== 'pile.stop') {
+      throw new ControlGateError(
+        'forbidden',
+        `定时任务私桩渠道仅允许 pile.start / pile.stop，禁止：${id || '空动作'}`,
+      );
+    }
+    const bound = normalizePileMac(scheduleAuth.boundPileMac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝执行私桩写帧（禁止后台盲扫）');
+    }
+    const target = normalizePileMac(mac);
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝写帧');
+    }
+    return;
+  }
+  if (channel === 'ble-v2' && id.startsWith('pile.')) {
+    throw new ControlGateError('forbidden', `定时任务 ble-v2 渠道禁止执行私桩动作：${id}`);
+  }
+}
+
 /** BLE 写帧请求。 */
 export interface BleWriteRequest {
   channel: BleWriteChannel;
   auth?: ControlAuthContext | null;
+  /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
+  mac?: string | null;
   /** v2 通道的动作 id（提供时会再走一次 `assertControlAllowed`，敏感动作需凭证）。 */
   commandId?: string;
   vin?: string | null;
@@ -409,6 +802,34 @@ export async function authorizedBleWrite<T>(
   const auth = request.auth ?? undefined;
   const origin: ControlOrigin = auth?.origin ?? 'human';
   if (origin === 'human') return write(null);
+
+  if (origin === 'schedule') {
+    const scheduleAuth = auth as ScheduleControlAuth;
+    const now = request.now ?? Date.now();
+    assertScheduleBleChannelAllowed(
+      scheduleAuth,
+      request.channel,
+      request.commandId,
+      request.mac,
+      '写帧',
+    );
+    assertControlAllowed(
+      scheduleAuth,
+      request.commandId ?? '',
+      request.vin ?? scheduleAuth.vin ?? null,
+      now,
+      {
+        uid: scheduleAuth.uid,
+        args: request.args,
+        boundPileMac: scheduleAuth.boundPileMac,
+        mac: request.mac,
+      },
+    );
+    return write(null);
+  }
+  if (origin !== 'agent') {
+    throw new ControlGateError('forbidden', `未知控制来源，拒绝通过 ${request.channel} 渠道写帧`);
+  }
 
   if (request.channel === 'summon' || request.channel === 'pile' || request.channel === 'ble-v3') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${request.channel} 渠道写帧`);
@@ -472,6 +893,27 @@ export async function performBleWrite(request: PerformBleWriteRequest): Promise<
     await bridge.write(mac, hex);
     return;
   }
+  if (origin === 'schedule') {
+    await authorizedBleWrite(
+      {
+        channel: request.channel,
+        auth,
+        commandId: request.commandId,
+        mac,
+        vin: request.vin,
+        args: request.args,
+        writeNonce: request.writeNonce,
+        now: request.now,
+      },
+      async () => {
+        await bridge.write(mac, hex);
+      },
+    );
+    return;
+  }
+  if (origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝写帧');
+  }
   await authorizedBleWrite(
     {
       channel: request.channel,
@@ -503,6 +945,8 @@ export interface BeginBleOperationRequest {
   auth?: ControlAuthContext | null;
   /** 稳定命令 id（agent 必填；human 忽略）。风险分级与凭证绑定的键。 */
   commandId?: string;
+  /** 目标蓝牙 MAC（schedule 私桩渠道必填且须与 boundPileMac 一致）。 */
+  mac?: string | null;
   vin?: string | null;
   args?: Record<string, unknown>;
   now?: number;
@@ -572,6 +1016,72 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
     };
   }
 
+  if (origin === 'schedule') {
+    const scheduleAuth = auth as ScheduleControlAuth;
+    const now = request.now ?? Date.now();
+    assertScheduleBleChannelAllowed(
+      scheduleAuth,
+      channel,
+      request.commandId,
+      request.mac,
+      '发起操作',
+    );
+    assertControlAllowed(
+      scheduleAuth,
+      request.commandId ?? '',
+      request.vin ?? scheduleAuth.vin ?? null,
+      now,
+      {
+        uid: scheduleAuth.uid,
+        args: request.args,
+        boundPileMac: scheduleAuth.boundPileMac,
+        mac: request.mac,
+      },
+    );
+    const state: BleGrantState = {
+      active: true,
+      frames: 0,
+      expiresAt: now + (request.ttlMs ?? BLE_OPERATION_TTL_MS),
+      maxFrames: request.maxFrames && request.maxFrames > 0 ? request.maxFrames : 0,
+    };
+    activeGrantStates.add(state);
+    return {
+      origin,
+      channel,
+      isAgent: false,
+      nextFrameAllowance(at?: number): string | null {
+        const time = at ?? Date.now();
+        if (!state.active) throw new ControlGateError('cancelled', 'BLE 操作授权已结束或撤销');
+        if (time >= state.expiresAt) {
+          state.active = false;
+          activeGrantStates.delete(state);
+          throw new ControlGateError('confirmation_expired', 'BLE 操作授权已过期');
+        }
+        if (state.maxFrames > 0 && state.frames >= state.maxFrames) {
+          state.active = false;
+          activeGrantStates.delete(state);
+          throw new ControlGateError('blocked', 'BLE 操作超出授权帧预算');
+        }
+        state.frames += 1;
+        return null;
+      },
+      finish(): void {
+        state.active = false;
+        activeGrantStates.delete(state);
+      },
+      revoke(): void {
+        state.active = false;
+        activeGrantStates.delete(state);
+      },
+      isActive(at?: number): boolean {
+        return state.active && (at ?? Date.now()) < state.expiresAt;
+      },
+    };
+  }
+  if (origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝发起 BLE 操作');
+  }
+
   if (channel !== 'ble-v2') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${channel} 渠道发起操作`);
   }
@@ -638,12 +1148,19 @@ export async function writeBleOperationFrame(
   grant: BleOperationGrant,
   now?: number,
 ): Promise<void> {
-  if (!grant.isAgent) {
+  if (grant.origin === 'human') {
     await bridge.write(mac, hex);
     return;
   }
   // 由 grant 统一判定：已结束/撤销 → cancelled，过期 → confirmation_expired，超预算 → blocked。
   const allowance = grant.nextFrameAllowance(now);
+  if (grant.origin === 'schedule') {
+    await bridge.write(mac, hex);
+    return;
+  }
+  if (grant.origin !== 'agent') {
+    throw new ControlGateError('forbidden', '未知控制来源，拒绝写帧');
+  }
   if (!bridge.writeWithOrigin) {
     throw new ControlGateError('blocked', '原生 BLE 桥缺少 writeWithOrigin，拒绝 agent 写帧');
   }

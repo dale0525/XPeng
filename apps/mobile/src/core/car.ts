@@ -37,7 +37,7 @@ import {
 import { sessionStore } from './session';
 import { decideDownlinkVin } from '@xpeng/protocol/src/downlink-filter';
 import { assertControlAllowed } from '@xpeng/protocol/src/ai-control-gate';
-import type { ControlAuthContext } from '@xpeng/protocol/src/ai-contracts';
+import type { ControlAuthContext } from '@xpeng/protocol/src/ai-control-gate';
 import {
   downlinkLogLine,
   downlinkReasonText,
@@ -470,15 +470,15 @@ class CarLink {
    * 下发一条指令并等待回执。默认 20 s 超时（实测车端回执 3–12 s）。
    *
    * `auth` 为控制来源：缺省 `{ origin: 'human' }` 直通，零行为回归；`origin === 'agent'`
-   * 时必过 `assertControlAllowed`（敏感动作需一次性凭证，禁止动作硬拒），被拒时以
-   * `CommandResult.error` 返回结构化拒绝信息，绝不默发。
+   * 与 `origin === 'schedule'` 均必过 `assertControlAllowed`（敏感动作需一次性凭证，禁止动作
+   * 硬拒），被拒时以 `CommandResult.error` 返回结构化拒绝信息，绝不默发。
    */
   async send(
     def: CommandDef,
     timeoutMs = 20_000,
     auth: ControlAuthContext = { origin: 'human' },
   ): Promise<CommandResult> {
-    if (auth.origin === 'agent') {
+    if (auth.origin !== 'human') {
       try {
         assertControlAllowed(auth, def.id, this.runtime.vin, Date.now(), {
           uid: this.runtime.uid,
