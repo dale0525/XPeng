@@ -15,6 +15,7 @@ import {
   SCHEDULE_ACTIVE_TRIGGER_KINDS,
   SCHEDULE_ALARM_KEY_V2_PREFIX,
   SCHEDULE_ALLOWED_WAIT_SECONDS,
+  SCHEDULE_BLE_EVENT_TYPES,
   SCHEDULE_BUDGET_MS,
   SCHEDULE_DEFAULT_COOLDOWN_MS,
   SCHEDULE_EVENT_HISTORY_SCHEMA,
@@ -99,6 +100,8 @@ import {
   clearEventHistory,
   getEventHistoryCursor,
   getPairedBluetoothDevices,
+  getPairedBluetoothDevicesWithStatus,
+  getPhonePermissionStatus,
   getPollStatus,
   listEventHistory,
   readEventHistory,
@@ -107,6 +110,8 @@ import {
   setEventHistoryCursor,
   startPhoneEventListener,
   stopPhoneEventListener,
+  syncAlarms,
+  upsertAlarm,
 } from '../apps/mobile/src/core/native-schedule.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -319,7 +324,14 @@ test('解耦接缝：registry 仅依赖契约、store 不 import ble、契约零
     join(ROOT, 'packages/protocol/src/schedule-contracts.ts'),
     'utf8',
   );
-  assert.equal([...contractsSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)].length, 0);
+  const contractsImports = [...contractsSrc.matchAll(/from\s+['"]([^'"]+)['"]/g)].map(
+    (m) => m[1],
+  );
+  assert.deepEqual(contractsImports, ['./schedule-expr.ts']);
+  assert.ok(
+    !/^\s*import\s+(?!type\b)/m.test(contractsSrc),
+    'schedule-contracts 只允许 import type，保持运行时零依赖',
+  );
 });
 
 test('schedule-task-registry：未注册 fail-closed、注册/调用/覆盖/反注册', async () => {
@@ -1178,6 +1190,32 @@ test('T0 契约：ScheduleTriggerSource 扩展、alarms.v2 复合键与 slots �
   assert.equal(isScheduleAlarmKeyV2('task|1'), false);
   assert.equal(encodeScheduleAlarmKeyV2({ taskId: '', triggerId: 't-1' }), null);
   assert.equal(parseScheduleAlarmKeyV2(`${SCHEDULE_ALARM_KEY_V2_PREFIX}[1,2,3]`), null);
+  // V1 裸 taskId 禁用保留前缀，且解析拒绝非规范空白 JSON / 伪造串。
+  assert.equal(encodeScheduleAlarmKeyV2({ taskId: 'alarms.v2:forged', triggerId: 't' }), null);
+  assert.equal(encodeScheduleAlarmKeyV2({ taskId: '  alarms.v2:x', triggerId: 't' }), null);
+  assert.equal(parseScheduleAlarmKeyV2('alarms.v2:["task", "t"]'), null);
+  assert.equal(parseScheduleAlarmKeyV2('alarms.v2: [ "task" , "t" ]'), null);
+  assert.equal(isScheduleAlarmKeyV2('alarms.v2:forged'), false);
+  assert.equal(isScheduleAlarmKeyV2('alarms.v2:["alarms.v2:x","t"]'), false);
+  const specialAlarmKey = encodeScheduleAlarmKeyV2({
+    taskId: 'task:"|\\',
+    triggerId: 'trg:"|\\',
+  });
+  assert.ok(specialAlarmKey);
+  assert.deepEqual(parseScheduleAlarmKeyV2(specialAlarmKey), {
+    taskId: 'task:"|\\',
+    triggerId: 'trg:"|\\',
+  });
+  assert.deepEqual([...SCHEDULE_BLE_EVENT_TYPES], [
+    'connected',
+    'disconnected',
+    'near',
+    'leave',
+    'auto_unlock',
+    'auto_lock',
+    'unlock',
+    'lock',
+  ]);
 
   const legacySlotKey = encodeScheduleSlotKeyV1({ taskId: 'task-1', slot: '2026-01-01T07:30', vin: 'VIN1' });
   assert.equal(legacySlotKey, JSON.stringify(['task-1', '2026-01-01T07:30', 'VIN1']));
@@ -1271,5 +1309,258 @@ test('T0 桥接预留：native-schedule eventHistory/poll/phone/ble 在原生缺
     } finally {
       __setScheduleNativeForTest(null);
     }
+  }
+});
+
+test('T0 桥接：native-schedule triggerId 透传、T3b 配置校验/结构化状态与委托', async () => {
+  const alarms: Array<Record<string, unknown>> = [];
+  const syncBatches: Array<Array<Record<string, unknown>>> = [];
+  const listQueries: unknown[] = [];
+  const pollInputs: unknown[] = [];
+  const cancelPollArgs: string[] = [];
+  const phoneConfigs: unknown[] = [];
+  const bleInputs: unknown[] = [];
+  const syncResult = {
+    scheduled: 1,
+    exact: 1,
+    inexact: 0,
+    failed: 0,
+    removed: 0,
+    degraded: false,
+  };
+  const native = {
+    upsertAlarm: async (alarm: Record<string, unknown>) => {
+      alarms.push(alarm);
+      return syncResult;
+    },
+    syncAlarms: async (batch: Array<Record<string, unknown>>) => {
+      syncBatches.push(batch);
+      return syncResult;
+    },
+    listEventHistory: async (query: unknown) => {
+      listQueries.push(query);
+      return { schemaVersion: 'eventHistory.v1', entries: [], nextCursor: null };
+    },
+    schedulePoll: async (input: unknown) => {
+      pollInputs.push(input);
+      return true;
+    },
+    cancelPoll: async (taskId: string) => {
+      cancelPollArgs.push(taskId);
+      return true;
+    },
+    getPollStatus: async () => [] as never,
+    checkPhonePermission: async () => true,
+    getPhonePermissionStatus: async () => ({ granted: false, status: 'location_disabled' }),
+    getPairedBluetoothDevicesWithStatus: async () => ({
+      status: 'unavailable_no_permission',
+      devices: [],
+    }),
+    startPhoneEventListener: async (config: unknown) => {
+      phoneConfigs.push(config);
+      return true;
+    },
+    reportBleEvent: async (input: unknown) => {
+      bleInputs.push(input);
+      return true;
+    },
+  };
+  __setScheduleNativeForTest(() => native as never);
+  try {
+    await upsertAlarm({ taskId: 'task-1', triggerId: '   ', triggerAt: 1, slot: 's' });
+    await upsertAlarm({ taskId: 'task-1', triggerId: ' trg-1 ', triggerAt: 1, slot: 's' });
+    assert.equal('triggerId' in alarms[0]!, false);
+    assert.equal(alarms[1]!.triggerId, 'trg-1');
+    await syncAlarms([{ taskId: 'task-1', triggerId: 'trg-2', triggerAt: 1, slot: 's' }]);
+    assert.equal(syncBatches[0]![0]!.triggerId, 'trg-2');
+
+    await listEventHistory({
+      cursor: { occurredAt: BASE_TIME, eventId: ' evt-1 ' },
+      limit: Number.NaN,
+      source: 'phone',
+      type: '  wifi.connected  ',
+      since: Number.POSITIVE_INFINITY,
+      until: Number.NaN,
+    } as never);
+    assert.deepEqual(listQueries[0], {
+      cursor: { occurredAt: BASE_TIME, eventId: 'evt-1' },
+      source: 'phone',
+      type: 'wifi.connected',
+    });
+
+    assert.equal(
+      await schedulePoll({
+        taskId: ' task-1 ',
+        triggerId: ' t-1 ',
+        intervalMinutes: 30,
+        fields: [' vehicle.locked ', '   ', 123 as never],
+      }),
+      true,
+    );
+    assert.deepEqual(pollInputs[0], {
+      taskId: 'task-1',
+      triggerId: 't-1',
+      intervalMinutes: 30,
+      fields: ['vehicle.locked'],
+    });
+
+    assert.equal(await cancelPoll(), true);
+    assert.equal(cancelPollArgs.at(-1), '');
+    assert.equal(await cancelPoll('   '), false);
+    assert.equal(await cancelPoll(''), false);
+    assert.equal(await cancelPoll(null as never), false);
+    assert.equal(await cancelPoll(42 as never), false);
+    assert.equal(await cancelPoll(' task-1 '), true);
+    assert.equal(cancelPollArgs.at(-1), 'task-1');
+
+    const firstFallback = await getPollStatus();
+    firstFallback.taskIds.push('polluted');
+    assert.deepEqual((await getPollStatus()).taskIds, []);
+
+    assert.deepEqual(await getPhonePermissionStatus('location'), {
+      granted: false,
+      status: 'location_disabled',
+    });
+    assert.deepEqual(await getPairedBluetoothDevicesWithStatus(), {
+      status: 'unavailable_no_permission',
+      devices: [],
+    });
+
+    assert.equal(await startPhoneEventListener({ wifiSsids: ['   '] }), false);
+    assert.equal(await startPhoneEventListener({ bluetoothDevices: [{}] }), false);
+    assert.equal(await startPhoneEventListener({ bluetoothDevices: [{ address: '   ' }] }), false);
+    assert.equal(
+      await startPhoneEventListener({
+        batteryThresholds: [{ direction: 'below', thresholdPercent: 101 }],
+      }),
+      false,
+    );
+    assert.equal(
+      await startPhoneEventListener({
+        batteryThresholds: [{ direction: 'sideways', thresholdPercent: 20 } as never],
+      }),
+      false,
+    );
+    assert.equal(
+      await startPhoneEventListener({
+        bluetoothDevices: [{ address: ' AA ', name: '   ' }],
+        batteryThresholds: [{ direction: 'below', thresholdPercent: 20 }],
+      }),
+      true,
+    );
+    assert.deepEqual(phoneConfigs.at(-1), {
+      bluetoothDevices: [{ address: 'AA' }],
+      batteryThresholds: [{ direction: 'below', thresholdPercent: 20 }],
+    });
+
+    for (const event of ['leave', 'auto_unlock', 'auto_lock'] as const) {
+      assert.equal(await reportBleEvent({ event }), true);
+    }
+    assert.equal(await reportBleEvent({ event: 'left' as never }), false);
+    assert.deepEqual(
+      bleInputs.map((item) => (item as { event: string }).event),
+      ['leave', 'auto_unlock', 'auto_lock'],
+    );
+  } finally {
+    __setScheduleNativeForTest(null);
+  }
+});
+
+test('T0 桥接：原生抛异常与缺失方法安全回落（含结构化 unsupported 与数组隔离）', async () => {
+  const throwing = {
+    upsertAlarm: async () => {
+      throw new Error('boom');
+    },
+    listEventHistory: async () => {
+      throw new Error('boom');
+    },
+    schedulePoll: async () => {
+      throw new Error('boom');
+    },
+    cancelPoll: async () => {
+      throw new Error('boom');
+    },
+    getPollStatus: async () => {
+      throw new Error('boom');
+    },
+    getPhonePermissionStatus: async () => {
+      throw new Error('boom');
+    },
+    getPairedBluetoothDevicesWithStatus: async () => {
+      throw new Error('boom');
+    },
+    startPhoneEventListener: async () => {
+      throw new Error('boom');
+    },
+    reportBleEvent: async () => {
+      throw new Error('boom');
+    },
+  };
+  __setScheduleNativeForTest(() => throwing as never);
+  try {
+    assert.deepEqual(await upsertAlarm({ taskId: 'task-1', triggerAt: 1, slot: 's' }), {
+      scheduled: 0,
+      exact: 0,
+      inexact: 0,
+      failed: 0,
+      removed: 0,
+      degraded: false,
+    });
+    assert.deepEqual(await listEventHistory(), {
+      schemaVersion: 'eventHistory.v1',
+      entries: [],
+      nextCursor: null,
+    });
+    assert.equal(await schedulePoll({ taskId: 'task-1', intervalMinutes: 30 }), false);
+    assert.equal(await cancelPoll('task-1'), false);
+    assert.deepEqual(await getPollStatus(), {
+      supported: false,
+      scheduled: false,
+      taskIds: [],
+      intervalMinutes: null,
+      lastPolledAt: null,
+      nextPollAt: null,
+    });
+    assert.deepEqual(await getPhonePermissionStatus('bluetooth'), {
+      granted: false,
+      status: 'unsupported',
+    });
+    assert.deepEqual(await getPairedBluetoothDevicesWithStatus(), {
+      status: 'unsupported',
+      devices: [],
+    });
+    assert.equal(await startPhoneEventListener({ wifi: true }), false);
+    assert.equal(await reportBleEvent({ event: 'connected' }), false);
+  } finally {
+    __setScheduleNativeForTest(null);
+  }
+
+  __setScheduleNativeForTest(() => ({ checkPhonePermission: async () => true } as never));
+  try {
+    // 旧布尔签名保持兼容；缺少结构化原生方法时结构化查询诚实回落 unsupported。
+    assert.equal(await checkPhonePermission('notifications'), true);
+    assert.deepEqual(await getPhonePermissionStatus('notifications'), {
+      granted: false,
+      status: 'unsupported',
+    });
+  } finally {
+    __setScheduleNativeForTest(null);
+  }
+
+  __setScheduleNativeForTest(() => ({} as never));
+  try {
+    const first = await getPollStatus();
+    first.taskIds.push('polluted');
+    assert.deepEqual((await getPollStatus()).taskIds, []);
+    assert.deepEqual(await getPhonePermissionStatus('location'), {
+      granted: false,
+      status: 'unsupported',
+    });
+    assert.deepEqual(await getPairedBluetoothDevicesWithStatus(), {
+      status: 'unsupported',
+      devices: [],
+    });
+  } finally {
+    __setScheduleNativeForTest(null);
   }
 });

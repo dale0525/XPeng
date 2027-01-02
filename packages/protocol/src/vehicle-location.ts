@@ -64,6 +64,7 @@ export function extractVehicleLocationFromStatus(
         'lon' in drive ||
         'coordValid' in drive
       : true;
+  if (!hasDrive) return { hasDrive: false, location: null };
   if (typeof drive.coordValid === 'number' && drive.coordValid === 0) {
     return { hasDrive, location: null };
   }

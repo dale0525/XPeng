@@ -7,6 +7,7 @@
  * `schedule-store.ts`，原生与 Web Crypto 均不可用时 fail-closed 抛 `E_NO_CSPRNG`。
  */
 import {
+  SCHEDULE_BLE_EVENT_TYPES,
   SCHEDULE_EVENT_HISTORY_SCHEMA,
   SCHEDULE_POLL_INTERVAL_MINUTES,
   SCHEDULE_TRIGGER_SOURCES,
@@ -109,6 +110,18 @@ export interface SchedulePairedBluetoothDevice {
   bonded: boolean;
 }
 
+/** 手机本地事件监听目标蓝牙设备过滤项（至少提供 address 或 name）。 */
+export interface SchedulePhoneBluetoothDeviceTarget {
+  address?: string;
+  name?: string;
+}
+
+/** 手机电量跨阈值过滤项。 */
+export interface SchedulePhoneBatteryThreshold {
+  direction: 'below' | 'above';
+  thresholdPercent: number;
+}
+
 /** 手机本地事件监听配置（Wi-Fi / 蓝牙 / 充电 / 电量）。 */
 export interface SchedulePhoneEventListenerConfig {
   wifi?: boolean;
@@ -117,16 +130,37 @@ export interface SchedulePhoneEventListenerConfig {
   battery?: boolean;
   /** 指定 Wi-Fi SSID；省略或空表示任意 Wi-Fi（无定位权限时安全降级）。 */
   wifiSsids?: string[];
+  /** 仅监听指定已配对蓝牙设备（address/name 至少一项非空）。 */
+  bluetoothDevices?: SchedulePhoneBluetoothDeviceTarget[];
+  /** 电量跨阈值边沿监听（direction + 0–100 阈值）。 */
+  batteryThresholds?: SchedulePhoneBatteryThreshold[];
 }
 
-/** BLE 事件上报类型（车辆蓝牙连/断/近场/解闭锁）。 */
-export type ScheduleBleEventType =
-  | 'connected'
-  | 'disconnected'
-  | 'near'
-  | 'left'
-  | 'unlock'
-  | 'lock';
+/** 手机权限结构化状态（区分未授权/定位关闭/原生不支持）。 */
+export type SchedulePhonePermissionStatusValue =
+  | 'granted'
+  | 'unavailable_no_permission'
+  | 'location_disabled'
+  | 'unsupported';
+
+export interface SchedulePhonePermissionStatus {
+  granted: boolean;
+  status: SchedulePhonePermissionStatusValue;
+}
+
+/** 已配对蓝牙设备结构化查询状态。 */
+export type SchedulePairedBluetoothDevicesStatusValue =
+  | 'granted'
+  | 'unavailable_no_permission'
+  | 'unsupported';
+
+export interface SchedulePairedBluetoothDevicesResult {
+  status: SchedulePairedBluetoothDevicesStatusValue;
+  devices: SchedulePairedBluetoothDevice[];
+}
+
+/** BLE 事件上报类型（与协议层 `SCHEDULE_BLE_EVENT_TYPES` 共用常量）。 */
+export type ScheduleBleEventType = (typeof SCHEDULE_BLE_EVENT_TYPES)[number];
 
 /** BLE 事件上报入口入参。 */
 export interface ScheduleBleEventInput {
@@ -169,7 +203,13 @@ interface ScheduleNativeModule {
   cancelPoll?(taskId: string): Promise<boolean>;
   getPollStatus?(): Promise<Partial<SchedulePollStatus> | null>;
   checkPhonePermission?(permission: SchedulePhonePermission): Promise<boolean>;
+  getPhonePermissionStatus?(
+    permission: SchedulePhonePermission,
+  ): Promise<Partial<SchedulePhonePermissionStatus> | null>;
   getPairedBluetoothDevices?(): Promise<SchedulePairedBluetoothDevice[] | null>;
+  getPairedBluetoothDevicesWithStatus?(): Promise<
+    Partial<SchedulePairedBluetoothDevicesResult> | null
+  >;
   startPhoneEventListener?(config: SchedulePhoneEventListenerConfig): Promise<boolean>;
   stopPhoneEventListener?(): Promise<boolean>;
   reportBleEvent?(input: ScheduleBleEventInput): Promise<boolean>;
@@ -292,7 +332,9 @@ function toNativeAlarm(input: ScheduleAlarmInput): Record<string, unknown> {
     title: input.title ?? '',
     enabled: input.enabled !== false,
   };
-  if (input.triggerId !== undefined) out.triggerId = input.triggerId;
+  if (typeof input.triggerId === 'string' && input.triggerId.trim()) {
+    out.triggerId = input.triggerId.trim();
+  }
   if (input.vin !== undefined) out.vin = input.vin;
   if (input.uid !== undefined) out.uid = input.uid;
   if (input.triggerKind !== undefined) out.triggerKind = input.triggerKind;
@@ -330,16 +372,24 @@ function normalizeSyncResult(result: ScheduleAlarmSyncResult | null | undefined)
 export async function syncAlarms(alarms: ScheduleAlarmInput[]): Promise<ScheduleAlarmSyncResult> {
   const mod = resolveScheduleNative();
   if (!mod || !Array.isArray(alarms)) return { ...EMPTY_SYNC_RESULT };
-  const result = await mod.syncAlarms(alarms.map(toNativeAlarm));
-  return normalizeSyncResult(result);
+  try {
+    const result = await mod.syncAlarms(alarms.map(toNativeAlarm));
+    return normalizeSyncResult(result);
+  } catch {
+    return { ...EMPTY_SYNC_RESULT };
+  }
 }
 
 /** 单条 upsert 闹钟（不影响其它已注册闹钟）；原生缺失或不支持时安全降级。 */
 export async function upsertAlarm(alarm: ScheduleAlarmInput): Promise<ScheduleAlarmSyncResult> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.upsertAlarm !== 'function') return { ...EMPTY_SYNC_RESULT };
-  const result = await mod.upsertAlarm(toNativeAlarm(alarm));
-  return normalizeSyncResult(result);
+  try {
+    const result = await mod.upsertAlarm(toNativeAlarm(alarm));
+    return normalizeSyncResult(result);
+  } catch {
+    return { ...EMPTY_SYNC_RESULT };
+  }
 }
 
 export async function cancelAlarm(taskId: string): Promise<boolean> {
@@ -499,6 +549,10 @@ const FALLBACK_POLL_STATUS: SchedulePollStatus = {
   nextPollAt: null,
 };
 
+function fallbackPollStatus(): SchedulePollStatus {
+  return { ...FALLBACK_POLL_STATUS, taskIds: [] };
+}
+
 function normalizeEventHistoryCursor(raw: unknown): ScheduleEventHistoryCursor | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
@@ -509,6 +563,37 @@ function normalizeEventHistoryCursor(raw: unknown): ScheduleEventHistoryCursor |
   const eventId = typeof record.eventId === 'string' ? record.eventId.trim() : '';
   if (occurredAt === null || !eventId) return null;
   return { occurredAt, eventId };
+}
+
+function normalizeEventHistoryQuery(raw: unknown): ScheduleEventHistoryQuery {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const record = raw as Record<string, unknown>;
+  const out: ScheduleEventHistoryQuery = {};
+  const cursor = normalizeEventHistoryCursor(record.cursor);
+  if (cursor) out.cursor = cursor;
+  if (
+    typeof record.limit === 'number' &&
+    Number.isFinite(record.limit) &&
+    record.limit > 0
+  ) {
+    out.limit = Math.floor(record.limit);
+  }
+  if (
+    typeof record.source === 'string' &&
+    (SCHEDULE_TRIGGER_SOURCES as readonly string[]).includes(record.source)
+  ) {
+    out.source = record.source as ScheduleTriggerSource;
+  }
+  if (typeof record.type === 'string' && record.type.trim()) {
+    out.type = record.type.trim();
+  }
+  if (typeof record.since === 'number' && Number.isFinite(record.since)) {
+    out.since = record.since;
+  }
+  if (typeof record.until === 'number' && Number.isFinite(record.until)) {
+    out.until = record.until;
+  }
+  return out;
 }
 
 function normalizeEventHistoryEntry(raw: unknown): ScheduleEventHistoryEntry | null {
@@ -572,8 +657,8 @@ export async function listEventHistory(
     return { ...EMPTY_EVENT_HISTORY_PAGE, entries: [] };
   }
   try {
-    const raw = await mod.listEventHistory(query ?? {});
-    if (!raw || typeof raw !== 'object') {
+    const raw = await mod.listEventHistory(normalizeEventHistoryQuery(query));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ...EMPTY_EVENT_HISTORY_PAGE, entries: [] };
     }
     const entries = Array.isArray(raw.entries)
@@ -645,7 +730,7 @@ export async function clearEventHistory(): Promise<boolean> {
 export async function schedulePoll(input: SchedulePollScheduleInput): Promise<boolean> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.schedulePoll !== 'function') return false;
-  if (!input || typeof input !== 'object') return false;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const taskId = typeof input.taskId === 'string' ? input.taskId.trim() : '';
   if (!taskId) return false;
   if (!(SCHEDULE_POLL_INTERVAL_MINUTES as readonly number[]).includes(input.intervalMinutes)) {
@@ -658,7 +743,12 @@ export async function schedulePoll(input: SchedulePollScheduleInput): Promise<bo
       ? { triggerId: input.triggerId.trim() }
       : {}),
     ...(Array.isArray(input.fields)
-      ? { fields: input.fields.filter((item): item is string => typeof item === 'string' && !!item.trim()) }
+      ? {
+          fields: input.fields
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0),
+        }
       : {}),
   };
   try {
@@ -668,12 +758,16 @@ export async function schedulePoll(input: SchedulePollScheduleInput): Promise<bo
   }
 }
 
-/** 取消指定任务/全部低频轮询；原生缺失时安全返回 false。 */
+/** 取消指定任务/全部低频轮询；仅省略 taskId 才允许取消全部，空白/非法入参 fail-closed。 */
 export async function cancelPoll(taskId?: string): Promise<boolean> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.cancelPoll !== 'function') return false;
+  if (taskId !== undefined) {
+    if (typeof taskId !== 'string' || !taskId.trim()) return false;
+  }
+  const arg = taskId === undefined ? '' : taskId.trim();
   try {
-    return Boolean(await mod.cancelPoll(typeof taskId === 'string' ? taskId.trim() : ''));
+    return Boolean(await mod.cancelPoll(arg));
   } catch {
     return false;
   }
@@ -682,10 +776,10 @@ export async function cancelPoll(taskId?: string): Promise<boolean> {
 /** 查询低频轮询状态；原生缺失时返回 supported=false 的安全空状态。 */
 export async function getPollStatus(): Promise<SchedulePollStatus> {
   const mod = resolveScheduleNative();
-  if (!mod || typeof mod.getPollStatus !== 'function') return { ...FALLBACK_POLL_STATUS };
+  if (!mod || typeof mod.getPollStatus !== 'function') return fallbackPollStatus();
   try {
     const raw = await mod.getPollStatus();
-    if (!raw || typeof raw !== 'object') return { ...FALLBACK_POLL_STATUS };
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallbackPollStatus();
     const interval = (SCHEDULE_POLL_INTERVAL_MINUTES as readonly number[]).includes(
       raw.intervalMinutes as number,
     )
@@ -709,7 +803,7 @@ export async function getPollStatus(): Promise<SchedulePollStatus> {
           : null,
     };
   } catch {
-    return { ...FALLBACK_POLL_STATUS };
+    return fallbackPollStatus();
   }
 }
 
@@ -727,52 +821,171 @@ export async function checkPhonePermission(permission: SchedulePhonePermission):
   }
 }
 
+/** 手机权限结构化状态：区分已授权/未授权/定位关闭/原生不支持。 */
+export async function getPhonePermissionStatus(
+  permission: SchedulePhonePermission,
+): Promise<SchedulePhonePermissionStatus> {
+  const mod = resolveScheduleNative();
+  if (!mod) return { granted: false, status: 'unsupported' };
+  if (permission !== 'notifications' && permission !== 'location' && permission !== 'bluetooth') {
+    return { granted: false, status: 'unsupported' };
+  }
+  if (typeof mod.getPhonePermissionStatus !== 'function') {
+    return { granted: false, status: 'unsupported' };
+  }
+  try {
+    const raw = await mod.getPhonePermissionStatus(permission);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { granted: false, status: 'unsupported' };
+    }
+    const status = raw.status;
+    if (
+      status === 'granted' ||
+      status === 'unavailable_no_permission' ||
+      status === 'location_disabled' ||
+      status === 'unsupported'
+    ) {
+      return {
+        granted: status === 'granted' && raw.granted !== false,
+        status,
+      };
+    }
+    if (typeof raw.granted === 'boolean') {
+      return raw.granted
+        ? { granted: true, status: 'granted' }
+        : { granted: false, status: 'unavailable_no_permission' };
+    }
+    return { granted: false, status: 'unsupported' };
+  } catch {
+    return { granted: false, status: 'unsupported' };
+  }
+}
+
+function normalizePairedBluetoothDevices(raw: unknown): SchedulePairedBluetoothDevice[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SchedulePairedBluetoothDevice[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = raw[index];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as unknown as Record<string, unknown>;
+    const address = typeof record.address === 'string' ? record.address.trim() : '';
+    const name = typeof record.name === 'string' ? record.name.trim() : '';
+    if (!address && !name) continue;
+    out.push({
+      name: name || address,
+      address,
+      bonded: record.bonded !== false,
+    });
+  }
+  return out;
+}
+
 /** 读取已配对蓝牙设备列表；原生缺失时返回空数组。 */
 export async function getPairedBluetoothDevices(): Promise<SchedulePairedBluetoothDevice[]> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.getPairedBluetoothDevices !== 'function') return [];
   try {
-    const raw = await mod.getPairedBluetoothDevices();
-    if (!Array.isArray(raw)) return [];
-    const out: SchedulePairedBluetoothDevice[] = [];
-    for (const item of raw) {
-      if (!item || typeof item !== 'object') continue;
-      const record = item as unknown as Record<string, unknown>;
-      const address = typeof record.address === 'string' ? record.address.trim() : '';
-      const name = typeof record.name === 'string' ? record.name.trim() : '';
-      if (!address && !name) continue;
-      out.push({
-        name: name || address,
-        address,
-        bonded: record.bonded !== false,
-      });
-    }
-    return out;
+    return normalizePairedBluetoothDevices(await mod.getPairedBluetoothDevices());
   } catch {
     return [];
   }
 }
 
-/** 启动手机本地事件监听；原生缺失时安全返回 false。 */
+/** 读取已配对蓝牙设备并返回结构化权限/降级状态。 */
+export async function getPairedBluetoothDevicesWithStatus(): Promise<SchedulePairedBluetoothDevicesResult> {
+  const mod = resolveScheduleNative();
+  if (!mod) return { status: 'unsupported', devices: [] };
+  if (typeof mod.getPairedBluetoothDevicesWithStatus !== 'function') {
+    return { status: 'unsupported', devices: [] };
+  }
+  try {
+    const raw = await mod.getPairedBluetoothDevicesWithStatus();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { status: 'unsupported', devices: [] };
+    }
+    const status = raw.status;
+    if (
+      status !== 'granted' &&
+      status !== 'unavailable_no_permission' &&
+      status !== 'unsupported'
+    ) {
+      return { status: 'unsupported', devices: [] };
+    }
+    return {
+      status,
+      devices: normalizePairedBluetoothDevices(raw.devices),
+    };
+  } catch {
+    return { status: 'unsupported', devices: [] };
+  }
+}
+
+/** 启动手机本地事件监听；原生缺失或配置非法时安全返回 false。 */
 export async function startPhoneEventListener(
   config: SchedulePhoneEventListenerConfig = {},
 ): Promise<boolean> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.startPhoneEventListener !== 'function') return false;
-  if (!config || typeof config !== 'object') return false;
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
   const payload: SchedulePhoneEventListenerConfig = {
     ...(config.wifi === true ? { wifi: true } : {}),
     ...(config.bluetooth === true ? { bluetooth: true } : {}),
     ...(config.charging === true ? { charging: true } : {}),
     ...(config.battery === true ? { battery: true } : {}),
-    ...(Array.isArray(config.wifiSsids)
-      ? {
-          wifiSsids: config.wifiSsids.filter(
-            (item): item is string => typeof item === 'string' && !!item.trim(),
-          ),
-        }
-      : {}),
   };
+  if (config.wifiSsids !== undefined) {
+    if (!Array.isArray(config.wifiSsids)) return false;
+    const wifiSsids: string[] = [];
+    for (let index = 0; index < config.wifiSsids.length; index += 1) {
+      const item = config.wifiSsids[index];
+      if (typeof item !== 'string' || !item.trim()) return false;
+      wifiSsids.push(item.trim());
+    }
+    payload.wifiSsids = wifiSsids;
+  }
+  if (config.bluetoothDevices !== undefined) {
+    if (!Array.isArray(config.bluetoothDevices)) return false;
+    const bluetoothDevices: SchedulePhoneBluetoothDeviceTarget[] = [];
+    for (let index = 0; index < config.bluetoothDevices.length; index += 1) {
+      const item = config.bluetoothDevices[index];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const rawAddress = (item as Record<string, unknown>).address;
+      const rawName = (item as Record<string, unknown>).name;
+      if (rawAddress !== undefined && typeof rawAddress !== 'string') return false;
+      if (rawName !== undefined && typeof rawName !== 'string') return false;
+      const address = typeof rawAddress === 'string' ? rawAddress.trim() : '';
+      const name = typeof rawName === 'string' ? rawName.trim() : '';
+      if (!address && !name) return false;
+      bluetoothDevices.push({
+        ...(address ? { address } : {}),
+        ...(name ? { name } : {}),
+      });
+    }
+    payload.bluetoothDevices = bluetoothDevices;
+  }
+  if (config.batteryThresholds !== undefined) {
+    if (!Array.isArray(config.batteryThresholds)) return false;
+    const batteryThresholds: SchedulePhoneBatteryThreshold[] = [];
+    for (let index = 0; index < config.batteryThresholds.length; index += 1) {
+      const item = config.batteryThresholds[index];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const record = item as unknown as Record<string, unknown>;
+      if (record.direction !== 'below' && record.direction !== 'above') return false;
+      if (
+        typeof record.thresholdPercent !== 'number' ||
+        !Number.isFinite(record.thresholdPercent) ||
+        record.thresholdPercent < 0 ||
+        record.thresholdPercent > 100
+      ) {
+        return false;
+      }
+      batteryThresholds.push({
+        direction: record.direction,
+        thresholdPercent: record.thresholdPercent,
+      });
+    }
+    payload.batteryThresholds = batteryThresholds;
+  }
   try {
     return Boolean(await mod.startPhoneEventListener(payload));
   } catch {
@@ -791,21 +1004,12 @@ export async function stopPhoneEventListener(): Promise<boolean> {
   }
 }
 
-const BLE_EVENT_TYPES: readonly ScheduleBleEventType[] = [
-  'connected',
-  'disconnected',
-  'near',
-  'left',
-  'unlock',
-  'lock',
-];
-
 /** 上报 BLE 事件入口；原生缺失或入参非法时安全返回 false。 */
 export async function reportBleEvent(input: ScheduleBleEventInput): Promise<boolean> {
   const mod = resolveScheduleNative();
   if (!mod || typeof mod.reportBleEvent !== 'function') return false;
-  if (!input || typeof input !== 'object') return false;
-  if (!BLE_EVENT_TYPES.includes(input.event)) return false;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  if (!(SCHEDULE_BLE_EVENT_TYPES as readonly string[]).includes(input.event)) return false;
   const payload: ScheduleBleEventInput = {
     event: input.event,
     ...(typeof input.taskId === 'string' && input.taskId.trim()

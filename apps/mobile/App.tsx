@@ -153,7 +153,7 @@ import { aiConfigStore } from './src/core/ai-config-store';
 import type { AiConfigSummary, AiControllerState } from '@xpeng/protocol/src/ai-contracts';
 import { feedbackHoldMs, setCommandRunnerDebugSeams } from './src/ui/command-runner';
 import type { ProximityCalibration } from '@xpeng/protocol/src/proximity-calibration';
-import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location.ts';
+import { vehicleLocationFromStatus } from '@xpeng/protocol/src/vehicle-location';
 import { DEFAULT_SUPPRESSION, type ProximitySuppression } from '@xpeng/protocol/src/proximity-suppression';
 import {
   availabilityMessage,

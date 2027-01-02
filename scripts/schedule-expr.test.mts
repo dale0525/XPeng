@@ -30,10 +30,6 @@ test('TriggerExpr：合法多源触发器与 OR/AND/NOT 组合通过', () => {
           { type: 'vehicle.poll', field: 'vehicle.locked', op: 'eq', value: true, intervalMinutes: 30 },
         ],
       },
-      {
-        type: 'not',
-        child: { type: 'phone.wifi', event: 'connected', ssid: 'OfficeWiFi' },
-      },
     ],
   };
   const result = validateTriggerExprJson(expr);
@@ -177,7 +173,7 @@ test('TriggerExpr：once 旧触发类型拒绝新建，非法时间/Cron 值拒�
 
   const badCron = validateTriggerExprJson({ type: 'time', kind: 'cron', expr: '* * *' });
   assert.equal(badCron.ok, false);
-  if (!badCron.ok) assert.equal(badCron.code, 'E_EXPR_INVALID_VALUE');
+  if (!badCron.ok) assert.equal(badCron.code, 'E_EXPR_INVALID_CRON');
 
   const badCustom = validateTriggerExprJson({ type: 'time', kind: 'custom', time: '08:00' });
   assert.equal(badCustom.ok, false);
@@ -393,4 +389,131 @@ test('ConditionExpr：嵌套深度上限、未知字段与非法 JSON 安全拦�
   });
   assert.equal(unknownTriggerField.ok, false);
   if (!unknownTriggerField.ok) assert.equal(unknownTriggerField.code, 'E_EXPR_UNKNOWN_FIELD');
+});
+
+test('TriggerExpr：叶子 triggerId 白名单且 trim 后非空', () => {
+  const ok = validateTriggerExprJson({ type: 'external', triggerId: '  t-1  ' });
+  assert.equal(ok.ok, true);
+  for (const triggerId of ['', '   ', null, 123, {}]) {
+    const result = validateTriggerExprJson({ type: 'external', triggerId });
+    assert.equal(result.ok, false, `triggerId=${String(triggerId)} 应被拒绝`);
+    if (!result.ok) {
+      assert.equal(result.code, 'E_EXPR_INVALID_VALUE');
+      assert.equal(result.path, '$.triggerId');
+      assert.ok(result.retryHint.length > 0);
+    }
+  }
+  const timeOk = validateTriggerExprJson({
+    type: 'time',
+    triggerId: 'morning',
+    kind: 'daily',
+    time: '07:00',
+  });
+  assert.equal(timeOk.ok, true);
+  const pollOk = validateTriggerExprJson({
+    type: 'vehicle.poll',
+    triggerId: 'poll-lock',
+    field: 'vehicle.locked',
+    op: 'eq',
+    value: true,
+    intervalMinutes: 30,
+  });
+  assert.equal(pollOk.ok, true);
+});
+
+test('TriggerExpr：Cron 复用标准 5 段校验并拒绝非法表达式', () => {
+  for (const expr of [
+    'foo bar baz qux quux',
+    '99 99 99 99 99',
+    '0 7 ? * MON-FRI',
+    '*/0 * * * *',
+    '0 0 31 2 *',
+    '@daily',
+    '0 7 * * 1#2',
+    '0 7 * * 1L',
+  ]) {
+    const result = validateTriggerExprJson({ type: 'time', kind: 'cron', expr });
+    assert.equal(result.ok, false, `cron=${expr} 应被拒绝`);
+    if (!result.ok) {
+      assert.equal(result.code, 'E_EXPR_INVALID_CRON');
+      assert.equal(result.path, '$.expr');
+      assert.ok(result.retryHint.length > 0);
+    }
+  }
+  const valid = validateTriggerExprJson({ type: 'time', kind: 'cron', expr: '0 7 * * 1-5' });
+  assert.equal(valid.ok, true);
+});
+
+test('TriggerExpr：正向分支布尔逻辑自底向上，OR 每个分支都须含正向触发', () => {
+  const orNot = validateTriggerExprJson({
+    type: 'or',
+    children: [
+      { type: 'external' },
+      { type: 'not', child: { type: 'phone.wifi', event: 'connected', ssid: 'Home' } },
+    ],
+  });
+  assert.equal(orNot.ok, false);
+  if (!orNot.ok) {
+    assert.equal(orNot.code, 'E_EXPR_NO_POSITIVE_TRIGGER');
+    assert.equal(orNot.path, '$.children[1]');
+  }
+
+  const orAllNotAnd = validateTriggerExprJson({
+    type: 'or',
+    children: [
+      { type: 'external' },
+      {
+        type: 'and',
+        windowMinutes: 10,
+        children: [{ type: 'not', child: { type: 'external' } }],
+      },
+    ],
+  });
+  assert.equal(orAllNotAnd.ok, false);
+  if (!orAllNotAnd.ok) {
+    assert.ok(
+      orAllNotAnd.code === 'E_EXPR_NO_POSITIVE_TRIGGER' ||
+        orAllNotAnd.code === 'E_EXPR_DEPTH_EXCEEDED',
+    );
+  }
+
+  const andAllNot = validateTriggerExprJson({
+    type: 'and',
+    windowMinutes: 10,
+    children: [
+      { type: 'not', child: { type: 'external' } },
+      { type: 'not', child: { type: 'phone.charging', event: 'started' } },
+    ],
+  });
+  assert.equal(andAllNot.ok, false);
+  if (!andAllNot.ok) assert.equal(andAllNot.code, 'E_EXPR_NO_POSITIVE_TRIGGER');
+});
+
+test('表达式：原型污染对象与 Infinity 安全拒绝不抛异常', () => {
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  const nullProtoResult = validateTriggerExprJson(nullProto);
+  assert.equal(nullProtoResult.ok, false);
+  if (!nullProtoResult.ok) assert.ok(nullProtoResult.code.length > 0);
+
+  const inherited = Object.create({ type: 'external' }) as Record<string, unknown>;
+  const inheritedResult = validateTriggerExprJson(inherited);
+  assert.equal(inheritedResult.ok, false);
+  if (!inheritedResult.ok) assert.equal(inheritedResult.code, 'E_EXPR_NOT_OBJECT');
+
+  const infinityTrigger = validateTriggerExprJson({
+    type: 'and',
+    windowMinutes: Number.POSITIVE_INFINITY,
+    children: [{ type: 'external' }, { type: 'external' }],
+  });
+  assert.equal(infinityTrigger.ok, false);
+  if (!infinityTrigger.ok) assert.equal(infinityTrigger.code, 'E_EXPR_WINDOW_MINUTES');
+
+  const infinityCondition = validateConditionExprJson({
+    type: 'condition',
+    field: 'vehicle.batteryPercent',
+    op: 'gte',
+    value: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(infinityCondition.ok, false);
+  if (!infinityCondition.ok) assert.equal(infinityCondition.code, 'E_EXPR_INVALID_VALUE');
 });

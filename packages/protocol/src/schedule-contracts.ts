@@ -5,6 +5,35 @@
  * `apps/mobile/src/core/schedule-store.ts`、`schedule-task-registry.ts`、Sub-2 原生调度
  * 与 Sub-3 后台运行器共享，Node 单测可直接 import。
  */
+import type { ConditionExpr, TriggerExpr } from './schedule-expr.ts';
+
+function safeDescribe(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    value === null ||
+    value === undefined
+  ) {
+    return String(value);
+  }
+  if (typeof value === 'bigint') return `${value.toString()}n`;
+  if (typeof value === 'symbol') return value.toString();
+  if (typeof value === 'function') return '[function]';
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json === 'string') {
+      return json.length > 80 ? `${json.slice(0, 77)}...` : json;
+    }
+  } catch {
+    // fall through
+  }
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
 
 /** 三档高敏安全策略；缺失/非法值一律 fail-closed 回落 `deny`。 */
 export type SchedulePolicy = 'deny' | 'rules_only' | 'all';
@@ -70,7 +99,7 @@ export function validateScheduleWaitSeconds(waitSeconds: unknown): { ok: boolean
   ) {
     return {
       ok: false,
-      reason: `不支持的步间等待 ${String(waitSeconds)}s：仅允许 ${SCHEDULE_ALLOWED_WAIT_SECONDS.join('/')} 秒`,
+      reason: `不支持的步间等待 ${safeDescribe(waitSeconds)}s：仅允许 ${SCHEDULE_ALLOWED_WAIT_SECONDS.join('/')} 秒`,
     };
   }
   return { ok: true };
@@ -166,7 +195,7 @@ export function validateNewScheduleTriggerKind(
   return {
     ok: false,
     code: 'E_TRIGGER_KIND_INVALID',
-    message: `不支持的触发类型：${String(kind)}`,
+    message: `不支持的触发类型：${safeDescribe(kind)}`,
   };
 }
 
@@ -182,6 +211,255 @@ export const SCHEDULE_CRON_ERROR_CODES = [
 
 /** 标准 5 段 Cron 错误码联合类型。 */
 export type ScheduleCronErrorCode = (typeof SCHEDULE_CRON_ERROR_CODES)[number];
+
+/** 标准 5 段 Cron 校验成功结果（含规范化表达式与展开字段，供纯函数调用方复用）。 */
+export interface ScheduleCronValidationSuccess {
+  ok: true;
+  normalized: string;
+  minute: number[];
+  hour: number[];
+  dom: number[];
+  month: number[];
+  dow: number[];
+  domRestricted: boolean;
+  dowRestricted: boolean;
+}
+
+export interface ScheduleCronValidationFailure {
+  ok: false;
+  code: ScheduleCronErrorCode;
+  message: string;
+}
+
+export type ScheduleCronValidationResult =
+  | ScheduleCronValidationSuccess
+  | ScheduleCronValidationFailure;
+
+const SCHEDULE_CRON_FIELD_DEFS = [
+  { key: 'minute', label: '分钟', min: 0, max: 59 },
+  { key: 'hour', label: '小时', min: 0, max: 23 },
+  { key: 'dom', label: '日', min: 1, max: 31 },
+  { key: 'month', label: '月', min: 1, max: 12 },
+  { key: 'dow', label: '周', min: 0, max: 7 },
+] as const;
+
+const SCHEDULE_CRON_ERROR_MESSAGES: Record<ScheduleCronErrorCode, string> = {
+  E_CRON_FIELD_COUNT: 'Cron 表达式必须为 5 段（分 时 日 月 周）',
+  E_CRON_OUT_OF_RANGE: 'Cron 字段数值超出允许范围',
+  E_CRON_RANGE_ORDER: 'Cron 范围起点不能大于终点',
+  E_CRON_STEP_INVALID: 'Cron 步长必须为正整数，且左侧只能是 * 或 a-b 范围',
+  E_CRON_SYNTAX: 'Cron 表达式语法非法（不支持名称、?、L、W、#、@ 宏）',
+  E_CRON_NO_OCCURRENCE: 'Cron 表达式在 8 年内没有可触发时刻',
+};
+
+function cronFailure(code: ScheduleCronErrorCode, detail?: string): ScheduleCronValidationFailure {
+  const base = SCHEDULE_CRON_ERROR_MESSAGES[code];
+  return {
+    ok: false,
+    code,
+    message: detail ? `${base}：${detail}` : base,
+  };
+}
+
+function parseCronFieldValues(
+  rawField: string,
+  field: (typeof SCHEDULE_CRON_FIELD_DEFS)[number],
+): { values: number[]; error?: ScheduleCronValidationFailure } {
+  const items = rawField.split(',');
+  const values = new Set<number>();
+  const add = (value: number) => {
+    values.add(field.key === 'dow' ? value % 7 : value);
+  };
+  for (const item of items) {
+    if (!item) {
+      return {
+        values: [],
+        error: cronFailure('E_CRON_SYNTAX', `${field.label}字段存在空列表项`),
+      };
+    }
+    if (item.includes('/')) {
+      const slash = item.indexOf('/');
+      const left = item.slice(0, slash);
+      const stepText = item.slice(slash + 1);
+      if (!/^\d+$/.test(stepText) || Number(stepText) <= 0) {
+        return {
+          values: [],
+          error: cronFailure('E_CRON_STEP_INVALID', `${field.label}字段步长 "${stepText}" 非法`),
+        };
+      }
+      if (left !== '*' && !/^\d+-\d+$/.test(left)) {
+        return {
+          values: [],
+          error: cronFailure('E_CRON_STEP_INVALID', `${field.label}字段步长左侧 "${left}" 非法`),
+        };
+      }
+      const step = Number(stepText);
+      let start: number;
+      let end: number;
+      if (left === '*') {
+        start = field.min;
+        end = field.max;
+      } else {
+        const [aText, bText] = left.split('-');
+        start = Number(aText);
+        end = Number(bText);
+        if (
+          !Number.isInteger(start) ||
+          !Number.isInteger(end) ||
+          start < field.min ||
+          start > field.max ||
+          end < field.min ||
+          end > field.max
+        ) {
+          return {
+            values: [],
+            error: cronFailure('E_CRON_OUT_OF_RANGE', `${field.label}字段 ${left} 超出范围`),
+          };
+        }
+        if (start > end) {
+          return {
+            values: [],
+            error: cronFailure('E_CRON_RANGE_ORDER', `${field.label}字段范围 ${left} 起点大于终点`),
+          };
+        }
+      }
+      for (let value = start; value <= end; value += step) add(value);
+      continue;
+    }
+    if (item === '*') {
+      for (let value = field.min; value <= field.max; value += 1) add(value);
+      continue;
+    }
+    if (/^\d+$/.test(item)) {
+      const value = Number(item);
+      if (value < field.min || value > field.max) {
+        return {
+          values: [],
+          error: cronFailure('E_CRON_OUT_OF_RANGE', `${field.label}字段 ${item} 超出范围`),
+        };
+      }
+      add(value);
+      continue;
+    }
+    if (/^\d+-\d+$/.test(item)) {
+      const [aText, bText] = item.split('-');
+      const a = Number(aText);
+      const b = Number(bText);
+      if (a < field.min || a > field.max || b < field.min || b > field.max) {
+        return {
+          values: [],
+          error: cronFailure('E_CRON_OUT_OF_RANGE', `${field.label}字段 ${item} 超出范围`),
+        };
+      }
+      if (a > b) {
+        return {
+          values: [],
+          error: cronFailure('E_CRON_RANGE_ORDER', `${field.label}字段范围 ${item} 起点大于终点`),
+        };
+      }
+      for (let value = a; value <= b; value += 1) add(value);
+      continue;
+    }
+    return {
+      values: [],
+      error: cronFailure('E_CRON_SYNTAX', `${field.label}字段包含不支持的语法 "${item}"`),
+    };
+  }
+  return { values: [...values].sort((a, b) => a - b) };
+}
+
+function cronDaysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function cronDayMatches(
+  ast: Pick<
+    ScheduleCronValidationSuccess,
+    'dom' | 'dow' | 'domRestricted' | 'dowRestricted'
+  >,
+  year: number,
+  month: number,
+  day: number,
+): boolean {
+  const domMatch = ast.dom.includes(day);
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const dowMatch = ast.dow.includes(dow);
+  if (ast.domRestricted && ast.dowRestricted) return domMatch || dowMatch;
+  if (ast.domRestricted) return domMatch;
+  if (ast.dowRestricted) return dowMatch;
+  return true;
+}
+
+function cronHasAnyDateOccurrence(
+  ast: Pick<
+    ScheduleCronValidationSuccess,
+    'month' | 'dom' | 'dow' | 'domRestricted' | 'dowRestricted'
+  >,
+  startYear: number,
+  startMonth: number,
+  startDay: number,
+): boolean {
+  let year = startYear;
+  let month = startMonth;
+  let day = startDay;
+  const limitYear = startYear + 8;
+  while (year < limitYear || (year === limitYear && month === startMonth && day <= startDay)) {
+    if (ast.month.includes(month) && cronDayMatches(ast, year, month, day)) return true;
+    day += 1;
+    if (day > cronDaysInMonth(year, month)) {
+      day = 1;
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 校验标准 5 段 Cron 表达式（与 `schedule-cron-vectors.json` 规则一致）：
+ * 禁止 @macro、英文星期、`?`/`L`/`W`/`#`、步长 0、越界与倒序区间，并检查 8 年内可触发。
+ */
+export function validateScheduleCronExpression(expr: unknown): ScheduleCronValidationResult {
+  if (typeof expr !== 'string') return cronFailure('E_CRON_FIELD_COUNT');
+  const trimmed = expr.trim();
+  if (!trimmed) return cronFailure('E_CRON_FIELD_COUNT');
+  if (trimmed.startsWith('@')) return cronFailure('E_CRON_SYNTAX', '不支持 @daily 等宏');
+  const rawFields = trimmed.split(/\s+/);
+  if (rawFields.length !== 5) {
+    return cronFailure('E_CRON_FIELD_COUNT', `当前为 ${rawFields.length} 段`);
+  }
+  const parsedFields: Record<(typeof SCHEDULE_CRON_FIELD_DEFS)[number]['key'], number[]> = {
+    minute: [],
+    hour: [],
+    dom: [],
+    month: [],
+    dow: [],
+  };
+  for (let i = 0; i < SCHEDULE_CRON_FIELD_DEFS.length; i += 1) {
+    const def = SCHEDULE_CRON_FIELD_DEFS[i]!;
+    const result = parseCronFieldValues(rawFields[i]!, def);
+    if (result.error) return result.error;
+    parsedFields[def.key] = result.values;
+  }
+  const result: ScheduleCronValidationSuccess = {
+    ok: true,
+    normalized: rawFields.join(' '),
+    minute: parsedFields.minute,
+    hour: parsedFields.hour,
+    dom: parsedFields.dom,
+    month: parsedFields.month,
+    dow: parsedFields.dow,
+    domRestricted: rawFields[2] !== '*',
+    dowRestricted: rawFields[4] !== '*',
+  };
+  if (!cronHasAnyDateOccurrence(result, 2026, 1, 1)) {
+    return cronFailure('E_CRON_NO_OCCURRENCE');
+  }
+  return result;
+}
 
 /** 时间触发定义（本地时间 HH:mm 或标准 5 段 Cron 表达式）。 */
 export interface ScheduleTrigger {
@@ -226,6 +504,8 @@ export interface ScheduleTaskBase {
   title: string;
   enabled: boolean;
   trigger: ScheduleTrigger;
+  /** 多触发器表达式树（Wave 1/2 新模型；缺省时回退旧 `trigger` 单触发器）。 */
+  triggerExpr?: TriggerExpr;
   guards?: ScheduleGuards;
   notifyMode: ScheduleNotifyMode;
   maxDailyRuns: number;
@@ -239,6 +519,8 @@ export interface ScheduleTaskBase {
 export interface RuleScheduleTask extends ScheduleTaskBase {
   mode: 'rule';
   actions: ScheduleAction[];
+  /** 限制条件表达式树（仅固定规则模式配置；AI 助手模式不含配置层限制条件）。 */
+  conditionExpr?: ConditionExpr;
 }
 
 /** AI 任务：自然语言提示词，由受控 AI 上下文执行。 */
@@ -262,6 +544,20 @@ export const SCHEDULE_TRIGGER_SOURCES = [
 
 export type ScheduleTriggerSource = (typeof SCHEDULE_TRIGGER_SOURCES)[number];
 
+/** BLE / 车辆近场与解闭锁事件全集（协议与原生桥共用，防止枚举漂移）。 */
+export const SCHEDULE_BLE_EVENT_TYPES = [
+  'connected',
+  'disconnected',
+  'near',
+  'leave',
+  'auto_unlock',
+  'auto_lock',
+  'unlock',
+  'lock',
+] as const;
+
+export type ScheduleBleEventType = (typeof SCHEDULE_BLE_EVENT_TYPES)[number];
+
 /** `alarms.v2` 复合键：(taskId, triggerId)。 */
 export interface ScheduleAlarmKeyV2 {
   taskId: string;
@@ -275,7 +571,17 @@ function isNonEmptyKeyPart(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-/** 确定性编码 `alarms.v2` 复合键；非法入参返回 null。 */
+/** 是否以保留前缀 `alarms.v2:` 开头（裸 V1 taskId 禁止使用，防与 V2 复合键伪造碰撞）。 */
+export function isReservedScheduleAlarmKeyV2TaskId(taskId: unknown): boolean {
+  return typeof taskId === 'string' && taskId.trim().startsWith(SCHEDULE_ALARM_KEY_V2_PREFIX);
+}
+
+/** 旧版裸 V1 taskId 合法性：非空字符串且不得占用 `alarms.v2:` 保留前缀。 */
+export function isValidLegacyScheduleAlarmTaskId(taskId: unknown): taskId is string {
+  return isNonEmptyKeyPart(taskId) && !isReservedScheduleAlarmKeyV2TaskId(taskId);
+}
+
+/** 确定性编码 `alarms.v2` 复合键；非法入参/保留前缀 taskId 返回 null。 */
 export function encodeScheduleAlarmKeyV2(
   input: ScheduleAlarmKeyV2 | null | undefined,
 ): string | null {
@@ -283,20 +589,25 @@ export function encodeScheduleAlarmKeyV2(
     !input ||
     typeof input !== 'object' ||
     !isNonEmptyKeyPart(input.taskId) ||
-    !isNonEmptyKeyPart(input.triggerId)
+    !isNonEmptyKeyPart(input.triggerId) ||
+    isReservedScheduleAlarmKeyV2TaskId(input.taskId)
   ) {
     return null;
   }
   return `${SCHEDULE_ALARM_KEY_V2_PREFIX}${JSON.stringify([input.taskId, input.triggerId])}`;
 }
 
-/** 解析 `alarms.v2` 复合键；旧版单键/非法格式一律返回 null。 */
+/** 解析 `alarms.v2` 复合键；旧版单键/非规范空白 JSON/保留前缀一律返回 null。 */
 export function parseScheduleAlarmKeyV2(key: unknown): ScheduleAlarmKeyV2 | null {
   if (typeof key !== 'string' || !key.startsWith(SCHEDULE_ALARM_KEY_V2_PREFIX)) return null;
+  const payload = key.slice(SCHEDULE_ALARM_KEY_V2_PREFIX.length);
   try {
-    const parsed: unknown = JSON.parse(key.slice(SCHEDULE_ALARM_KEY_V2_PREFIX.length));
+    const parsed: unknown = JSON.parse(payload);
     if (!Array.isArray(parsed) || parsed.length !== 2) return null;
     if (!isNonEmptyKeyPart(parsed[0]) || !isNonEmptyKeyPart(parsed[1])) return null;
+    if (isReservedScheduleAlarmKeyV2TaskId(parsed[0])) return null;
+    // 拒绝含多余空白的非规范 JSON（必须与 encode 输出逐字节一致）。
+    if (JSON.stringify(parsed) !== payload) return null;
     return { taskId: parsed[0], triggerId: parsed[1] };
   } catch {
     return null;

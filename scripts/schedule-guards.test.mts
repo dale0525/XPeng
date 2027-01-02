@@ -338,3 +338,29 @@ test('守卫：apparentTemperatureC 缺失/null/NaN 时体感温度安全回退 
     assert.equal(over.snapshot.apparentTempC, 12);
   }
 });
+
+test('守卫：apparentTemperatureC=0℃ 保持 0 值，不被 falsy 回退到室外温度', async () => {
+  const deps = baseDeps({
+    weatherClient: {
+      async getWeather() {
+        return {
+          ok: true,
+          temperatureC: 10,
+          apparentTemperatureC: 0,
+          weatherText: '晴',
+          precipitationProbabilityPercent: 0,
+          unavailableReason: null,
+        } as never;
+      },
+    },
+  });
+  const over = await evaluateScheduleGuards({ weather: { minTempC: 5 } }, deps);
+  assert.equal(over.ok, false);
+  assert.match(over.skippedReason ?? '', /体感 0℃ 未高于 5℃/);
+  assert.equal(over.snapshot.outsideTempC, 10);
+  assert.equal(over.snapshot.apparentTempC, 0);
+
+  const ok = await evaluateScheduleGuards({ weather: { maxTempC: 5 } }, deps);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.snapshot.apparentTempC, 0);
+});

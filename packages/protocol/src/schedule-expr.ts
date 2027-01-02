@@ -12,6 +12,7 @@ import {
   SCHEDULE_ACTIVE_TRIGGER_KINDS,
   SCHEDULE_POLL_INTERVAL_MINUTES,
   isActiveScheduleTriggerKind,
+  validateScheduleCronExpression,
   type ScheduleActiveTriggerKind,
   type SchedulePollIntervalMinutes,
 } from './schedule-contracts.ts';
@@ -24,6 +25,12 @@ export const SCHEDULE_EXPR_MAX_NODES = 64;
 export const SCHEDULE_TRIGGER_AND_WINDOW_MIN_MINUTES = 1;
 /** TriggerExpr AND 滑动窗最大分钟数。 */
 export const SCHEDULE_TRIGGER_AND_WINDOW_MAX_MINUTES = 60;
+/** 表达式 JSON 字符串入参最大字符数（防 DoS）。 */
+export const SCHEDULE_EXPR_MAX_JSON_CHARS = 32_768;
+/** 单个字符串字段/取值最大字符数（防 DoS）。 */
+export const SCHEDULE_EXPR_MAX_STRING_CHARS = 256;
+/** `in` / `notIn` 列表取值最大元素数（防 DoS）。 */
+export const SCHEDULE_EXPR_MAX_LIST_ITEMS = 64;
 
 /** 统一结构化错误码。 */
 export const SCHEDULE_EXPR_ERROR_CODES = [
@@ -35,6 +42,7 @@ export const SCHEDULE_EXPR_ERROR_CODES = [
   'E_EXPR_UNVERIFIED_FIELD',
   'E_EXPR_UNKNOWN_OPERATOR',
   'E_EXPR_INVALID_VALUE',
+  'E_EXPR_INVALID_CRON',
   'E_EXPR_EMPTY_CHILDREN',
   'E_EXPR_DEPTH_EXCEEDED',
   'E_EXPR_NODE_LIMIT',
@@ -142,6 +150,9 @@ export type ScheduleConditionField =
   | 'phone.charging'
   | 'phone.network'
   | 'phone.wifiSsid';
+
+/** 低频车况轮询可用的车辆字段（仅 `vehicle.*` 已实证字段）。 */
+export type ScheduleVehiclePollField = Extract<ScheduleConditionField, `vehicle.${string}`>;
 
 export interface ScheduleConditionFieldSpec {
   field: ScheduleConditionField;
@@ -324,6 +335,8 @@ function isUnverifiedBField(name: string): boolean {
 
 export interface ScheduleTimeTriggerExpr {
   type: 'time';
+  /** 叶子触发器稳定 id（多触发器 `alarms.v2` 复合键与日志归因用）。 */
+  triggerId?: string;
   kind: ScheduleActiveTriggerKind;
   /** `HH:mm`；非 `cron` 必填。 */
   time?: string;
@@ -336,27 +349,32 @@ export interface ScheduleTimeTriggerExpr {
 
 export interface ScheduleExternalTriggerExpr {
   type: 'external';
+  triggerId?: string;
 }
 
 export interface ScheduleVehicleProximityTriggerExpr {
   type: 'vehicle.proximity';
+  triggerId?: string;
   event: 'near' | 'leave';
   maxDistanceM?: number;
 }
 
 export interface ScheduleVehicleLockTriggerExpr {
   type: 'vehicle.lock';
+  triggerId?: string;
   event: 'auto_unlock' | 'auto_lock' | 'lock' | 'unlock';
 }
 
 export interface ScheduleVehicleBleTriggerExpr {
   type: 'vehicle.ble';
+  triggerId?: string;
   event: 'connected' | 'disconnected';
 }
 
 export interface ScheduleVehiclePollTriggerExpr {
   type: 'vehicle.poll';
-  field: ScheduleConditionField;
+  triggerId?: string;
+  field: ScheduleVehiclePollField;
   op: ScheduleConditionOperator;
   value: ScheduleConditionValue;
   /** 缺省 30 分钟；仅允许 15 / 30 / 60。 */
@@ -365,12 +383,14 @@ export interface ScheduleVehiclePollTriggerExpr {
 
 export interface SchedulePhoneWifiTriggerExpr {
   type: 'phone.wifi';
+  triggerId?: string;
   event: 'connected' | 'disconnected';
   ssid?: string;
 }
 
 export interface SchedulePhoneBluetoothTriggerExpr {
   type: 'phone.bluetooth';
+  triggerId?: string;
   event: 'connected' | 'disconnected';
   deviceAddress?: string;
   deviceName?: string;
@@ -378,11 +398,13 @@ export interface SchedulePhoneBluetoothTriggerExpr {
 
 export interface SchedulePhoneChargingTriggerExpr {
   type: 'phone.charging';
+  triggerId?: string;
   event: 'started' | 'stopped';
 }
 
 export interface SchedulePhoneBatteryTriggerExpr {
   type: 'phone.battery';
+  triggerId?: string;
   direction: 'below' | 'above';
   thresholdPercent: number;
 }
@@ -459,8 +481,42 @@ function fail(
   return { ok: false, code, path, message, retryHint, value };
 }
 
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function safeDescribe(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    value === null ||
+    value === undefined
+  ) {
+    return String(value);
+  }
+  if (typeof value === 'bigint') return `${value.toString()}n`;
+  if (typeof value === 'symbol') return value.toString();
+  if (typeof value === 'function') return '[function]';
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json === 'string') {
+      return json.length > 80 ? `${json.slice(0, 77)}...` : json;
+    }
+  } catch {
+    // fall through
+  }
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function parseJsonObject(
@@ -468,6 +524,15 @@ function parseJsonObject(
 ): { ok: true; value: Record<string, unknown> } | ScheduleExprValidationError {
   let raw: unknown = input;
   if (typeof input === 'string') {
+    if (input.length > SCHEDULE_EXPR_MAX_JSON_CHARS) {
+      return fail(
+        'E_EXPR_INVALID_VALUE',
+        '$',
+        `表达式 JSON 字符串长度超过上限 ${SCHEDULE_EXPR_MAX_JSON_CHARS}`,
+        `请精简表达式，JSON 字符串长度不得超过 ${SCHEDULE_EXPR_MAX_JSON_CHARS} 字符`,
+        input.slice(0, 80),
+      );
+    }
     try {
       raw = JSON.parse(input);
     } catch {
@@ -522,8 +587,11 @@ function checkUnknownKeys(
 
 interface ExprState {
   nodes: number;
-  /** 仅 TriggerExpr 使用：不在 NOT 下的正向触发叶子数量。 */
-  positiveLeaves?: number;
+}
+
+interface TriggerNodeResult {
+  error: ScheduleExprValidationError | null;
+  hasPositive: boolean;
 }
 
 function enterNode(
@@ -558,7 +626,12 @@ function readType(
   obj: Record<string, unknown>,
   path: string,
 ): { ok: true; type: string } | ScheduleExprValidationError {
-  if (!('type' in obj) || obj.type === undefined || obj.type === null || obj.type === '') {
+  if (
+    !hasOwn(obj, 'type') ||
+    obj.type === undefined ||
+    obj.type === null ||
+    obj.type === ''
+  ) {
     return fail(
       'E_EXPR_MISSING_TYPE',
       `${path}.type`,
@@ -637,7 +710,7 @@ function validateConditionOp(
     return fail(
       'E_EXPR_UNKNOWN_OPERATOR',
       path,
-      `字段 ${spec.field} 不支持算子 ${String(rawOp)}`,
+      `字段 ${spec.field} 不支持算子 ${safeDescribe(rawOp)}`,
       `允许的算子：${spec.operators.join(' / ')}`,
       rawOp,
     );
@@ -678,16 +751,21 @@ function validateConditionValue(
           op,
         );
       }
-      if (!Array.isArray(value) || value.length === 0) {
+      if (
+        !Array.isArray(value) ||
+        value.length === 0 ||
+        value.length > SCHEDULE_EXPR_MAX_LIST_ITEMS
+      ) {
         return fail(
           'E_EXPR_INVALID_VALUE',
           path,
-          `字段 ${spec.field} 的 ${op} 取值必须是非空数字数组`,
-          '请提供非空数字数组，例如 [1, 2, 3]',
+          `字段 ${spec.field} 的 ${op} 取值必须是非空数字数组且不超过 ${SCHEDULE_EXPR_MAX_LIST_ITEMS} 项`,
+          `请提供 1–${SCHEDULE_EXPR_MAX_LIST_ITEMS} 项的非空数字数组，例如 [1, 2, 3]`,
           value,
         );
       }
-      for (const item of value) {
+      for (let index = 0; index < value.length; index += 1) {
+        const item = value[index];
         if (typeof item !== 'number' || !Number.isFinite(item)) {
           return fail(
             'E_EXPR_INVALID_VALUE',
@@ -838,24 +916,44 @@ function validateConditionValue(
       if (
         !Array.isArray(value) ||
         value.length === 0 ||
-        value.some((item) => typeof item !== 'string' || !item.trim())
+        value.length > SCHEDULE_EXPR_MAX_LIST_ITEMS
       ) {
         return fail(
           'E_EXPR_INVALID_VALUE',
           path,
-          `字段 ${spec.field} 的 ${op} 取值必须是非空字符串数组`,
-          '请提供非空字符串数组',
+          `字段 ${spec.field} 的 ${op} 取值必须是非空字符串数组且不超过 ${SCHEDULE_EXPR_MAX_LIST_ITEMS} 项`,
+          `请提供 1–${SCHEDULE_EXPR_MAX_LIST_ITEMS} 项的非空字符串数组`,
           value,
         );
       }
+      for (let index = 0; index < value.length; index += 1) {
+        const item = value[index];
+        if (
+          typeof item !== 'string' ||
+          !item.trim() ||
+          item.length > SCHEDULE_EXPR_MAX_STRING_CHARS
+        ) {
+          return fail(
+            'E_EXPR_INVALID_VALUE',
+            path,
+            `字段 ${spec.field} 的数组元素必须是长度不超过 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 的非空字符串`,
+            `请检查数组中的每个字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
+            item,
+          );
+        }
+      }
       return null;
     }
-    if (typeof value !== 'string' || !value.trim()) {
+    if (
+      typeof value !== 'string' ||
+      !value.trim() ||
+      value.length > SCHEDULE_EXPR_MAX_STRING_CHARS
+    ) {
       return fail(
         'E_EXPR_INVALID_VALUE',
         path,
-        `字段 ${spec.field} 需要非空字符串`,
-        '请将 value 设为非空字符串',
+        `字段 ${spec.field} 需要非空字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
+        `请将 value 设为非空字符串，长度不超过 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符`,
         value,
       );
     }
@@ -868,15 +966,27 @@ function validateConditionValue(
       if (
         !Array.isArray(value) ||
         value.length === 0 ||
-        value.some((item) => typeof item !== 'string' || !allowed.includes(item))
+        value.length > SCHEDULE_EXPR_MAX_LIST_ITEMS
       ) {
         return fail(
           'E_EXPR_INVALID_VALUE',
           path,
-          `字段 ${spec.field} 的 ${op} 取值必须是允许枚举值组成的非空数组`,
+          `字段 ${spec.field} 的 ${op} 取值必须是允许枚举值组成的非空数组且不超过 ${SCHEDULE_EXPR_MAX_LIST_ITEMS} 项`,
           `允许值：${allowed.join(' / ')}`,
           value,
         );
+      }
+      for (let index = 0; index < value.length; index += 1) {
+        const item = value[index];
+        if (typeof item !== 'string' || !allowed.includes(item)) {
+          return fail(
+            'E_EXPR_INVALID_VALUE',
+            path,
+            `字段 ${spec.field} 的 ${op} 取值包含不允许的枚举值`,
+            `允许值：${allowed.join(' / ')}`,
+            item,
+          );
+        }
       }
       return null;
     }
@@ -884,7 +994,7 @@ function validateConditionValue(
       return fail(
         'E_EXPR_INVALID_VALUE',
         path,
-        `字段 ${spec.field} 取值 ${String(value)} 不在允许枚举内`,
+        `字段 ${spec.field} 取值 ${safeDescribe(value)} 不在允许枚举内`,
         `允许值：${allowed.join(' / ')}`,
         value,
       );
@@ -913,12 +1023,16 @@ function validateConditionValue(
         );
       }
     }
-    if (typeof value.name !== 'string' || !value.name.trim()) {
+    if (
+      typeof value.name !== 'string' ||
+      !value.name.trim() ||
+      value.name.length > SCHEDULE_EXPR_MAX_STRING_CHARS
+    ) {
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.name`,
-        '常用地点条件 name 必须是非空字符串',
-        '请填写常用地点名称',
+        `常用地点条件 name 必须是非空字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
+        `请填写常用地点名称，长度不超过 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符`,
         value.name,
       );
     }
@@ -951,7 +1065,7 @@ function validateTimeTriggerLeaf(
 ): ScheduleExprValidationError | null {
   const unknown = checkUnknownKeys(
     obj,
-    ['type', 'kind', 'time', 'expr', 'weekdays', 'windowSeconds'],
+    ['type', 'triggerId', 'kind', 'time', 'expr', 'weekdays', 'windowSeconds'],
     path,
   );
   if (unknown) return unknown;
@@ -969,7 +1083,7 @@ function validateTimeTriggerLeaf(
     return fail(
       'E_EXPR_INVALID_VALUE',
       `${path}.kind`,
-      `不支持的时间触发类型：${String(kind)}`,
+      `不支持的时间触发类型：${safeDescribe(kind)}`,
       `允许值：${SCHEDULE_ACTIVE_TRIGGER_KINDS.join(' / ')}（禁止 once）`,
       kind,
     );
@@ -1000,12 +1114,13 @@ function validateTimeTriggerLeaf(
         obj.time ?? obj.weekdays,
       );
     }
-    if (typeof obj.expr !== 'string' || obj.expr.trim().split(/\s+/).length !== 5) {
+    const cron = validateScheduleCronExpression(obj.expr);
+    if (!cron.ok) {
       return fail(
-        'E_EXPR_INVALID_VALUE',
+        'E_EXPR_INVALID_CRON',
         `${path}.expr`,
-        'cron 触发必须提供标准 5 段 Cron 表达式',
-        '请提供 "minute hour dom month dow" 5 段表达式，例如 "0 7 * * 1-5"',
+        `Cron 表达式非法（${cron.code}）：${cron.message}`,
+        '请提供标准 5 段 Cron（minute hour dom month dow，例如 "0 7 * * 1-5"）；禁止 @macro、英文星期、?/L/W/#、*/0、越界与倒序区间',
         obj.expr,
       );
     }
@@ -1030,13 +1145,23 @@ function validateTimeTriggerLeaf(
     );
   }
   if (kind === 'custom') {
-    if (
-      !Array.isArray(obj.weekdays) ||
-      obj.weekdays.length === 0 ||
-      obj.weekdays.some(
-        (day) => typeof day !== 'number' || !Number.isInteger(day) || day < 0 || day > 6,
-      )
-    ) {
+    const weekdays = obj.weekdays;
+    let validWeekdays = Array.isArray(weekdays) && weekdays.length > 0;
+    if (validWeekdays && Array.isArray(weekdays)) {
+      for (let index = 0; index < weekdays.length; index += 1) {
+        const day = weekdays[index];
+        if (
+          typeof day !== 'number' ||
+          !Number.isInteger(day) ||
+          day < 0 ||
+          day > 6
+        ) {
+          validWeekdays = false;
+          break;
+        }
+      }
+    }
+    if (!validWeekdays) {
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.weekdays`,
@@ -1063,7 +1188,7 @@ function validateVehiclePollLeaf(
 ): ScheduleExprValidationError | null {
   const unknown = checkUnknownKeys(
     obj,
-    ['type', 'field', 'op', 'value', 'intervalMinutes'],
+    ['type', 'triggerId', 'field', 'op', 'value', 'intervalMinutes'],
     path,
   );
   if (unknown) return unknown;
@@ -1075,7 +1200,7 @@ function validateVehiclePollLeaf(
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.intervalMinutes`,
-        `轮询间隔 ${String(obj.intervalMinutes)} 分钟不受支持`,
+        `轮询间隔 ${safeDescribe(obj.intervalMinutes)} 分钟不受支持`,
         `仅允许 ${SCHEDULE_POLL_INTERVAL_MINUTES.join(' / ')} 分钟档位（缺省 30 分钟）`,
         obj.intervalMinutes,
       );
@@ -1094,7 +1219,7 @@ function validateVehiclePollLeaf(
   }
   const op = validateConditionOp(field.spec, obj.op, `${path}.op`);
   if (!op.ok) return op;
-  if (!('value' in obj)) {
+  if (!hasOwn(obj, 'value')) {
     return fail(
       'E_EXPR_INVALID_VALUE',
       `${path}.value`,
@@ -1106,15 +1231,39 @@ function validateVehiclePollLeaf(
   return validateConditionValue(field.spec, op.op, obj.value, `${path}.value`);
 }
 
+function validateTriggerIdField(
+  obj: Record<string, unknown>,
+  path: string,
+): ScheduleExprValidationError | null {
+  if (!hasOwn(obj, 'triggerId')) return null;
+  const triggerId = obj.triggerId;
+  if (
+    typeof triggerId !== 'string' ||
+    !triggerId.trim() ||
+    triggerId.length > SCHEDULE_EXPR_MAX_STRING_CHARS
+  ) {
+    return fail(
+      'E_EXPR_INVALID_VALUE',
+      `${path}.triggerId`,
+      `triggerId 必须是非空字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
+      '请提供 trim 后非空的 triggerId，或省略该字段',
+      triggerId,
+    );
+  }
+  return null;
+}
+
 function validateTriggerLeaf(
   type: string,
   obj: Record<string, unknown>,
   path: string,
 ): ScheduleExprValidationError | null {
+  const triggerIdError = validateTriggerIdField(obj, path);
+  if (triggerIdError) return triggerIdError;
   if (type === 'time') return validateTimeTriggerLeaf(obj, path);
-  if (type === 'external') return checkUnknownKeys(obj, ['type'], path);
+  if (type === 'external') return checkUnknownKeys(obj, ['type', 'triggerId'], path);
   if (type === 'vehicle.proximity') {
-    const unknown = checkUnknownKeys(obj, ['type', 'event', 'maxDistanceM'], path);
+    const unknown = checkUnknownKeys(obj, ['type', 'triggerId', 'event', 'maxDistanceM'], path);
     if (unknown) return unknown;
     if (obj.event !== 'near' && obj.event !== 'leave') {
       return fail(
@@ -1144,7 +1293,7 @@ function validateTriggerLeaf(
     return null;
   }
   if (type === 'vehicle.lock') {
-    const unknown = checkUnknownKeys(obj, ['type', 'event'], path);
+    const unknown = checkUnknownKeys(obj, ['type', 'triggerId', 'event'], path);
     if (unknown) return unknown;
     if (
       obj.event !== 'auto_unlock' &&
@@ -1155,7 +1304,7 @@ function validateTriggerLeaf(
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.event`,
-        `vehicle.lock.event 非法：${String(obj.event)}`,
+        `vehicle.lock.event 非法：${safeDescribe(obj.event)}`,
         "允许值：'auto_unlock' / 'auto_lock' / 'lock' / 'unlock'",
         obj.event,
       );
@@ -1163,7 +1312,7 @@ function validateTriggerLeaf(
     return null;
   }
   if (type === 'vehicle.ble') {
-    const unknown = checkUnknownKeys(obj, ['type', 'event'], path);
+    const unknown = checkUnknownKeys(obj, ['type', 'triggerId', 'event'], path);
     if (unknown) return unknown;
     if (obj.event !== 'connected' && obj.event !== 'disconnected') {
       return fail(
@@ -1178,7 +1327,7 @@ function validateTriggerLeaf(
   }
   if (type === 'vehicle.poll') return validateVehiclePollLeaf(obj, path);
   if (type === 'phone.wifi') {
-    const unknown = checkUnknownKeys(obj, ['type', 'event', 'ssid'], path);
+    const unknown = checkUnknownKeys(obj, ['type', 'triggerId', 'event', 'ssid'], path);
     if (unknown) return unknown;
     if (obj.event !== 'connected' && obj.event !== 'disconnected') {
       return fail(
@@ -1189,12 +1338,17 @@ function validateTriggerLeaf(
         obj.event,
       );
     }
-    if (obj.ssid !== undefined && (typeof obj.ssid !== 'string' || !obj.ssid.trim())) {
+    if (
+      obj.ssid !== undefined &&
+      (typeof obj.ssid !== 'string' ||
+        !obj.ssid.trim() ||
+        obj.ssid.length > SCHEDULE_EXPR_MAX_STRING_CHARS)
+    ) {
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.ssid`,
-        'phone.wifi.ssid 必须是非空字符串',
-        '请填写具体 Wi-Fi 名称，或省略该字段表示任意 Wi-Fi',
+        `phone.wifi.ssid 必须是非空字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
+        `请填写具体 Wi-Fi 名称（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符），或省略该字段表示任意 Wi-Fi`,
         obj.ssid,
       );
     }
@@ -1203,7 +1357,7 @@ function validateTriggerLeaf(
   if (type === 'phone.bluetooth') {
     const unknown = checkUnknownKeys(
       obj,
-      ['type', 'event', 'deviceAddress', 'deviceName'],
+      ['type', 'triggerId', 'event', 'deviceAddress', 'deviceName'],
       path,
     );
     if (unknown) return unknown;
@@ -1218,11 +1372,16 @@ function validateTriggerLeaf(
     }
     for (const key of ['deviceAddress', 'deviceName'] as const) {
       const value = obj[key];
-      if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+      if (
+        value !== undefined &&
+        (typeof value !== 'string' ||
+          !value.trim() ||
+          value.length > SCHEDULE_EXPR_MAX_STRING_CHARS)
+      ) {
         return fail(
           'E_EXPR_INVALID_VALUE',
           `${path}.${key}`,
-          `${key} 必须是非空字符串`,
+          `${key} 必须是非空字符串（最长 ${SCHEDULE_EXPR_MAX_STRING_CHARS} 字符）`,
           '请填写已配对蓝牙设备地址或名称，或省略该字段',
           value,
         );
@@ -1231,7 +1390,7 @@ function validateTriggerLeaf(
     return null;
   }
   if (type === 'phone.charging') {
-    const unknown = checkUnknownKeys(obj, ['type', 'event'], path);
+    const unknown = checkUnknownKeys(obj, ['type', 'triggerId', 'event'], path);
     if (unknown) return unknown;
     if (obj.event !== 'started' && obj.event !== 'stopped') {
       return fail(
@@ -1245,7 +1404,11 @@ function validateTriggerLeaf(
     return null;
   }
   if (type === 'phone.battery') {
-    const unknown = checkUnknownKeys(obj, ['type', 'direction', 'thresholdPercent'], path);
+    const unknown = checkUnknownKeys(
+      obj,
+      ['type', 'triggerId', 'direction', 'thresholdPercent'],
+      path,
+    );
     if (unknown) return unknown;
     if (obj.direction !== 'below' && obj.direction !== 'above') {
       return fail(
@@ -1286,28 +1449,30 @@ function validateTriggerNode(
   path: string,
   depth: number,
   state: ExprState,
-  negated: boolean,
-): ScheduleExprValidationError | null {
+): TriggerNodeResult {
   const nodeError = enterNode(state, depth, path, raw);
-  if (nodeError) return nodeError;
+  if (nodeError) return { error: nodeError, hasPositive: false };
   if (!isPlainObject(raw)) {
-    return fail(
-      'E_EXPR_NOT_OBJECT',
-      path,
-      '表达式节点必须是 JSON 对象',
-      '请为每个节点提供包含 type 的 JSON 对象',
-      raw,
-    );
+    return {
+      error: fail(
+        'E_EXPR_NOT_OBJECT',
+        path,
+        '表达式节点必须是 JSON 对象',
+        '请为每个节点提供包含 type 的 JSON 对象',
+        raw,
+      ),
+      hasPositive: false,
+    };
   }
   const typeResult = readType(raw, path);
-  if (!typeResult.ok) return typeResult;
+  if (!typeResult.ok) return { error: typeResult, hasPositive: false };
   const type = typeResult.type;
 
   if (type === 'or' || type === 'and') {
     const allowed =
       type === 'and' ? ['type', 'windowMinutes', 'children'] : ['type', 'children'];
     const unknown = checkUnknownKeys(raw, allowed, path);
-    if (unknown) return unknown;
+    if (unknown) return { error: unknown, hasPositive: false };
     if (type === 'and') {
       const windowMinutes = raw.windowMinutes;
       if (
@@ -1316,52 +1481,82 @@ function validateTriggerNode(
         windowMinutes < SCHEDULE_TRIGGER_AND_WINDOW_MIN_MINUTES ||
         windowMinutes > SCHEDULE_TRIGGER_AND_WINDOW_MAX_MINUTES
       ) {
-        return fail(
-          'E_EXPR_WINDOW_MINUTES',
-          `${path}.windowMinutes`,
-          `AND 滑动窗 windowMinutes 非法：${String(windowMinutes)}`,
-          `windowMinutes 必须是 ${SCHEDULE_TRIGGER_AND_WINDOW_MIN_MINUTES}–${SCHEDULE_TRIGGER_AND_WINDOW_MAX_MINUTES} 的整数分钟`,
-          windowMinutes,
-        );
+        return {
+          error: fail(
+            'E_EXPR_WINDOW_MINUTES',
+            `${path}.windowMinutes`,
+            `AND 滑动窗 windowMinutes 非法：${safeDescribe(windowMinutes)}`,
+            `windowMinutes 必须是 ${SCHEDULE_TRIGGER_AND_WINDOW_MIN_MINUTES}–${SCHEDULE_TRIGGER_AND_WINDOW_MAX_MINUTES} 的整数分钟`,
+            windowMinutes,
+          ),
+          hasPositive: false,
+        };
       }
     }
     const children = validateChildrenArray(raw, path);
-    if (!children.ok) return children;
+    if (!children.ok) return { error: children, hasPositive: false };
+    let anyPositive = false;
     for (let index = 0; index < children.children.length; index += 1) {
-      const childError = validateTriggerNode(
+      const childResult = validateTriggerNode(
         children.children[index],
         `${path}.children[${index}]`,
         depth + 1,
         state,
-        negated,
       );
-      if (childError) return childError;
+      if (childResult.error) return { error: childResult.error, hasPositive: false };
+      if (type === 'or' && !childResult.hasPositive) {
+        return {
+          error: fail(
+            'E_EXPR_NO_POSITIVE_TRIGGER',
+            `${path}.children[${index}]`,
+            'OR 分支缺少正向驱动触发（不允许孤立 NOT 或全 NOT 的 AND 分支）',
+            '请为该 OR 分支加入至少一个正向触发叶子（如 time / external / phone.* / vehicle.*）',
+            children.children[index],
+          ),
+          hasPositive: false,
+        };
+      }
+      if (childResult.hasPositive) anyPositive = true;
     }
-    return null;
+    if (type === 'and' && !anyPositive) {
+      return {
+        error: fail(
+          'E_EXPR_NO_POSITIVE_TRIGGER',
+          `${path}.children`,
+          'AND 组合至少需要 1 个正向驱动触发分支（不能全部被 NOT 抑制）',
+          '请为 AND 加入至少一个正向触发叶子（如 time / external / phone.* / vehicle.*）',
+          children.children,
+        ),
+        hasPositive: false,
+      };
+    }
+    return { error: null, hasPositive: true };
   }
 
   if (type === 'not') {
     const unknown = checkUnknownKeys(raw, ['type', 'child'], path);
-    if (unknown) return unknown;
-    if (!('child' in raw)) {
-      return fail(
-        'E_EXPR_INVALID_VALUE',
-        `${path}.child`,
-        'NOT 节点缺少 child',
-        '请在 child 中提供被静默抑制的子表达式',
-        undefined,
-      );
+    if (unknown) return { error: unknown, hasPositive: false };
+    if (!hasOwn(raw, 'child')) {
+      return {
+        error: fail(
+          'E_EXPR_INVALID_VALUE',
+          `${path}.child`,
+          'NOT 节点缺少 child',
+          '请在 child 中提供被静默抑制的子表达式',
+          undefined,
+        ),
+        hasPositive: false,
+      };
     }
-    return validateTriggerNode(raw.child, `${path}.child`, depth + 1, state, !negated);
+    const childResult = validateTriggerNode(raw.child, `${path}.child`, depth + 1, state);
+    if (childResult.error) return { error: childResult.error, hasPositive: false };
+    // NOT 为静默抑制，不贡献正向驱动分支（抑制单调，不做双重否定翻转）。
+    return { error: null, hasPositive: false };
   }
 
   const leafError = validateTriggerLeaf(type, raw, path);
-  if (leafError) return leafError;
-  if (!negated) {
-    // 正向驱动分支计数：不在 NOT 下的叶子视为正向触发。
-    state.positiveLeaves = (state.positiveLeaves ?? 0) + 1;
-  }
-  return null;
+  if (leafError) return { error: leafError, hasPositive: false };
+  return { error: null, hasPositive: true };
 }
 
 // ── ConditionExpr 校验 ────────────────────────────────────────────────────────
@@ -1376,7 +1571,7 @@ function validateConditionLeaf(
   if (!field.ok) return field;
   const op = validateConditionOp(field.spec, obj.op, `${path}.op`);
   if (!op.ok) return op;
-  if (!('value' in obj)) {
+  if (!hasOwn(obj, 'value')) {
     return fail(
       'E_EXPR_INVALID_VALUE',
       `${path}.value`,
@@ -1429,7 +1624,7 @@ function validateConditionNode(
   if (type === 'not') {
     const unknown = checkUnknownKeys(raw, ['type', 'child'], path);
     if (unknown) return unknown;
-    if (!('child' in raw)) {
+    if (!hasOwn(raw, 'child')) {
       return fail(
         'E_EXPR_INVALID_VALUE',
         `${path}.child`,
@@ -1461,7 +1656,7 @@ export function validateTriggerExprJson(
   const parsed = parseJsonObject(input);
   if (!parsed.ok) return parsed;
   const root = parsed.value;
-  if (root.type === 'not') {
+  if (hasOwn(root, 'type') && root.type === 'not') {
     return fail(
       'E_EXPR_ROOT_NOT',
       '$.type',
@@ -1470,10 +1665,10 @@ export function validateTriggerExprJson(
       root.type,
     );
   }
-  const state: ExprState = { nodes: 0, positiveLeaves: 0 };
-  const error = validateTriggerNode(root, '$', 0, state, false);
-  if (error) return error;
-  if ((state.positiveLeaves ?? 0) === 0) {
+  const state: ExprState = { nodes: 0 };
+  const outcome = validateTriggerNode(root, '$', 0, state);
+  if (outcome.error) return outcome.error;
+  if (!outcome.hasPositive) {
     return fail(
       'E_EXPR_NO_POSITIVE_TRIGGER',
       '$',
