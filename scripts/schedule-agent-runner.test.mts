@@ -12,8 +12,11 @@ import { base64Encode } from '../packages/protocol/src/bytes.ts';
 import { syntheticAuthFrame } from './remote-start-vectors.mts';
 import {
   assertControlAllowed,
+  consumeControlAuth,
+  issueScheduleGrant,
   resetControlGate,
   revokeAllScheduleGrants,
+  revokeScheduleGrant,
 } from '../packages/protocol/src/ai-control-gate.ts';
 import { createScheduleRuntime } from '../apps/mobile/src/core/schedule-runtime.ts';
 import { resolveScheduleEngineStore } from '../apps/mobile/src/core/schedule-rule-engine.ts';
@@ -27,7 +30,12 @@ import type {
   StreamChatRequest,
   ToolCall,
 } from '../apps/mobile/src/core/ai/openai-client.ts';
-import type { NormalizedVehicleContext } from '../apps/mobile/src/core/ai/vehicle-tools.ts';
+import {
+  executeVehicleAction,
+  resolveTicketArgs,
+  type NormalizedVehicleContext,
+  type VehicleToolRuntime,
+} from '../apps/mobile/src/core/ai/vehicle-tools.ts';
 import type {
   AgentScheduleTask,
   RuleScheduleTask,
@@ -748,11 +756,13 @@ test('AI 后台执行器：绑桩 pile.start 经真实 assertControlAllowed；po
     () => okResult('已解锁'),
   ]);
   let capturedAuth: unknown = null;
+  let capturedMsgContent: Record<string, unknown> | null = null;
   const allRunner = createScheduleAgentRunner(
     baseAgentDeps(allFake.store, {
       openAiClient: allClient.client,
       sendCommand: async (def, _timeout, auth) => {
         capturedAuth = auth;
+        capturedMsgContent = def.msgContent;
         assert.doesNotThrow(() =>
           assertControlAllowed(auth, def.id, task.vin, NOW, {
             uid: task.uid,
@@ -767,10 +777,11 @@ test('AI 后台执行器：绑桩 pile.start 经真实 assertControlAllowed；po
   const allResult = await allRunner.executeTask(task, { slot: 'slot_all_real_gate' });
   assert.equal(allResult.status, 'success', allResult.message);
   assert.ok(capturedAuth);
+  assert.ok(capturedMsgContent);
   assert.throws(() =>
     assertControlAllowed(capturedAuth as never, 'door.unlock', task.vin, NOW, {
       uid: task.uid,
-      args: (capturedAuth as { grant?: { argsHash?: unknown } }).grant?.argsHash ?? {},
+      args: capturedMsgContent!,
     }),
   );
 });
@@ -804,6 +815,310 @@ test('AI 后台执行器：执行中 bumpScheduleEpoch 撤销 grant 后物理下
   );
   const result = await runner.executeTask(task, { slot: 'slot_epoch_revoke' });
   assert.equal(denied, 1);
+  assert.notEqual(result.status, 'success');
+});
+
+test('R2 N-P1-2：schedule remote.start 在 fetchAuthData 期间 bumpScheduleEpoch 后严禁签发/下发 stepGrant', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const fake = makeFakeStore(task, { policy: 'all' });
+  const { client } = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'remote.start' })]),
+    () => okResult('已远程启动'),
+  ]);
+  let fetchCalls = 0;
+  let remoteSends = 0;
+  const runner = createScheduleAgentRunner(
+    baseAgentDeps(fake.store, {
+      openAiClient: client,
+      remoteStart: {
+        fetchAuthData: async () => {
+          fetchCalls += 1;
+          fake.bumpEpoch();
+          return [base64Encode(syntheticAuthFrame(131, 2))];
+        },
+        sendCommand: async () => {
+          remoteSends += 1;
+          return { ok: true, msgId: 'm1', echo: { code: 200, msg: '成功' } };
+        },
+      },
+    }),
+  );
+  const result = await runner.executeTask(task, { slot: 'slot_remote_epoch_bump' });
+  assert.equal(fetchCalls, 1);
+  assert.equal(remoteSends, 0);
+  assert.notEqual(result.status, 'success');
+});
+
+test('R2 N-P1-2：schedule 高敏 BLE 写前可证明失败回退云端时派生并消费独立 stepGrant，finally 撤销', async () => {
+  resetControlGate();
+  const ctx = makeCtx({ vehicleTypeCode: 'DF' });
+  const registry = buildToolRegistry({
+    vehicle: {
+      vin: ctx.vin,
+      vehicleTypeCode: 'DF',
+      permissions: ctx.permissions,
+      equipment: ctx.equipment,
+      function: ctx.function,
+    },
+    isOwner: true,
+    now: NOW,
+  });
+  const args = resolveTicketArgs('door.unlock', {}, 'DF', {});
+  const makeAuth = (grant: ReturnType<typeof issueScheduleGrant>) => ({
+    origin: 'schedule' as const,
+    mode: 'agent' as const,
+    policy: 'all' as const,
+    uid: ctx.uid,
+    vin: ctx.vin,
+    epoch: 5,
+    boundPileMac: null,
+    taskId: 'task_agent_1',
+    slot: 'slot_ble_fallback',
+    grant,
+  });
+
+  const run = async (cloudConsumes: boolean) => {
+    const parentGrant = issueScheduleGrant({
+      uid: ctx.uid,
+      vin: ctx.vin,
+      epoch: 5,
+      commandId: 'door.unlock',
+      args,
+      mode: 'agent',
+      taskId: 'task_agent_1',
+      now: NOW,
+    });
+    const auth = makeAuth(parentGrant);
+    let bleCalls = 0;
+    let cloudCalls = 0;
+    let bleGrantId = '';
+    let cloudGrantId = '';
+    let capturedCloudAuth: unknown = null;
+    const runtime: VehicleToolRuntime = {
+      clock: () => NOW,
+      pendingWindowMs: 10,
+      getBinding: () => ({ uid: ctx.uid, vin: ctx.vin, epoch: 5 }),
+      getContext: () => ctx,
+      isTurnAlive: () => true,
+      getScheduleEpoch: () => 5,
+      bleWrite: async (req) => {
+        bleCalls += 1;
+        const reqAuth = req.auth as { origin?: string; grant?: { grantId?: string } };
+        assert.equal(reqAuth.origin, 'schedule');
+        bleGrantId = reqAuth.grant?.grantId ?? '';
+        // authorizedBleWrite 已在进入回调前消费本步 stepGrant。
+        assert.throws(() =>
+          assertControlAllowed(req.auth, req.commandId ?? 'door.unlock', ctx.vin, NOW, {
+            uid: ctx.uid,
+            args: req.args ?? {},
+            boundPileMac: null,
+          }),
+        );
+        const err = new Error('车辆不在蓝牙范围内');
+        err.name = 'BleOutOfRangeError';
+        throw err;
+      },
+      sendCommand: async (def, _timeout, cloudAuth) => {
+        cloudCalls += 1;
+        capturedCloudAuth = cloudAuth;
+        const rec = cloudAuth as { origin?: string; grant?: { grantId?: string } };
+        assert.equal(rec.origin, 'schedule');
+        cloudGrantId = rec.grant?.grantId ?? '';
+        if (cloudConsumes) {
+          assert.doesNotThrow(() =>
+            assertControlAllowed(cloudAuth, def.id, ctx.vin, NOW, {
+              uid: ctx.uid,
+              args: def.msgContent,
+              boundPileMac: null,
+            }),
+          );
+        }
+        return { ok: true, msgId: 'cloud' };
+      },
+    };
+    const outcome = await executeVehicleAction({
+      registry,
+      actionId: 'door.unlock',
+      args: {},
+      auth: auth as never,
+      expectedUid: ctx.uid,
+      expectedVin: ctx.vin,
+      expectedEpoch: 5,
+      runtime,
+    });
+    return {
+      outcome,
+      bleCalls,
+      cloudCalls,
+      bleGrantId,
+      cloudGrantId,
+      parentGrant,
+      auth,
+      capturedCloudAuth,
+    };
+  };
+
+  const consumedRun = await run(true);
+  assert.equal(consumedRun.outcome.ok, true, consumedRun.outcome.message);
+  assert.equal(consumedRun.bleCalls, 1);
+  assert.equal(consumedRun.cloudCalls, 1);
+  assert.ok(consumedRun.bleGrantId);
+  assert.ok(consumedRun.cloudGrantId);
+  assert.notEqual(consumedRun.cloudGrantId, consumedRun.bleGrantId);
+  assert.throws(() =>
+    assertControlAllowed(consumedRun.auth as never, 'door.unlock', ctx.vin, NOW, {
+      uid: ctx.uid,
+      args,
+      boundPileMac: null,
+    }),
+  );
+  assert.throws(() =>
+    assertControlAllowed(consumedRun.capturedCloudAuth as never, 'door.unlock', ctx.vin, NOW, {
+      uid: ctx.uid,
+      args,
+      boundPileMac: null,
+    }),
+  );
+  assert.equal(revokeScheduleGrant(consumedRun.cloudGrantId), false);
+
+  // 下游未消费 stepGrant 时，finally 必须撤销，不得残留可重放授权。
+  const revokedRun = await run(false);
+  assert.equal(revokedRun.outcome.ok, true, revokedRun.outcome.message);
+  assert.ok(revokedRun.cloudGrantId);
+  assert.throws(() =>
+    assertControlAllowed(revokedRun.capturedCloudAuth as never, 'door.unlock', ctx.vin, NOW, {
+      uid: ctx.uid,
+      args,
+      boundPileMac: null,
+    }),
+  );
+});
+
+test('R2 N-P1-2：已被撤销/已消费的 scheduleAuth.grant 传入 executeVehicleAction 立即拒绝', async () => {
+  resetControlGate();
+  const ctx = makeCtx({ vehicleTypeCode: 'DF' });
+  const registry = buildToolRegistry({
+    vehicle: {
+      vin: ctx.vin,
+      vehicleTypeCode: 'DF',
+      permissions: ctx.permissions,
+      equipment: ctx.equipment,
+      function: ctx.function,
+    },
+    isOwner: true,
+    now: NOW,
+  });
+  const args = resolveTicketArgs('door.unlock', {}, 'DF', {});
+  const issueParent = () =>
+    issueScheduleGrant({
+      uid: ctx.uid,
+      vin: ctx.vin,
+      epoch: 5,
+      commandId: 'door.unlock',
+      args,
+      mode: 'agent',
+      taskId: 'task_agent_1',
+      now: NOW,
+    });
+  const authWith = (grant: ReturnType<typeof issueScheduleGrant>) => ({
+    origin: 'schedule' as const,
+    mode: 'agent' as const,
+    policy: 'all' as const,
+    uid: ctx.uid,
+    vin: ctx.vin,
+    epoch: 5,
+    boundPileMac: null,
+    taskId: 'task_agent_1',
+    grant,
+  });
+  let sends = 0;
+  let bles = 0;
+  const runtime: VehicleToolRuntime = {
+    clock: () => NOW,
+    pendingWindowMs: 10,
+    getBinding: () => ({ uid: ctx.uid, vin: ctx.vin, epoch: 5 }),
+    getContext: () => ctx,
+    isTurnAlive: () => true,
+    getScheduleEpoch: () => 5,
+    bleWrite: async () => {
+      bles += 1;
+      return { code: 200 };
+    },
+    sendCommand: async () => {
+      sends += 1;
+      return { ok: true, msgId: 'm1' };
+    },
+  };
+
+  const revokedGrant = issueParent();
+  assert.equal(revokeScheduleGrant(revokedGrant.grantId), true);
+  const revokedOutcome = await executeVehicleAction({
+    registry,
+    actionId: 'door.unlock',
+    args: {},
+    auth: authWith(revokedGrant) as never,
+    expectedUid: ctx.uid,
+    expectedVin: ctx.vin,
+    expectedEpoch: 5,
+    runtime,
+  });
+  assert.equal(revokedOutcome.ok, false);
+  assert.equal(revokedOutcome.status, 'blocked');
+  assert.match(revokedOutcome.message, /不存在或已被使用/);
+
+  const consumedGrant = issueParent();
+  assert.doesNotThrow(() =>
+    consumeControlAuth(authWith(consumedGrant) as never, 'door.unlock', ctx.vin, NOW, {
+      uid: ctx.uid,
+      args,
+      epoch: 5,
+      boundPileMac: null,
+    }),
+  );
+  const consumedOutcome = await executeVehicleAction({
+    registry,
+    actionId: 'door.unlock',
+    args: {},
+    auth: authWith(consumedGrant) as never,
+    expectedUid: ctx.uid,
+    expectedVin: ctx.vin,
+    expectedEpoch: 5,
+    runtime,
+  });
+  assert.equal(consumedOutcome.ok, false);
+  assert.equal(consumedOutcome.status, 'blocked');
+  assert.match(consumedOutcome.message, /不存在或已被使用/);
+  assert.equal(sends, 0);
+  assert.equal(bles, 0);
+});
+
+test('R2 P2-2：getEpoch 抛异常时 fail-closed，不回落 0 放行高敏签票/下发', async () => {
+  resetControlGate();
+  const task = makeAgentTask();
+  const fake = makeFakeStore(task, { policy: 'all' });
+  const failingStore = {
+    ...fake.store,
+    async getEpoch() {
+      throw new Error('storage down');
+    },
+  };
+  const { client } = makeFakeClient([
+    () => okResult('', [tc('c1', 'control_vehicle', { commandId: 'door.unlock' })]),
+    () => okResult('已解锁'),
+  ]);
+  let sends = 0;
+  const runner = createScheduleAgentRunner(
+    baseAgentDeps(failingStore, {
+      openAiClient: client,
+      sendCommand: async () => {
+        sends += 1;
+        return { ok: true, msgId: 'm1', echo: { cmd_type: 0 } };
+      },
+    }),
+  );
+  const result = await runner.executeTask(task, { slot: 'slot_epoch_throw' });
+  assert.equal(sends, 0);
   assert.notEqual(result.status, 'success');
 });
 

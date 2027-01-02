@@ -656,6 +656,17 @@ export function consumeControlAuth(
     throw new ControlGateError('forbidden', '未知控制来源，拒绝执行');
   }
 
+  if (commandId === 'pile.start' || commandId === 'pile.stop') {
+    const bound = normalizePileMac(context.boundPileMac);
+    const target = normalizePileMac(context.mac);
+    if (!bound) {
+      throw new ControlGateError('forbidden', '未绑定常用私桩 MAC，拒绝 AI 私桩动作（禁止后台盲扫）');
+    }
+    if (!target || target !== bound) {
+      throw new ControlGateError('forbidden', '目标私桩 MAC 与已绑定常用私桩不匹配，拒绝 AI 私桩动作');
+    }
+  }
+
   const risk = classifyCommandRisk(commandId, {
     boundPileMac: context.boundPileMac,
     mac: context.mac,
@@ -822,7 +833,12 @@ export async function authorizedBleWrite<T>(
   if (origin === 'human') return write(null);
 
   if (origin === 'schedule') {
-    const scheduleAuth = auth as ScheduleControlAuth;
+    const rawScheduleAuth = auth as ScheduleControlAuth;
+    const effectiveBound = request.boundPileMac ?? rawScheduleAuth.boundPileMac;
+    const scheduleAuth: ScheduleControlAuth =
+      effectiveBound === rawScheduleAuth.boundPileMac
+        ? rawScheduleAuth
+        : { ...rawScheduleAuth, boundPileMac: effectiveBound };
     const now = request.now ?? Date.now();
     assertScheduleBleChannelAllowed(
       scheduleAuth,
@@ -851,6 +867,16 @@ export async function authorizedBleWrite<T>(
 
   if (request.channel === 'summon' || request.channel === 'ble-v3') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${request.channel} 渠道写帧`);
+  }
+  if (
+    request.channel === 'ble-v2' &&
+    typeof request.commandId === 'string' &&
+    request.commandId.trim().startsWith('pile.')
+  ) {
+    throw new ControlGateError(
+      'forbidden',
+      `AI ble-v2 渠道禁止执行私桩动作：${request.commandId.trim()}`,
+    );
   }
   if (request.channel === 'pile') {
     if (request.commandId !== 'pile.start' && request.commandId !== 'pile.stop') {
@@ -1132,6 +1158,16 @@ export function beginBleOperation(request: BeginBleOperationRequest): BleOperati
 
   if (channel !== 'ble-v2' && channel !== 'pile') {
     throw new ControlGateError('forbidden', `AI 不可通过 ${channel} 渠道发起操作`);
+  }
+  if (
+    channel === 'ble-v2' &&
+    typeof request.commandId === 'string' &&
+    request.commandId.trim().startsWith('pile.')
+  ) {
+    throw new ControlGateError(
+      'forbidden',
+      `AI ble-v2 渠道禁止执行私桩动作：${request.commandId.trim()}`,
+    );
   }
   if (channel === 'pile') {
     if (request.commandId !== 'pile.start' && request.commandId !== 'pile.stop') {

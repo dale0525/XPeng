@@ -1106,14 +1106,16 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
   let activeBoundPileMac: string | null = normalizePileMac(deps.boundPileMac ?? null);
   const isScheduleOrigin = (deps.controlOrigin ?? 'agent') === 'schedule';
   const currentSchedulePolicy = (): SchedulePolicy => normalizeSchedulePolicy(deps.schedulePolicy);
-  const currentScheduleEpoch = async (): Promise<number> => {
+  const currentScheduleEpoch = async (): Promise<number | null> => {
+    if (!deps.getScheduleEpoch) return 0;
     try {
-      const value = await deps.getScheduleEpoch?.();
+      const value = await deps.getScheduleEpoch();
       return typeof value === 'number' && Number.isFinite(value) && value >= 0
         ? Math.floor(value)
-        : 0;
+        : null;
     } catch {
-      return 0;
+      // 读不到当前代次时 fail-closed：绝不回落 0 放行后续高敏签票。
+      return null;
     }
   };
   const buildScheduleAuth = (
@@ -1142,6 +1144,7 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
     pendingWindowMs,
     boundPileMac: activeBoundPileMac,
     getBoundPileMac: deps.getBoundPileMac,
+    getScheduleEpoch: deps.getScheduleEpoch,
     pileRunner: deps.pileRunner,
     getBinding: () => {
       const binding = sessionStore.getBinding();
@@ -1720,13 +1723,27 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
       });
       return { ok: false, reason };
     }
-    const auth: ControlAuthContext = isScheduleOrigin
-      ? buildScheduleAuth(binding, await currentScheduleEpoch())
-      : {
-          origin: 'agent',
-          uid: binding.uid,
-          vin: binding.vin,
-        };
+    let auth: ControlAuthContext;
+    if (isScheduleOrigin) {
+      const epoch = await currentScheduleEpoch();
+      if (epoch === null) {
+        const reason = '无法读取当前车辆代次，已拒绝本次定时任务操作';
+        updateStep(turn, call.stepId, {
+          status: 'error',
+          result: JSON.stringify({ ok: false, reason }),
+          errorCode: 'blocked',
+          endedAt: clock(),
+        });
+        return { ok: false, reason };
+      }
+      auth = buildScheduleAuth(binding, epoch);
+    } else {
+      auth = {
+        origin: 'agent',
+        uid: binding.uid,
+        vin: binding.vin,
+      };
+    }
     const outcome = await executeVehicleAction({
       registry: turn.registry,
       actionId: call.action.id,
@@ -2453,6 +2470,28 @@ export function createToolEngine(deps: ToolEngineDeps): AiController {
         return;
       }
       const epoch = await currentScheduleEpoch();
+      if (epoch === null) {
+        const message = '无法读取当前车辆代次，已拒绝签发定时任务高敏授权';
+        meta.resolve({
+          kind: 'confirmed',
+          outcome: {
+            ok: false,
+            actionId: meta.actionId,
+            label: meta.actionId,
+            riskLevel: 'sensitive',
+            status: 'blocked',
+            message,
+            reason: message,
+            result: {
+              ok: false,
+              status: 'blocked',
+              action: meta.actionId,
+              reason: message,
+            },
+          },
+        });
+        return;
+      }
       try {
         scheduleGrant = issueScheduleGrant({
           uid: binding.uid,

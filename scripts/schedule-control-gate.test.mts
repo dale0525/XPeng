@@ -1188,6 +1188,89 @@ test('日志脱敏：裸坐标正序/逆序均擦除，正常数字不误伤', a
   assert.equal(serialized.includes('12.34, 56.78'), true);
   assert.equal(serialized.includes('v1.2.3'), true);
   __resetScheduleStoreForTest();
+  __setScheduleStoreDepsForTest(null);
+});
+
+test('R2 N-P1-1：agent ble-v2 禁止 pile.*，consumeControlAuth 缺 MAC 硬拒，schedule 写帧合并 boundPileMac', async () => {
+  resetControlGate();
+  const agentAuth = { origin: 'agent' as const, uid: UID, vin: VIN };
+  for (const commandId of ['pile.start', 'pile.stop'] as const) {
+    await assert.rejects(
+      () =>
+        authorizedBleWrite(
+          {
+            channel: 'ble-v2',
+            auth: agentAuth,
+            commandId,
+            boundPileMac: PILE_MAC,
+            mac: PILE_MAC,
+          },
+          async () => {},
+        ),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        beginBleOperation({
+          channel: 'ble-v2',
+          auth: agentAuth,
+          commandId,
+          boundPileMac: PILE_MAC,
+          mac: PILE_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        consumeControlAuth(agentAuth, commandId, VIN, BASE_TIME, {
+          uid: UID,
+          boundPileMac: PILE_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+    assert.throws(
+      () =>
+        consumeControlAuth(agentAuth, commandId, VIN, BASE_TIME, {
+          uid: UID,
+          boundPileMac: PILE_MAC,
+          mac: OTHER_MAC,
+        }),
+      (error: unknown) => error instanceof ControlGateError && error.code === 'forbidden',
+    );
+  }
+
+  let writes = 0;
+  const args = { mac: PILE_MAC, action: 'start' };
+  await authorizedBleWrite(
+    {
+      channel: 'pile',
+      auth: scheduleAuth(),
+      commandId: 'pile.start',
+      mac: PILE_MAC,
+      args,
+      now: BASE_TIME,
+    },
+    async (allowance) => {
+      assert.equal(allowance, null);
+      writes += 1;
+    },
+  );
+  await authorizedBleWrite(
+    {
+      channel: 'pile',
+      auth: scheduleAuth({ boundPileMac: null }),
+      boundPileMac: PILE_MAC,
+      commandId: 'pile.start',
+      mac: PILE_MAC,
+      args,
+      now: BASE_TIME,
+    },
+    async (allowance) => {
+      assert.equal(allowance, null);
+      writes += 1;
+    },
+  );
+  assert.equal(writes, 2);
 });
 
 test('runPileCommand：缺权限/未绑 MAC/不匹配/非法参数均 fail-closed 且不建链', { skip: !hasRegisterHooks }, async () => {

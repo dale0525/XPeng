@@ -843,12 +843,12 @@ async function executeAgentTaskInternal(
         controlOrigin: 'schedule',
         schedulePolicy: policy,
         getScheduleEpoch: async () => {
-          try {
-            const value = await store.getEpoch();
-            return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-          } catch {
-            return 0;
+          // 读取失败/非法值直接抛错，由 tool-engine fail-closed 拒绝高敏签票（绝不回落 0）。
+          const value = await store.getEpoch();
+          if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+            throw new Error('invalid schedule epoch');
           }
+          return Math.floor(value);
         },
         scheduleTaskId: task.id,
         scheduleSlot: slot,
@@ -955,6 +955,27 @@ async function executeAgentTaskInternal(
         summary: mapped.message,
       });
       return lastOutcome;
+    }
+
+    if (!lastActionFailure && stateSnapshot?.steps) {
+      const blockedStep = stateSnapshot.steps.find(
+        (step) =>
+          step.status === 'error' &&
+          (step.errorCode === 'blocked' || step.errorCode === 'confirmation_expired'),
+      );
+      if (blockedStep) {
+        const commandId =
+          typeof blockedStep.args?.commandId === 'string' && blockedStep.args.commandId
+            ? blockedStep.args.commandId
+            : 'agent';
+        lastActionFailure = {
+          commandId,
+          message:
+            blockedStep.errorCode === 'confirmation_expired'
+              ? '高敏动作确认已过期，未下发车辆指令'
+              : '高敏动作被安全策略或授权校验拒绝，未下发车辆指令',
+        };
+      }
     }
 
     const actionFailureNow = lastActionFailure as { commandId: string; message: string } | null;

@@ -302,6 +302,8 @@ export interface VehicleToolRuntime {
   boundPileMac?: string | null;
   /** 异步读取当前已绑定常用私桩 MAC（优先于 boundPileMac）。 */
   getBoundPileMac?: () => string | null | Promise<string | null>;
+  /** 读取当前车辆/账号代次 epoch（schedule 派生一次性 stepGrant 前实时复核）。 */
+  getScheduleEpoch?: () => number | Promise<number>;
   /** 绑桩私桩执行器（生产默认懒加载 core/pile.runPileCommand；测试可注入 fake）。 */
   pileRunner?: SchedulePileRunner;
   executeRemoteStart?: (input: {
@@ -973,6 +975,69 @@ function createSensitiveTicketAuthority(
   };
 }
 
+/**
+ * 定时任务高敏动作「父授权」派生能力：只在 `consumeControlAuth` 消费父 ScheduleGrant 后
+ * 于当前调用栈创建；每个物理通道写前派生独立一次性 stepGrant，派生时复核过期时间与
+ * 实时 epoch（防 fetchAuthData / BLE 回退期间发生切车/登出 bumpScheduleEpoch 后凭空签发）。
+ */
+interface ScheduleGrantAuthority {
+  readonly expiresAt: number;
+  issue(args: Record<string, unknown>, now: number): Promise<ScheduleGrant | null>;
+}
+
+function createScheduleGrantAuthority(input: {
+  uid: string;
+  vin: string;
+  epoch: number;
+  mode: 'rule' | 'agent';
+  actionId: string;
+  taskId?: string;
+  slot?: string;
+  expiresAt: number;
+  getEpoch?: () => number | Promise<number>;
+}): ScheduleGrantAuthority {
+  return {
+    expiresAt: input.expiresAt,
+    async issue(args: Record<string, unknown>, now: number): Promise<ScheduleGrant | null> {
+      if (!Number.isFinite(now) || now >= input.expiresAt) return null;
+      if (input.getEpoch) {
+        let current: unknown;
+        try {
+          current = await input.getEpoch();
+        } catch {
+          return null;
+        }
+        if (
+          typeof current !== 'number' ||
+          !Number.isFinite(current) ||
+          current < 0 ||
+          Math.floor(current) !== input.epoch
+        ) {
+          return null;
+        }
+      }
+      const ttlMs = input.expiresAt - now;
+      if (ttlMs <= 0) return null;
+      try {
+        return issueScheduleGrant({
+          uid: input.uid,
+          vin: input.vin,
+          epoch: input.epoch,
+          commandId: input.actionId,
+          args,
+          mode: input.mode,
+          ...(input.taskId ? { taskId: input.taskId } : {}),
+          ...(input.slot ? { slot: input.slot } : {}),
+          now,
+          ttlMs,
+        });
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
 function errorMessageOf(error: unknown): string {
   const rawMessage =
     error instanceof Error
@@ -1075,6 +1140,7 @@ async function sendThroughVehicleCommand(
   now: number,
   expectedBinding: ExpectedBinding,
   authority: SensitiveTicketAuthority | null,
+  scheduleAuthority: ScheduleGrantAuthority | null,
 ): Promise<VehicleCommandResult> {
   if (!runtime.sendCommand && !runtime.bleWrite && !runtime.executePreparedV2) {
     return { ok: false, msgId: '', error: '车控通道未就绪' };
@@ -1125,6 +1191,7 @@ async function sendThroughVehicleCommand(
 
     let cloudAuth: ControlAuthContext = auth;
     let cloudTicket: ConfirmationTicket | null = null;
+    let cloudGrant: ScheduleGrant | null = null;
     if (sensitive) {
       if (bleAttempted) {
         // 已尝试过 BLE：只有明确写前失败才允许回退云端；其余一律视为可能已送达。
@@ -1140,7 +1207,20 @@ async function sendThroughVehicleCommand(
         return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
       }
       if (isScheduleAuth) {
-        cloudAuth = auth;
+        if (!scheduleAuthority) {
+          const reason = '缺少已消费的定时任务授权，未下发车辆指令';
+          setBlocked('blocked', reason);
+          return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
+        }
+        const grantNow = clockOf(runtime);
+        const stepGrant = await scheduleAuthority.issue(def.msgContent, grantNow);
+        if (!stepGrant) {
+          const reason = '定时任务授权已失效或车辆代次已变化，未下发车辆指令';
+          setBlocked('blocked', reason);
+          return { ok: false, msgId: '', error: reason, outcomeStatus: 'blocked' };
+        }
+        cloudGrant = stepGrant;
+        cloudAuth = { ...(auth as ScheduleControlAuth), grant: stepGrant };
       } else {
         if (!authority) {
           const reason = '缺少已消费的确认授权，未下发车辆指令';
@@ -1184,8 +1264,9 @@ async function sendThroughVehicleCommand(
     } catch (error) {
       return { ok: false, msgId: '', error: sanitizeErrorReason(error) };
     } finally {
-      // 云端通道若在进入真实闸门前就返回/抛错，派生票不得残留；已消费时此调用幂等。
+      // 云端通道若在进入真实闸门前就返回/抛错，派生票/授权不得残留；已消费时调用幂等。
       if (cloudTicket) revokeConfirmationTicket(cloudTicket.ticketId);
+      if (cloudGrant) revokeScheduleGrant(cloudGrant.grantId);
     }
   };
 
@@ -1206,12 +1287,25 @@ async function sendThroughVehicleCommand(
     }
     bleAttempted = true;
     let freshTicket: ConfirmationTicket | null = null;
+    let freshGrant: ScheduleGrant | null = null;
     try {
       const attemptNow = clockOf(runtime);
       let attemptAuth: ControlAuthContext = auth;
       if (sensitive) {
         if (isScheduleAuth) {
-          attemptAuth = auth;
+          if (!scheduleAuthority) {
+            const reason = '缺少已消费的定时任务授权，未下发车辆指令';
+            setBlocked('blocked', reason);
+            throw new Error(reason);
+          }
+          const stepGrant = await scheduleAuthority.issue(def.msgContent, attemptNow);
+          if (!stepGrant) {
+            const reason = '定时任务授权已失效或车辆代次已变化，未下发车辆指令';
+            setBlocked('blocked', reason);
+            throw new Error(reason);
+          }
+          freshGrant = stepGrant;
+          attemptAuth = { ...(auth as ScheduleControlAuth), grant: stepGrant };
         } else {
           if (!authority) {
             const reason = '缺少已消费的确认授权，未下发车辆指令';
@@ -1286,9 +1380,10 @@ async function sendThroughVehicleCommand(
       }
       throw error;
     } finally {
-      // 派生 BLE 票若没有真正被 beginBleOperation 消费（准备阶段写前失败/取消），
-      // 必须在这里撤销；已消费的票记录已删除，本调用幂等无副作用。
+      // 派生 BLE 票/授权若没有被真正消费（准备阶段写前失败/取消），必须在这里撤销；
+      // 已消费的记录已删除，本调用幂等无副作用。
       if (freshTicket) revokeConfirmationTicket(freshTicket.ticketId);
+      if (freshGrant) revokeScheduleGrant(freshGrant.grantId);
     }
   };
 
@@ -1569,6 +1664,7 @@ async function executeRemoteStart(
   runtime: VehicleToolRuntime,
   now: number,
   authority: SensitiveTicketAuthority | null,
+  scheduleAuthority: ScheduleGrantAuthority | null,
 ): Promise<VehicleActionOutcome> {
   const label = action.label;
   const scheduleAuth =
@@ -1593,9 +1689,10 @@ async function executeRemoteStart(
     const ticketArgs = resolveTicketArgs('remote.start', input.args, input.registry.typeCode, {});
     const ticketNow = clockOf(runtime);
     let freshTicket: ConfirmationTicket | null = null;
+    let scheduleStepGrant: ScheduleGrant | null = null;
     let runtimeAuth: ControlAuthContext;
     if (scheduleAuth) {
-      if ((scheduleAuth.policy ?? 'deny') !== 'all' || !scheduleAuth.grant) {
+      if ((scheduleAuth.policy ?? 'deny') !== 'all' || !scheduleAuth.grant || !scheduleAuthority) {
         return blockedOutcome(
           action.id,
           label,
@@ -1604,7 +1701,17 @@ async function executeRemoteStart(
           '当前定时任务安全策略未允许远程启动，或缺少一次性授权',
         );
       }
-      runtimeAuth = scheduleAuth;
+      scheduleStepGrant = await scheduleAuthority.issue(ticketArgs, ticketNow);
+      if (!scheduleStepGrant) {
+        return blockedOutcome(
+          action.id,
+          label,
+          action.riskLevel,
+          'blocked',
+          '定时任务授权已失效或车辆代次已变化，未下发远程启动',
+        );
+      }
+      runtimeAuth = { ...scheduleAuth, grant: scheduleStepGrant };
     } else {
       if (!authority || ticketNow >= authority.expiresAt) {
         return blockedOutcome(action.id, label, action.riskLevel, 'expired', '确认已过期（超过 60 秒），未下发车辆指令');
@@ -1670,6 +1777,7 @@ async function executeRemoteStart(
       return blockedOutcome(action.id, label, action.riskLevel, 'rejected', reason, { reason });
     } finally {
       if (freshTicket) revokeConfirmationTicket(freshTicket.ticketId);
+      if (scheduleStepGrant) revokeScheduleGrant(scheduleStepGrant.grantId);
     }
   }
   const config = runtime.remoteStart;
@@ -1701,28 +1809,24 @@ async function executeRemoteStart(
           let freshTicket: ConfirmationTicket | null = null;
           let stepGrant: ScheduleGrant | null = null;
           if (scheduleAuth) {
-            if ((scheduleAuth.policy ?? 'deny') !== 'all') {
+            if (
+              (scheduleAuth.policy ?? 'deny') !== 'all' ||
+              !scheduleAuth.grant ||
+              !scheduleAuthority
+            ) {
               return {
                 ok: false,
                 msgId: '',
                 error: '当前定时任务安全策略禁止高敏远程启动',
               };
             }
-            const slot = (scheduleAuth as unknown as { slot?: string }).slot;
-            try {
-              stepGrant = issueScheduleGrant({
-                uid: binding.uid,
-                vin: binding.vin,
-                epoch: scheduleAuth.epoch ?? 0,
-                commandId: 'remote.start',
-                args: commandDef.msgContent,
-                mode: scheduleAuth.mode ?? 'agent',
-                ...(scheduleAuth.taskId ? { taskId: scheduleAuth.taskId } : {}),
-                ...(slot ? { slot } : {}),
-                now: ticketNow,
-              });
-            } catch (error) {
-              return { ok: false, msgId: '', error: sanitizeErrorReason(error) };
+            stepGrant = await scheduleAuthority.issue(commandDef.msgContent, ticketNow);
+            if (!stepGrant) {
+              return {
+                ok: false,
+                msgId: '',
+                error: '定时任务授权已失效或车辆代次已变化，未下发远程启动',
+              };
             }
             authForCommand = { ...scheduleAuth, grant: stepGrant };
           } else {
@@ -1798,11 +1902,12 @@ async function executeRemoteStart(
       const reason = redactor.text(result.message ?? '远程启动失败');
       const switched = /车辆或会话已切换/.test(reason);
       const cancelled = /操作已取消/.test(reason);
+      const authRejected = /定时任务授权已失效|车辆代次已变化|安全策略禁止高敏远程启动/.test(reason);
       return blockedOutcome(
         action.id,
         label,
         action.riskLevel,
-        switched ? 'blocked' : cancelled ? 'cancelled' : 'rejected',
+        switched || authRejected ? 'blocked' : cancelled ? 'cancelled' : 'rejected',
         reason,
         { reason },
       );
@@ -1918,12 +2023,12 @@ export async function executeVehicleAction(
   const ticketArgs = resolveTicketArgs(actionId, args, registry.typeCode, ctx.function);
 
   let authority: SensitiveTicketAuthority | null = null;
+  let scheduleAuthority: ScheduleGrantAuthority | null = null;
   let execAuth: ControlAuthContext;
   if (riskLevel === 'sensitive') {
     if (scheduleAuth) {
       const policy = scheduleAuth.policy ?? 'deny';
-      const grant = scheduleAuth.grant;
-      if (policy !== 'all' || !grant) {
+      if (policy !== 'all' || !scheduleAuth.grant) {
         return blockedOutcome(
           actionId,
           label,
@@ -1932,19 +2037,33 @@ export async function executeVehicleAction(
           '定时任务高敏动作缺少有效一次性授权，未下发车辆指令',
         );
       }
-      if (
-        grant.commandId !== actionId ||
-        grant.uid !== binding.uid ||
-        grant.vin !== binding.vin ||
-        (scheduleAuth.epoch !== undefined && grant.epoch !== scheduleAuth.epoch)
-      ) {
-        return blockedOutcome(
+      try {
+        // 先经真实闸门消费父授权并校验未被 bumpScheduleEpoch/撤销/重放；
+        // 后续物理通道只能从本次消费结果派生的 ScheduleGrantAuthority 领 stepGrant。
+        const consumed = consumeControlAuth(scheduleAuth, actionId, binding.vin, now, {
+          uid: binding.uid,
+          args: ticketArgs,
+          epoch: scheduleAuth.epoch,
+          boundPileMac: gateBoundPileMac,
+        });
+        const rawSlot = (scheduleAuth as unknown as { slot?: unknown }).slot;
+        scheduleAuthority = createScheduleGrantAuthority({
+          uid: binding.uid,
+          vin: binding.vin,
+          epoch: scheduleAuth.epoch ?? 0,
+          mode: scheduleAuth.mode ?? 'agent',
           actionId,
-          label,
-          riskLevel,
-          'blocked',
-          '定时任务一次性授权与当前账号/车辆/动作不匹配，未下发车辆指令',
-        );
+          ...(scheduleAuth.taskId ? { taskId: scheduleAuth.taskId } : {}),
+          ...(typeof rawSlot === 'string' && rawSlot ? { slot: rawSlot } : {}),
+          expiresAt: consumed.expiresAt,
+          getEpoch: runtime.getScheduleEpoch,
+        });
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        const reason = sanitizeErrorReason(error);
+        const status: VehicleActionStatus =
+          code === 'confirmation_expired' || /过期/.test(reason) ? 'expired' : 'blocked';
+        return blockedOutcome(actionId, label, riskLevel, status, reason);
       }
       execAuth = scheduleAuth;
     } else {
@@ -1981,7 +2100,16 @@ export async function executeVehicleAction(
   }
 
   if (actionId === 'remote.start') {
-    return executeRemoteStart(input, action, binding, execAuth, runtime, now, authority);
+    return executeRemoteStart(
+      input,
+      action,
+      binding,
+      execAuth,
+      runtime,
+      now,
+      authority,
+      scheduleAuthority,
+    );
   }
   if (actionId.startsWith('remoteView.')) {
     return executeRemoteView(
@@ -2015,6 +2143,7 @@ export async function executeVehicleAction(
     now,
     binding,
     authority,
+    scheduleAuthority,
   );
   const post = livenessGuard(runtime, expectedBinding);
   if (!post.ok) {

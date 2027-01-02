@@ -1601,7 +1601,14 @@ async function executeRuleTaskInternal(
         finalStatus = 'failed';
         finalErrorCode = SCHEDULE_BUDGET_TIMEOUT_CODE;
         finalMessage = '剩余执行预算不足以完成步间等待，已主动中断并记录超时';
-        steps.push({ commandId, status: 'skipped', detail: finalMessage });
+        // 当前动作已经成功执行，不得重复记为 skipped；仅把真正未执行的后续动作记为超时跳过。
+        for (let rest = index + 1; rest < task.actions.length; rest += 1) {
+          steps.push({
+            commandId: task.actions[rest]!.commandId,
+            status: 'skipped',
+            detail: `${SCHEDULE_BUDGET_TIMEOUT_CODE}：${finalMessage}`,
+          });
+        }
         break;
       }
       try {
