@@ -19,7 +19,6 @@ import type {
 } from '@xpeng/protocol/src/ai-contracts.ts';
 import {
   SCHEDULE_BUDGET_MS,
-  SCHEDULE_DEFAULT_COOLDOWN_MS,
   SCHEDULE_MAX_TOOL_STEPS,
   normalizePileMac,
   normalizeSchedulePolicy,
@@ -291,6 +290,10 @@ async function executeAgentTaskInternal(
   const slot =
     typeof options.slot === 'string' && options.slot.trim() ? options.slot.trim() : `manual:${now}`;
   const triggerSource: ScheduleTriggerSource = options.triggerSource ?? 'alarm';
+  const triggerId =
+    typeof options.triggerId === 'string' && options.triggerId.trim()
+      ? options.triggerId.trim()
+      : undefined;
   let policy: SchedulePolicy = 'deny';
   try {
     policy = normalizeSchedulePolicy(await store.getPolicy());
@@ -331,6 +334,7 @@ async function executeAgentTaskInternal(
         task,
         triggerSource,
         slot,
+        ...(triggerId ? { triggerId } : {}),
         status,
         steps,
         durationMs,
@@ -561,7 +565,8 @@ async function executeAgentTaskInternal(
     };
   }
 
-  const quota = await checkScheduleCooldownAndQuota(store, task, now);
+  // AI 助手路径不读取用户配置的 conditionExpr（仅保留既有 legacy guards 兼容语义）。
+  const quota = await checkScheduleCooldownAndQuota(store, task, now, triggerId);
   if (quota.skip) {
     const reason = quota.reason ?? '冷却中或今日配额已用尽，已跳过本定时任务';
     return finish('skipped', reason, {
@@ -572,7 +577,12 @@ async function executeAgentTaskInternal(
   }
   let claimed = false;
   try {
-    claimed = await store.claimSlot({ taskId: task.id, slot, vin: task.vin });
+    claimed = await store.claimSlot({
+      taskId: task.id,
+      slot,
+      vin: task.vin,
+      ...(triggerId ? { triggerId } : {}),
+    });
   } catch (error) {
     return finish('failed', `认领执行槽位失败：${sanitizeScheduleDetail(error)}`, {
       guards: guardReport,
@@ -1160,6 +1170,9 @@ export function createScheduleAgentRunner(
         task,
         triggerSource: options.triggerSource ?? 'alarm',
         slot,
+        ...(typeof options.triggerId === 'string' && options.triggerId.trim()
+          ? { triggerId: options.triggerId.trim() }
+          : {}),
         status: 'skipped',
         skippedReason: message,
         steps: [],
@@ -1250,6 +1263,7 @@ export function createScheduleAgentRunner(
     return executeTask(task, {
       slot,
       triggerSource: payload.triggerSource,
+      ...(payload.triggerId ? { triggerId: payload.triggerId } : {}),
       uid: payload.uid,
       vin: payload.vin,
       now,
