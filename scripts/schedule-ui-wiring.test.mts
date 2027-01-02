@@ -123,6 +123,34 @@ test('ScheduleEditorSheet 双模式、一句话草稿、动作能力裁剪、桩
   assert.match(editor, /pile && !boundPileMac/);
   assert.match(editor, /pile && boundPileMac/);
   assert.match(editor, /testID="schedule-dry-run-error"/);
+  // D-01：试跑预览正文 ScrollView 不得用 flex-1（Android Yoga 会塌陷为 0 高度），
+  // 必须用内容撑开 + maxHeight 约束并可滚动；底部按钮兼顾安全区。
+  assert.match(editor, /useWindowDimensions\(\)/);
+  const previewStart = editor.indexOf('testID="schedule-dry-run-preview"');
+  const previewEnd = editor.indexOf('testID="schedule-delete-confirm"');
+  assert.ok(previewStart > 0 && previewEnd > previewStart, '试跑预览层必须存在');
+  const preview = editor.slice(previewStart, previewEnd);
+  const scrollStart = preview.indexOf('<ScrollView');
+  const scrollEnd = preview.indexOf('</ScrollView>', scrollStart);
+  assert.ok(scrollStart >= 0 && scrollEnd > scrollStart, '试跑预览必须包含正文 ScrollView');
+  const previewScroll = preview.slice(scrollStart, scrollEnd);
+  assert.doesNotMatch(previewScroll, /className="flex-1"/, '试跑预览 ScrollView 不得使用 flex-1');
+  assert.match(previewScroll, /flexGrow: 0/);
+  assert.match(previewScroll, /flexShrink: 1/);
+  assert.match(previewScroll, /maxHeight: Math\.max\(200, Math\.round\(winHeight \* 0\.62\)\)/);
+  assert.match(previewScroll, /showsVerticalScrollIndicator/);
+  assert.match(previewScroll, /nestedScrollEnabled/);
+  assert.match(preview, /paddingBottom: Math\.max\(12, insets\.bottom\)/);
+  const reasoningAt = preview.indexOf('C AI 决策理由');
+  assert.ok(reasoningAt > 0);
+  assert.doesNotMatch(preview.slice(reasoningAt, reasoningAt + 400), /numberOfLines/);
+  const summaryAt = preview.indexOf('{dryRun.summary}');
+  assert.ok(summaryAt > 0);
+  assert.doesNotMatch(preview.slice(Math.max(0, summaryAt - 260), summaryAt), /numberOfLines/);
+  // P2-1：一句话草稿仅在规则模式渲染；AI 模式未配密钥时引导卡必须在 AI 区域可见。
+  assert.match(editor, /\{mode === 'rule' \? \([\s\S]{0,900}testID="schedule-one-sentence"/);
+  assert.match(editor, /mode === 'agent' && !hasModelKey \? \([\s\S]{0,500}schedule-agent-key-guide/);
+  assert.match(editor, /schedule-agent-key-guide[\s\S]{0,1200}去配置模型密钥/);
 });
 
 test('步间等待仅 5/10/15/30s，累计不超过 30s（纯逻辑 + 编辑器接线）', () => {

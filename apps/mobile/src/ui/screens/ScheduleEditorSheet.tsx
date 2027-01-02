@@ -15,8 +15,10 @@ import {
   Text,
   TextInput,
   ToastAndroid,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Vehicle } from '@xpeng/protocol/src/vehicles';
 import {
   SCHEDULE_DEFAULT_COOLDOWN_MS,
@@ -153,6 +155,8 @@ export function ScheduleEditorSheet({
 }: ScheduleEditorSheetProps): React.JSX.Element {
   const scheme = useScheme();
   const theme = scheduleTheme(scheme);
+  const { height: winHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const [mode, setMode] = useState<ScheduleMode>('rule');
   const [title, setTitle] = useState('');
   const [triggerKind, setTriggerKind] = useState<ScheduleTriggerKind>('daily');
@@ -713,7 +717,8 @@ export function ScheduleEditorSheet({
           })}
         </View>
 
-        {/* 一句话草稿 */}
+        {/* 一句话草稿：仅固定规则模式展示，AI 模式使用下方散文提示词编辑区 */}
+        {mode === 'rule' ? (
         <View
           className="rounded-lg p-3 gap-2.5"
           style={{ backgroundColor: theme.card, borderWidth: 1, borderColor: theme.hairline }}>
@@ -772,9 +777,7 @@ export function ScheduleEditorSheet({
               className="rounded-md p-3 gap-2"
               style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
               <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
-                {mode === 'agent'
-                  ? 'AI 助手模式需要先配置模型密钥；固定规则模式可 100% 离线使用，不受影响。'
-                  : '这句话需要模型解析；可先配置模型密钥，或改用更明确的简单指令（如「每天 7:30 开空调」）。'}
+                这句话需要模型解析；可先配置模型密钥，或改用更明确的简单指令（如「每天 7:30 开空调」）。
               </Text>
               <Pressable
                 onPress={onOpenConfig}
@@ -791,6 +794,7 @@ export function ScheduleEditorSheet({
             </View>
           ) : null}
         </View>
+        ) : null}
 
         {/* 01 触发方式 */}
         <View className="gap-2.5">
@@ -1312,6 +1316,28 @@ export function ScheduleEditorSheet({
             </>
           ) : (
             <>
+              {mode === 'agent' && !hasModelKey ? (
+                <View
+                  testID="schedule-agent-key-guide"
+                  className="rounded-md p-3 gap-2"
+                  style={{ backgroundColor: theme.amberBg, borderWidth: 1, borderColor: theme.amberBorder }}>
+                  <Text className="text-[12px] font-body" style={{ color: theme.amberText }}>
+                    AI 助手模式需要先配置模型密钥；固定规则模式可 100% 离线使用，不受影响。
+                  </Text>
+                  <Pressable
+                    onPress={onOpenConfig}
+                    accessibilityRole="button"
+                    accessibilityLabel="去配置模型密钥"
+                    className="min-h-[48px] items-center justify-center rounded-md"
+                    style={{ backgroundColor: theme.amberPrimaryBg }}>
+                    <Text
+                      className="text-[12px] font-label font-bold"
+                      style={{ color: theme.amberPrimaryText, paddingVertical: 14 }}>
+                      去配置模型密钥
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
               <TextInput
                 testID="schedule-agent-prompt"
                 value={prompt}
@@ -1395,9 +1421,14 @@ export function ScheduleEditorSheet({
                 </Pressable>
               </View>
               <ScrollView
-                className="flex-1"
+                style={{
+                  flexGrow: 0,
+                  flexShrink: 1,
+                  maxHeight: Math.max(200, Math.round(winHeight * 0.62)),
+                }}
                 contentContainerClassName="px-4 py-4 gap-3"
-                showsVerticalScrollIndicator={false}>
+                showsVerticalScrollIndicator
+                nestedScrollEnabled>
                 <Text className="text-[12px] font-body" style={{ color: theme.text }}>
                   {`当前环境快照：${dryRun.snapshotText}`}
                 </Text>
@@ -1412,9 +1443,7 @@ export function ScheduleEditorSheet({
                     <Text
                       key={`${line.text}-${index}`}
                       className="text-[12px] font-body"
-                      style={{ color: line.ok ? theme.successText : theme.errorText }}
-                      numberOfLines={2}
-                      ellipsizeMode="tail">
+                      style={{ color: line.ok ? theme.successText : theme.errorText }}>
                       {`${line.ok ? '✓' : '—'} ${line.text}`}
                     </Text>
                   ))}
@@ -1423,11 +1452,7 @@ export function ScheduleEditorSheet({
                   <Text className="text-[11px] font-label" style={{ color: theme.accentInk }}>
                     C AI 决策理由
                   </Text>
-                  <Text
-                    className="text-[12px] font-body"
-                    style={{ color: theme.text }}
-                    numberOfLines={2}
-                    ellipsizeMode="tail">
+                  <Text className="text-[12px] font-body" style={{ color: theme.text }}>
                     {dryRun.reasoning}
                   </Text>
                 </View>
@@ -1452,9 +1477,7 @@ export function ScheduleEditorSheet({
                         style={{ backgroundColor: theme.cardAlt }}>
                         <Text
                           className="text-[12px] font-body"
-                          style={{ color: plan.status === 'forbidden' ? theme.errorText : theme.text }}
-                          numberOfLines={2}
-                          ellipsizeMode="tail">
+                          style={{ color: plan.status === 'forbidden' ? theme.errorText : theme.text }}>
                           {`${index + 1}. ${plan.label} · ${plan.risk} · ${plan.status}${
                             plan.waitSeconds ? ` · 等待 ${plan.waitSeconds}s` : ''
                           }`}
@@ -1462,9 +1485,7 @@ export function ScheduleEditorSheet({
                         {plan.reason ? (
                           <Text
                             className="text-[10px] font-label"
-                            style={{ color: theme.textMuted }}
-                            numberOfLines={2}
-                            ellipsizeMode="tail">
+                            style={{ color: theme.textMuted }}>
                             {plan.reason}
                           </Text>
                         ) : null}
@@ -1474,9 +1495,7 @@ export function ScheduleEditorSheet({
                 </View>
                 <Text
                   className="text-[11px] font-label"
-                  style={{ color: dryRun.wouldRun ? theme.successText : theme.errorText }}
-                  numberOfLines={2}
-                  ellipsizeMode="tail">
+                  style={{ color: dryRun.wouldRun ? theme.successText : theme.errorText }}>
                   {dryRun.summary}
                 </Text>
               </ScrollView>
@@ -1496,7 +1515,11 @@ export function ScheduleEditorSheet({
               ) : null}
               <View
                 className="flex-row gap-2.5 px-4 py-3"
-                style={{ borderTopWidth: 1, borderTopColor: theme.hairline }}>
+                style={{
+                  borderTopWidth: 1,
+                  borderTopColor: theme.hairline,
+                  paddingBottom: Math.max(12, insets.bottom),
+                }}>
                 <Pressable
                   onPress={() => setDryRun(null)}
                   accessibilityRole="button"
